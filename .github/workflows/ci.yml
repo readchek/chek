@@ -53,7 +53,7 @@ jobs:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2
         if: runner.environment == 'github-hosted'
-      - uses: awalsh128/cache-apt-pkgs-action@v1
+      - uses: awalsh128/cache-apt-pkgs-action@v2
         if: runner.environment == 'github-hosted'
         with:
           packages: libvips-dev libarchive-dev
