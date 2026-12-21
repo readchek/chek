@@ -1,0 +1,31 @@
+{
+	"name": "@readchek/mcp",
+	"version": "0.1.0",
+	"description": "Use your Chek server from Claude, Codex and other MCP clients",
+	"license": "AGPL-3.0-only",
+	"repository": { "type": "git", "url": "git+https://github.com/readchek/chek.git", "directory": "mcp" },
+	"homepage": "https://github.com/readchek/chek/tree/main/mcp#readme",
+	"keywords": ["mcp", "chek", "comics", "ebooks", "claude", "codex"],
+	"type": "module",
+	"bin": { "chek-mcp": "dist/chek-mcp.js" },
+	"files": ["dist"],
+	"engines": { "node": ">=20" },
+	"scripts": {
+		"dev": "bun src/main.ts",
+		"typecheck": "tsc --noEmit",
+		"build": "bun scripts/build.ts",
+		"prepublishOnly": "bun run typecheck && bun run build"
+	},
+	"devDependencies": {
+		"@jsquash/avif": "^2.1.1",
+		"@jsquash/jpeg": "^1.6.0",
+		"@jsquash/webp": "^1.5.0",
+		"@modelcontextprotocol/sdk": "^1.32.3",
+		"@types/bun": "^1.5.0",
+		"fflate": "^0.8.4",
+		"pdf-lib": "^1.17.1",
+		"typescript": "^7.1.2",
+		"yaml": "^2.9.1",
+		"zod": "^4.6.7"
+	}
+}
