@@ -151,6 +151,14 @@ impl Oidc {
         }
     }
 
+    /// Each provider's id and button label.
+    pub fn provider_names(&self) -> Vec<(String, String)> {
+        self.providers
+            .iter()
+            .map(|p| (p.config.id.clone(), p.config.name.clone()))
+            .collect()
+    }
+
     pub fn callback_url(&self) -> Option<&Url> {
         self.callback_url.as_ref()
     }

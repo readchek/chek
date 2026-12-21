@@ -32,7 +32,7 @@ are in the planning doc; this page keeps the decisions next to the code.
 | --- | --- |
 | `chek-catalog` | Data model, SQLite migrations and queries |
 | `chek-cli` | The `chek` command, whose `chek ext` extension authors use to start a source, build a repository and deploy it |
-| `chek-formats` | Format detection, metadata, page indexes and covers for each format |
+| `chek-formats` | Format detection, metadata, page indexes and covers for each format, and chapter export to PDF and CBZ |
 | `chek-kavita` | Client for Kavita's REST API, which Kavita source libraries read |
 | `chek-komga` | Client for Komga's REST API, which Komga source libraries read |
 | `chek-library` | Folder scanning, source syncing, change detection and scan jobs, with workers capped below the core count |
@@ -307,6 +307,47 @@ their own repositories, and `chek ext build` builds them into a repository folde
 - Deleting a library deletes its series, publications, progress, edits and
   grants, and leaves its files or source alone. A library being scanned
   can't be deleted, since the scan would go on writing to it.
+
+## MCP
+
+- `/mcp` serves the API to assistants such as Claude and Codex over
+  Streamable HTTP. It's stateless and serves both eras of the protocol:
+  2026-07-28, with the version in each request's `_meta`, and 2025-11-25
+  and older after `initialize`. No session id is issued, so it needs no
+  memory between requests.
+- It offers four tools instead of one per operation: `findOperations`,
+  `describeOperation`, `callOperation` and `exportChapter`. A tool list of
+  80 schemas costs a client about 17,000 tokens of context on every turn;
+  four cost about 1,000. Operations are read from `openapi.yaml`, built
+  into the binary, so the tools can't drift from the routes.
+- `callOperation` sends the request through the API's own router with the
+  caller's token, so permissions, library grants and the demo's rules apply
+  unchanged. Files and large images come back as a link under
+  `/mcp/downloads` that works for an hour, since clients refuse large tool
+  results. Downloads are held in memory, 1 GiB at most, oldest dropped first.
+- `exportChapter` fetches a chapter's pages four at a time and packs them as
+  a CBZ, or as a PDF written by hand in `chek-formats`, with JPEG pages
+  embedded unchanged and other formats converted to JPEG through libvips.
+- Sign-in follows the MCP authorization spec, with the server as its own
+  OAuth 2.1 authorization server: `/mcp`'s 401 names the protected resource
+  metadata (RFC 9728), which names the authorization server metadata (RFC
+  8414). Clients identify themselves with a Client ID Metadata Document, as
+  Codex does, or register (RFC 7591). Registration is stateless: the client
+  id holds the client's name and redirect addresses, so a restart doesn't
+  forget clients, and it trusts no more than open registration would.
+- The person signs in on `/oauth/authorize` with a password, checked by the
+  same rate limiter as the API, or through a sign-in provider, with this
+  server acting as the app. The access token is an ordinary session token
+  labelled "<client> (MCP)", so it shows among the person's devices and can
+  be ended there. Sessions last 90 days from last use, so there are no
+  refresh tokens. PKCE S256 is required, codes work once for a minute, and
+  answers carry `iss` (RFC 9207).
+- Addresses in metadata and download links use `CHEK_PUBLIC_URL`, or else
+  the request's `Host` and `X-Forwarded-Proto`. Set `CHEK_PUBLIC_URL` behind
+  a proxy that rewrites them.
+- Fetching a client's metadata document makes the server request an https
+  URL the client chose. Bodies are capped at 5 KiB, fetches time out after
+  10 seconds, and documents are kept for an hour.
 
 ## OPDS
 

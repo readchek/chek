@@ -61,6 +61,10 @@ pub struct AppState {
     pub web_links: Arc<crate::web::WebLinks>,
     /// The web app's build, served at the root; see [`crate::app`].
     pub web_dir: Option<PathBuf>,
+    /// `CHEK_PUBLIC_URL`, the address people reach the server at.
+    pub public_url: Option<reqwest::Url>,
+    /// MCP clients signing in; see [`crate::oauth`].
+    pub oauth: Arc<crate::oauth::OAuth>,
 }
 
 /// Starts a background scan of every library.
@@ -102,7 +106,7 @@ pub fn router(state: AppState) -> Router {
         Some(dir) => crate::app::router(dir),
         None => Router::new(),
     };
-    Router::new()
+    let api = Router::new()
         .route("/health", get(health))
         .route("/api/v1/server", get(crate::admin::server_info))
         .route("/api/v1/server/folders", get(crate::admin::list_folders))
@@ -274,13 +278,21 @@ pub fn router(state: AppState) -> Router {
             get(extensions::get_settings).put(extensions::update_settings),
         )
         .merge(crate::opds::router())
+        .merge(crate::oauth::router())
         .merge(app)
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             crate::telemetry::trace_request,
         ))
         .layer(crate::web::cors(&state.web_origins))
-        .with_state(state)
+        .with_state(state.clone());
+    // MCP tool calls go through the API's own routes, so every rule they
+    // enforce applies to assistants too.
+    let mcp = crate::mcp::router(state.clone(), api.clone()).layer(
+        axum::middleware::from_fn_with_state(state, crate::telemetry::trace_request),
+    );
+    // Merged ahead of the app, whose fallback would otherwise answer /mcp.
+    mcp.merge(api)
 }
 
 const DEFAULT_PAGE_SIZE: u32 = 50;

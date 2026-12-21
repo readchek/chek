@@ -2,6 +2,16 @@
 
 `@readchek/mcp` lets Claude, Codex and other MCP clients use your Chek server. They can search your libraries and sources, read and save reading progress, manage extensions, and save a whole chapter as a PDF or CBZ.
 
+## Connect without installing anything
+
+Chek servers newer than 0.5.4 serve MCP themselves at `/mcp`. Add the address, and your client opens a Chek page in your browser to sign in:
+
+- Claude Code: `claude mcp add --transport http chek https://your-server/mcp`, then run `/mcp` to sign in.
+- Codex: `codex mcp add chek --url https://your-server/mcp`, then `codex mcp login chek`.
+- Claude on the web and desktop: add a custom connector with the address `https://your-server/mcp`.
+
+The server needs to be reachable over https from wherever the client runs. Use this package instead for an older server, or to save exported chapters straight to your computer.
+
 ## Set it up
 
 You need Node.js 20 or later.

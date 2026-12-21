@@ -46,6 +46,13 @@ tags:
       An [OPDS 2](https://drafts.opds.io/opds-2.0) catalog for other reader
       apps. Unauthenticated requests get a Basic challenge and an
       Authentication for OPDS document.
+  - name: MCP
+    description: |
+      The API as a [Model Context Protocol](https://modelcontextprotocol.io)
+      server for assistants such as Claude and Codex, with OAuth 2.1 sign-in
+      as the MCP authorization spec describes. Clients start from `/mcp`'s
+      401 and need nothing but the server's address. Access tokens are
+      ordinary session tokens, labelled with the client's name.
 paths:
   /verify:
     get:
@@ -3099,6 +3106,221 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "500":
           $ref: "#/components/responses/Internal"
+  /mcp:
+    post:
+      tags: [MCP]
+      operationId: mcpMessage
+      summary: Send an MCP message
+      description: |
+        Streamable HTTP. Serves protocol 2026-07-28 statelessly, with the
+        version in each request's `_meta`, and 2025-11-25, 2025-06-18 and
+        2025-03-26 after `initialize`. Answers are JSON, never a stream, and
+        no `Mcp-Session-Id` is issued. Tools: `findOperations`,
+        `describeOperation`, `callOperation` (any operation in this file but
+        OPDS and MCP, run as the caller) and `exportChapter`. Files come
+        back as a link under `/mcp/downloads` that works for an hour.
+        Without a valid token the answer is 401 with
+        `WWW-Authenticate: Bearer resource_metadata="…"` (RFC 9728).
+        Requests with an `Origin` other than this server's or the web app's
+        are refused.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              description: A JSON-RPC 2.0 request or notification.
+      responses:
+        "200":
+          description: The JSON-RPC response.
+          content:
+            application/json:
+              schema:
+                type: object
+        "202":
+          description: A notification was accepted.
+        "400":
+          description: The body isn't JSON.
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+  /mcp/downloads/{key}:
+    get:
+      tags: [MCP]
+      operationId: getMcpDownload
+      summary: Download a file a tool made
+      description: The link is the credential, and it expires an hour after the tool made it.
+      security: []
+      parameters:
+        - name: key
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: The file.
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        "404":
+          description: The link has expired.
+  /.well-known/oauth-protected-resource/mcp:
+    get:
+      tags: [MCP]
+      operationId: getProtectedResourceMetadata
+      summary: Find where MCP clients sign in
+      description: |
+        OAuth 2.0 Protected Resource Metadata (RFC 9728). Also served at
+        `/.well-known/oauth-protected-resource`. Addresses use
+        `CHEK_PUBLIC_URL`, or else the request's `Host` and
+        `X-Forwarded-Proto`.
+      security: []
+      responses:
+        "200":
+          description: The metadata.
+          content:
+            application/json:
+              schema:
+                type: object
+  /.well-known/oauth-authorization-server:
+    get:
+      tags: [MCP]
+      operationId: getAuthorizationServerMetadata
+      summary: Describe the OAuth server
+      description: |
+        OAuth 2.0 Authorization Server Metadata (RFC 8414). Clients identify
+        themselves with a Client ID Metadata Document (an https URL as
+        `client_id`) or register first. Only public clients with PKCE S256
+        and the authorization code grant are supported.
+      security: []
+      responses:
+        "200":
+          description: The metadata.
+          content:
+            application/json:
+              schema:
+                type: object
+  /oauth/register:
+    post:
+      tags: [MCP]
+      operationId: registerOAuthClient
+      summary: Register an MCP client
+      description: |
+        Dynamic Client Registration (RFC 7591), kept for clients without a
+        Client ID Metadata Document. Registration is stateless: the returned
+        `client_id` holds the name and redirect addresses. Redirect
+        addresses must be https, loopback http (which matches any port), or
+        an app's own scheme.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [redirect_uris]
+              properties:
+                redirect_uris:
+                  type: array
+                  maxItems: 10
+                  items:
+                    type: string
+                client_name:
+                  type: string
+      responses:
+        "201":
+          description: Registered.
+          content:
+            application/json:
+              schema:
+                type: object
+        "400":
+          description: The metadata is invalid (`invalid_client_metadata` or `invalid_redirect_uri`).
+  /oauth/authorize:
+    get:
+      tags: [MCP]
+      operationId: authorizeOAuthClient
+      summary: Open the sign-in page for an MCP client
+      description: |
+        A page where the person signs in with a password or a sign-in
+        provider to let the client act for them. Requires
+        `response_type=code` and PKCE S256. A `resource` must be this
+        server's `/mcp`. On success the browser goes back to the client
+        with `code`, `state` and `iss` (RFC 9207). The person has 10
+        minutes.
+      security: []
+      parameters:
+        - { name: client_id, in: query, required: true, schema: { type: string } }
+        - { name: redirect_uri, in: query, schema: { type: string } }
+        - { name: response_type, in: query, required: true, schema: { type: string, enum: [code] } }
+        - { name: code_challenge, in: query, required: true, schema: { type: string } }
+        - { name: code_challenge_method, in: query, required: true, schema: { type: string, enum: [S256] } }
+        - { name: state, in: query, schema: { type: string } }
+        - { name: resource, in: query, schema: { type: string } }
+      responses:
+        "200":
+          description: The sign-in page.
+          content:
+            text/html:
+              schema:
+                type: string
+        "303":
+          description: Back to the client with an error.
+        "400":
+          description: The client or its redirect address is unknown, so there is nowhere safe to send the error.
+  /oauth/token:
+    post:
+      tags: [MCP]
+      operationId: exchangeOAuthCode
+      summary: Trade an OAuth code for a token
+      description: |
+        The authorization code grant with PKCE. Each code works once, for a
+        minute. The token is a session token that lasts 90 days from its
+        last use, so there is no refresh token.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [grant_type, code, client_id, code_verifier]
+              properties:
+                grant_type:
+                  type: string
+                  enum: [authorization_code]
+                code:
+                  type: string
+                client_id:
+                  type: string
+                redirect_uri:
+                  type: string
+                code_verifier:
+                  type: string
+                resource:
+                  type: string
+      responses:
+        "200":
+          description: The token.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [access_token, token_type, expires_in]
+                properties:
+                  access_token:
+                    type: string
+                  token_type:
+                    type: string
+                    enum: [Bearer]
+                  expires_in:
+                    type: integer
+        "400":
+          description: An OAuth error, such as `invalid_grant`.
   /opds/v2/catalog:
     get:
       tags: [OPDS]

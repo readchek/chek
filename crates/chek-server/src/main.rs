@@ -13,6 +13,8 @@ mod edits;
 mod extensions;
 mod installs;
 mod limit;
+mod mcp;
+mod oauth;
 mod oidc;
 mod opds;
 mod progress;
@@ -100,7 +102,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         )?),
         progress_writes: remote::progress_writer(chek_library::http_client()?),
         oidc: Arc::new(oidc::Oidc::new(
-            config.public_url,
+            config.public_url.clone(),
             config.oidc_providers,
             config.oidc_redirects,
         )),
@@ -110,6 +112,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         web_origins: Arc::new(config.web_origins),
         web_links: Arc::default(),
         web_dir: config.web_dir,
+        public_url: config.public_url,
+        oauth: Arc::default(),
     };
     if let Some(callback) = state.oidc.callback_url() {
         info!(%callback, "sign-in providers send people back to this address; register it with each provider");
