@@ -1,4 +1,4 @@
-import { mkdir } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { zipSync } from "fflate";
@@ -44,7 +44,7 @@ function safeName(name: string): string {
 
 async function write(path: string, bytes: Uint8Array): Promise<void> {
 	await mkdir(dirname(path), { recursive: true });
-	await Bun.write(path, bytes);
+	await writeFile(path, bytes);
 }
 
 /** Runs `task` over `items` with at most `limit` running at once, keeping order. */

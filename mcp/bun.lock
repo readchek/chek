@@ -4,19 +4,17 @@
   "workspaces": {
     "": {
       "name": "@readchek/mcp",
-      "dependencies": {
+      "devDependencies": {
         "@jsquash/avif": "^2.1.1",
         "@jsquash/jpeg": "^1.6.0",
         "@jsquash/webp": "^1.5.0",
         "@modelcontextprotocol/sdk": "^1.32.3",
+        "@types/bun": "^1.5.0",
         "fflate": "^0.8.4",
         "pdf-lib": "^1.17.1",
+        "typescript": "^7.1.2",
         "yaml": "^2.9.1",
         "zod": "^4.6.7",
-      },
-      "devDependencies": {
-        "@types/bun": "^1.5.0",
-        "typescript": "^7.1.2",
       },
     },
   },

@@ -236,7 +236,10 @@ their own repositories, and `chek ext build` builds them into a repository folde
   token never appears in a URL, and a code caught by another app is useless
   without the verifier. Redirect URIs must start with the public URL or a
   prefix in `CHEK_OIDC_REDIRECTS` (`chek://` by default), so a sign-in link
-  can't deliver someone's code to a stranger's site.
+  can't deliver someone's code to a stranger's site. Plain `http` addresses
+  on `127.0.0.1` or `[::1]` are allowed at any port, for command-line apps
+  such as `mcp/` (RFC 8252); a code sent there stays on the person's own
+  machine. `localhost` isn't, since it can resolve elsewhere.
 - Chek trades the provider's code with its client secret and PKCE, and checks
   the ID token's issuer, audience, expiry and nonce. The signature isn't
   checked: the token comes straight from the provider over TLS, which OpenID

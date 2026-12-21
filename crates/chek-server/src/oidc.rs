@@ -168,10 +168,11 @@ impl Oidc {
         if url.fragment().is_some() {
             return Err(ApiError::bad_request("redirectUri can't have a fragment"));
         }
-        if !self
-            .client_redirects
-            .iter()
-            .any(|p| redirect_allowed(p, &url))
+        if !is_loopback_redirect(&url)
+            && !self
+                .client_redirects
+                .iter()
+                .any(|p| redirect_allowed(p, &url))
         {
             return Err(ApiError::bad_request(format!(
                 "redirectUri must start with one of {:?}; the server's admin can allow more in CHEK_OIDC_REDIRECTS",
@@ -192,6 +193,20 @@ fn redirect_allowed(prefix: &str, url: &Url) -> bool {
         }
         _ => url.as_str().starts_with(prefix),
     }
+}
+
+/// Whether `url` is a loopback address on any port, where command-line apps
+/// such as chek-mcp listen for the code (RFC 8252 section 7.3). Only IP
+/// literals count: `localhost` can resolve elsewhere. A code sent there
+/// reaches only a program on the same machine as the browser, and is useless
+/// without that program's PKCE verifier.
+fn is_loopback_redirect(url: &Url) -> bool {
+    url.scheme() == "http"
+        && url.host_str().is_some_and(|host| {
+            host.trim_matches(['[', ']'])
+                .parse::<std::net::IpAddr>()
+                .is_ok_and(|ip| ip.is_loopback())
+        })
 }
 
 #[derive(Serialize)]
@@ -848,4 +863,36 @@ fn clean_name(name: &str) -> String {
         .collect::<String>()
         .trim()
         .to_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Command-line apps get the code on a loopback port of their own; other
+    /// plain-http hosts must still be allowed explicitly.
+    #[test]
+    fn loopback_redirects_are_allowed() {
+        let oidc = Oidc::new(
+            Url::parse("https://chek.example").ok(),
+            Vec::new(),
+            vec!["chek://".to_owned()],
+        );
+        for allowed in [
+            "http://127.0.0.1:53124/callback",
+            "http://[::1]:8000/callback",
+            "https://chek.example/app",
+            "chek://signed-in",
+        ] {
+            assert!(oidc.client_redirect(allowed).is_ok(), "{allowed}");
+        }
+        for refused in [
+            "http://localhost:53124/callback",
+            "https://127.0.0.1:53124/callback",
+            "http://192.168.1.2:53124/callback",
+            "http://chek.example.evil.test/",
+        ] {
+            assert!(oidc.client_redirect(refused).is_err(), "{refused}");
+        }
+    }
 }

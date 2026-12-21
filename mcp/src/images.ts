@@ -1,10 +1,11 @@
+import { existsSync } from "node:fs";
+import { readFile } from "node:fs/promises";
+import { createRequire } from "node:module";
+import { basename } from "node:path";
+import { fileURLToPath } from "node:url";
 import decodeAvif, { init as initAvif } from "@jsquash/avif/decode";
 import encodeJpeg, { init as initJpeg } from "@jsquash/jpeg/encode";
 import decodeWebp, { init as initWebp } from "@jsquash/webp/decode";
-// Imported as files so `bun build --compile` embeds the codecs in the binary.
-import avifWasm from "../node_modules/@jsquash/avif/codec/dec/avif_dec.wasm" with { type: "file" };
-import jpegWasm from "../node_modules/@jsquash/jpeg/codec/enc/mozjpeg_enc.wasm" with { type: "file" };
-import webpWasm from "../node_modules/@jsquash/webp/codec/dec/webp_dec.wasm" with { type: "file" };
 
 export type ImageType = "jpeg" | "png" | "webp" | "avif" | "gif" | "unknown";
 
@@ -28,14 +29,30 @@ export const extensionFor: Record<ImageType, string> = {
 	unknown: "bin",
 };
 
+/**
+ * Finds a codec next to the bundle, where the build copies them, or in
+ * node_modules when running from source.
+ */
+async function compile(specifier: string): Promise<WebAssembly.Module> {
+	const bundled = fileURLToPath(new URL(`./${basename(specifier)}`, import.meta.url));
+	const path = existsSync(bundled) ? bundled : createRequire(import.meta.url).resolve(specifier);
+	return new WebAssembly.Module(await readFile(path));
+}
+
+export const codecFiles = [
+	"@jsquash/webp/codec/dec/webp_dec.wasm",
+	"@jsquash/avif/codec/dec/avif_dec.wasm",
+	"@jsquash/jpeg/codec/enc/mozjpeg_enc.wasm",
+] as const;
+
 let codecs: Promise<void> | undefined;
 
 function loadCodecs(): Promise<void> {
-	const compile = async (path: string) => new WebAssembly.Module(await Bun.file(path).arrayBuffer());
+	const [webp, avif, jpeg] = codecFiles;
 	codecs ??= Promise.all([
-		compile(webpWasm).then((module) => initWebp(module)),
-		compile(avifWasm).then((module) => initAvif(module)),
-		compile(jpegWasm).then((module) => initJpeg(module)),
+		compile(webp).then((module) => initWebp(module)),
+		compile(avif).then((module) => initAvif(module)),
+		compile(jpeg).then((module) => initJpeg(module)),
 	]).then(() => undefined);
 	return codecs;
 }

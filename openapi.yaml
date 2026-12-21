@@ -3699,7 +3699,9 @@ components:
           description: |
             Where to send the browser after sign-in. Must start with the
             server's public URL or a prefix in `CHEK_OIDC_REDIRECTS`
-            (`chek://` by default).
+            (`chek://` by default), or be an `http` address on `127.0.0.1`
+            or `[::1]` at any port, where command-line apps listen for the
+            code (RFC 8252).
         codeChallenge:
           type: string
           minLength: 43

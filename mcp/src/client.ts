@@ -1,6 +1,8 @@
+import { readFile } from "node:fs/promises";
+import { loadSession } from "./session.ts";
 import type { Operation } from "./spec.ts";
 
-/** Where the server is and who to sign in as, read from the environment. */
+/** Where the server is and how to sign in to it. */
 export interface Config {
 	baseUrl: string;
 	token?: string;
@@ -8,10 +10,27 @@ export interface Config {
 	password?: string;
 }
 
-export function readConfig(env: Record<string, string | undefined> = process.env): Config {
-	const baseUrl = env.CHEK_URL?.replace(/\/+$/, "");
-	if (!baseUrl) throw new Error("Set CHEK_URL to your Chek server, such as https://chek.example.com");
-	return { baseUrl, token: env.CHEK_TOKEN, name: env.CHEK_NAME, password: env.CHEK_PASSWORD };
+export const notSignedIn = "Not signed in to Chek. Run `npx -y @readchek/mcp login` in a terminal, then try again.";
+
+export function normalizeUrl(url: string): string {
+	const withScheme = /^https?:\/\//i.test(url) ? url : `https://${url}`;
+	return withScheme.replace(/\/+$/, "");
+}
+
+/**
+ * Reads the environment first, so CI and scripts can pass credentials, then
+ * the session `chek-mcp login` saved.
+ */
+export async function readConfig(env: Record<string, string | undefined> = process.env): Promise<Config> {
+	const saved = await loadSession();
+	const envUrl = env.CHEK_URL ? normalizeUrl(env.CHEK_URL) : undefined;
+	if (env.CHEK_TOKEN || (env.CHEK_NAME && env.CHEK_PASSWORD)) {
+		const baseUrl = envUrl ?? saved?.url;
+		if (!baseUrl) throw new Error("Set CHEK_URL along with CHEK_TOKEN or CHEK_NAME and CHEK_PASSWORD");
+		return { baseUrl, token: env.CHEK_TOKEN, name: env.CHEK_NAME, password: env.CHEK_PASSWORD };
+	}
+	if (saved && (!envUrl || envUrl === saved.url)) return { baseUrl: saved.url, token: saved.token };
+	throw new Error(notSignedIn);
 }
 
 /** A response from the server, with its body read as bytes. */
@@ -27,43 +46,69 @@ export class ChekError extends Error {
 		readonly status: number,
 		readonly body: string,
 	) {
-		super(`Chek answered ${status}: ${body || "(no body)"}`);
+		super(
+			status === 401
+				? `Chek answered 401: the session has ended. ${notSignedIn}`
+				: `Chek answered ${status}: ${body || "(no body)"}`,
+		);
 	}
 }
 
-export class ChekClient {
-	private token: string | undefined;
+export async function signInWithPassword(
+	baseUrl: string,
+	name: string,
+	password: string,
+	device?: string,
+): Promise<{ token: string; user: { name: string } }> {
+	const response = await fetch(`${baseUrl}/api/v1/auth/sign-in`, {
+		method: "POST",
+		headers: { "content-type": "application/json" },
+		body: JSON.stringify(device ? { name, password, device } : { name, password }),
+	});
+	if (!response.ok) {
+		const body = await response.text();
+		throw new Error(`Sign-in failed (${response.status}): ${body || response.statusText}`);
+	}
+	return (await response.json()) as { token: string; user: { name: string } };
+}
 
-	constructor(readonly config: Config) {
-		this.token = config.token;
+/** Loads its config on first use, so the MCP server starts and lists tools before anyone signs in. */
+export class ChekClient {
+	private config: Promise<Config> | undefined;
+
+	constructor(private readonly load: () => Promise<Config> = () => readConfig()) {}
+
+	private currentConfig(): Promise<Config> {
+		this.config ??= this.load().catch((error: unknown) => {
+			// Try again on the next call, after the person has signed in.
+			this.config = undefined;
+			throw error;
+		});
+		return this.config;
 	}
 
-	private async signIn(): Promise<string> {
-		const { name, password } = this.config;
-		if (!name || !password) {
-			throw new Error("Set CHEK_TOKEN, or CHEK_NAME and CHEK_PASSWORD, to sign in to Chek");
-		}
-		const response = await fetch(`${this.config.baseUrl}/api/v1/auth/sign-in`, {
-			method: "POST",
-			headers: { "content-type": "application/json" },
-			body: JSON.stringify({ name, password }),
-		});
-		if (!response.ok) throw new ChekError(response.status, await response.text());
-		const session = (await response.json()) as { token: string };
-		this.token = session.token;
+	private async signIn(config: Config): Promise<string> {
+		if (!config.name || !config.password) throw new Error(notSignedIn);
+		const session = await signInWithPassword(config.baseUrl, config.name, config.password);
+		config.token = session.token;
 		return session.token;
 	}
 
-	/** Fetches a path on the server, signing in first if needed and once more if the token expired. */
+	/** Fetches a path on the server. Signs in again once when a password is set and the token expired. */
 	async fetch(path: string, init: RequestInit = {}): Promise<Answer> {
+		const config = await this.currentConfig();
 		const send = async (token: string) => {
 			const headers = new Headers(init.headers);
 			headers.set("authorization", `Bearer ${token}`);
-			return fetch(new URL(path.replace(/^\/+/, ""), `${this.config.baseUrl}/`), { ...init, headers });
+			return fetch(new URL(path.replace(/^\/+/, ""), `${config.baseUrl}/`), { ...init, headers });
 		};
-		let response = await send(this.token ?? (await this.signIn()));
-		if (response.status === 401 && this.config.name && this.config.password) {
-			response = await send(await this.signIn());
+		let response = await send(config.token ?? (await this.signIn(config)));
+		if (response.status === 401 && config.name && config.password) {
+			response = await send(await this.signIn(config));
+		}
+		if (response.status === 401) {
+			// A new login may have replaced the saved session since this process started.
+			this.config = undefined;
 		}
 		const bytes = new Uint8Array(await response.arrayBuffer());
 		if (!response.ok) throw new ChekError(response.status, new TextDecoder().decode(bytes));
@@ -104,9 +149,9 @@ export class ChekClient {
 			init.headers = { "content-type": "application/json" };
 		} else if (operation.body?.kind === "file") {
 			if (typeof args.bodyFile !== "string") throw new Error(`${operation.id} needs bodyFile, a local file path`);
-			init.body = await Bun.file(args.bodyFile).bytes();
+			init.body = await readFile(args.bodyFile);
 			init.headers = { "content-type": operation.body.mediaType };
 		}
-		return this.fetch(`${path.slice(1)}${search}`, init);
+		return this.fetch(`${path}${search}`, init);
 	}
 }
