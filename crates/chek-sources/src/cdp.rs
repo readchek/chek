@@ -210,19 +210,14 @@ fn serve(
         Some(&session),
     )?;
     let version = cdp.call("Browser.getVersion", json!({}), None)?;
-    let saved_agent = start
-        .get("userAgent")
-        .and_then(Value::as_str)
-        .filter(|a| !a.is_empty());
-    let agent = saved_agent
-        .or_else(|| version["userAgent"].as_str())
+    let agent = version["userAgent"]
+        .as_str()
+        .filter(|a| !a.is_empty())
         .ok_or("Chromium returned no user agent")?
         .to_owned();
-    // Solver clearance cookies must travel with the user agent that earned them,
-    // including when Chromium makes the network requests itself.
-    if cdp.native_sites.is_none()
-        || (saved_agent.is_some() && version["userAgent"].as_str() != Some(agent.as_str()))
-    {
+    // Keep relayed requests using the browser's own user agent, matching its
+    // fingerprint, when Chromium isn't making the network requests itself.
+    if cdp.native_sites.is_none() {
         cdp.call(
             "Network.setUserAgentOverride",
             json!({"userAgent":agent}),
