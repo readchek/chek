@@ -1,0 +1,290 @@
+//! Assistants signing in with OAuth and using the API through `/mcp`.
+
+use base64::Engine as _;
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use reqwest::StatusCode;
+use reqwest::header::{LOCATION, WWW_AUTHENTICATE};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+
+use super::{PASSWORD, Server, body};
+
+const VERIFIER: &str = "a-code-verifier-of-at-least-forty-three-characters";
+const REDIRECT: &str = "http://127.0.0.1/callback";
+
+fn field(html: &str, name: &str) -> String {
+    let marker = format!("name=\"{name}\" value=\"");
+    let start = html.find(&marker).expect("the form has the field") + marker.len();
+    html[start..].split('"').next().unwrap().to_owned()
+}
+
+fn query(url: &str, key: &str) -> Option<String> {
+    reqwest::Url::parse(url)
+        .unwrap()
+        .query_pairs()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| v.into_owned())
+}
+
+async fn rpc(server: &Server, token: &str, method: &str, params: Value) -> Value {
+    let response = server
+        .post("/mcp")
+        .bearer_auth(token)
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    body(response).await
+}
+
+/// An MCP client finds how to sign in from `/mcp`'s 401, registers, sends
+/// the person to sign in, trades the code for a token and calls the API.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_signs_in_with_oauth_and_calls_the_api() {
+    let server = Server::start().await;
+    let admin = server.admin().await;
+    let base = server.url("");
+
+    let response = server
+        .post("/mcp")
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    let challenge = response.headers()[WWW_AUTHENTICATE]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    assert!(challenge.contains(&format!(
+        "resource_metadata=\"{base}/.well-known/oauth-protected-resource/mcp\""
+    )));
+    let resource = body(
+        server
+            .get("/.well-known/oauth-protected-resource/mcp")
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(resource["resource"], format!("{base}/mcp"));
+    let metadata = body(
+        server
+            .get("/.well-known/oauth-authorization-server")
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(metadata["issuer"], base);
+    assert_eq!(
+        metadata["code_challenge_methods_supported"],
+        json!(["S256"])
+    );
+
+    let registered = body(
+        server
+            .post("/oauth/register")
+            .json(&json!({ "client_name": "Test Assistant", "redirect_uris": [REDIRECT] }))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let client_id = registered["client_id"].as_str().unwrap().to_owned();
+
+    // The browser doesn't follow the redirect back to the client.
+    let browser = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(VERIFIER.as_bytes()));
+    // A loopback client picks its port when it starts.
+    let redirect = "http://127.0.0.1:49152/callback";
+    let page = browser
+        .get(server.url("/oauth/authorize"))
+        .query(&[
+            ("response_type", "code"),
+            ("client_id", &client_id),
+            ("redirect_uri", redirect),
+            ("state", "opaque"),
+            ("code_challenge", &challenge),
+            ("code_challenge_method", "S256"),
+            ("resource", &format!("{base}/mcp")),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(page.contains("Let Test Assistant use your Chek library"));
+
+    let response = browser
+        .post(server.url("/oauth/authorize"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(
+            serde_urlencoded::to_string([
+                ("request", field(&page, "request").as_str()),
+                ("name", "admin"),
+                ("password", PASSWORD),
+            ])
+            .unwrap(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let back = response.headers()[LOCATION].to_str().unwrap().to_owned();
+    assert!(back.starts_with(redirect));
+    assert_eq!(query(&back, "state").as_deref(), Some("opaque"));
+    assert_eq!(query(&back, "iss").as_deref(), Some(base.as_str()));
+    let code = query(&back, "code").unwrap();
+
+    let wrong = server
+        .post("/oauth/token")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(
+            serde_urlencoded::to_string([
+                ("grant_type", "authorization_code"),
+                ("code", code.as_str()),
+                ("client_id", client_id.as_str()),
+                ("redirect_uri", redirect),
+                (
+                    "code_verifier",
+                    "not-the-verifier-not-the-verifier-not-the-verifier",
+                ),
+            ])
+            .unwrap(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(wrong.status(), StatusCode::BAD_REQUEST);
+    // Each code gets one try, so a stolen code guessed at is spent.
+    let spent = server
+        .post("/oauth/token")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(
+            serde_urlencoded::to_string([
+                ("grant_type", "authorization_code"),
+                ("code", code.as_str()),
+                ("client_id", client_id.as_str()),
+                ("redirect_uri", redirect),
+                ("code_verifier", VERIFIER),
+            ])
+            .unwrap(),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(body(spent).await["error"], "invalid_grant");
+
+    // Signing in again, with the right verifier this time.
+    let page = browser
+        .get(server.url("/oauth/authorize"))
+        .query(&[
+            ("response_type", "code"),
+            ("client_id", &client_id),
+            ("redirect_uri", redirect),
+            ("code_challenge", &challenge),
+            ("code_challenge_method", "S256"),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let response = browser
+        .post(server.url("/oauth/authorize"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(
+            serde_urlencoded::to_string([
+                ("request", field(&page, "request").as_str()),
+                ("name", "admin"),
+                ("password", PASSWORD),
+            ])
+            .unwrap(),
+        )
+        .send()
+        .await
+        .unwrap();
+    let code = query(response.headers()[LOCATION].to_str().unwrap(), "code").unwrap();
+    let tokens = body(
+        server
+            .post("/oauth/token")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(
+                serde_urlencoded::to_string([
+                    ("grant_type", "authorization_code"),
+                    ("code", code.as_str()),
+                    ("client_id", client_id.as_str()),
+                    ("redirect_uri", redirect),
+                    ("code_verifier", VERIFIER),
+                ])
+                .unwrap(),
+            )
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let token = tokens["access_token"].as_str().unwrap().to_owned();
+    assert_eq!(tokens["token_type"], "Bearer");
+
+    // A modern client sends its version with every request.
+    let meta = json!({ "_meta": { "io.modelcontextprotocol/protocolVersion": "2026-07-28" } });
+    let tools = rpc(&server, &token, "tools/list", meta.clone()).await;
+    assert_eq!(tools["result"]["resultType"], "complete");
+    let names: Vec<&str> = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "findOperations",
+            "describeOperation",
+            "callOperation",
+            "exportChapter"
+        ]
+    );
+
+    let mut params = meta.clone();
+    params["name"] = json!("callOperation");
+    params["arguments"] = json!({ "operationId": "listSessions" });
+    let called = rpc(&server, &token, "tools/call", params).await;
+    let text = called["result"]["content"][0]["text"].as_str().unwrap();
+    let sessions: Value = serde_json::from_str(text).unwrap();
+    // The person sees the assistant among their devices, and can end it there.
+    assert!(
+        sessions
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["device"] == "Test Assistant (MCP)" && s["current"] == true)
+    );
+
+    let unsupported = rpc(
+        &server,
+        &token,
+        "tools/list",
+        json!({ "_meta": { "io.modelcontextprotocol/protocolVersion": "1900-01-01" } }),
+    )
+    .await;
+    assert_eq!(unsupported["error"]["code"], -32022);
+
+    // A legacy client opens with initialize instead.
+    let initialized = rpc(
+        &server,
+        &admin,
+        "initialize",
+        json!({ "protocolVersion": "2025-06-18" }),
+    )
+    .await;
+    assert_eq!(initialized["result"]["protocolVersion"], "2025-06-18");
+}

@@ -31,7 +31,7 @@ export interface Operation {
 // Routes that only make sense in a browser, plus OPDS, which repeats the
 // catalog for other reader apps.
 const skippedOperations = new Set(["verificationPage", "signInCallback"]);
-const skippedTags = new Set(["OPDS"]);
+const skippedTags = new Set(["OPDS", "MCP"]);
 
 const spec = parse(specText) as {
 	info: { version: string };
