@@ -1,0 +1,31 @@
+{
+	"name": "@readchek/mcp",
+	"version": "0.1.0",
+	"private": true,
+	"description": "MCP server and CLI for the Chek server API, built from openapi.yaml",
+	"type": "module",
+	"bin": {
+		"chek-mcp": "src/main.ts"
+	},
+	"scripts": {
+		"start": "bun src/main.ts",
+		"typecheck": "tsc --noEmit",
+		"test": "bun test",
+		"build": "bun build src/main.ts --target=node --outfile dist/chek-mcp.js",
+		"compile": "bun build src/main.ts --compile --outfile dist/chek-mcp"
+	},
+	"dependencies": {
+		"@jsquash/avif": "^2.1.1",
+		"@jsquash/jpeg": "^1.6.0",
+		"@jsquash/webp": "^1.5.0",
+		"@modelcontextprotocol/sdk": "^1.32.3",
+		"fflate": "^0.8.4",
+		"pdf-lib": "^1.17.1",
+		"yaml": "^2.9.1",
+		"zod": "^4.6.7"
+	},
+	"devDependencies": {
+		"@types/bun": "^1.5.0",
+		"typescript": "^7.1.2"
+	}
+}
