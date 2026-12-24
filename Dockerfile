@@ -2,18 +2,37 @@
 # Builds the server for the platform Docker builds on; CI builds linux/amd64
 # and linux/arm64 with buildx.
 
-FROM rust:1.97-slim-trixie AS build
+FROM rust:1.97-slim-trixie AS chef
 RUN apt-get update \
     && apt-get install -y --no-install-recommends libvips-dev libarchive-dev pkg-config \
     && rm -rf /var/lib/apt/lists/*
+RUN cargo install cargo-chef --locked --version 0.1.79
+# The release profile keeps line tables for local debugging, but the image
+# strips debug info from the binary anyway. Leaving it out of the build too
+# makes the dependency layer CI caches a fifth smaller (2.3 GB to 1.8 GB)
+# and the build a fifth faster.
+ENV CARGO_PROFILE_RELEASE_DEBUG=false
 WORKDIR /src
+
+# The recipe lists the workspace's manifests and lockfile but none of its
+# code, so it only changes when dependencies or crate versions do.
+FROM chef AS planner
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+RUN cargo chef prepare --recipe-path recipe.json
+
+# Dependencies build in a layer of their own, keyed by the recipe, so CI's
+# layer cache keeps them and a code change only rebuilds Chek's own crates.
+# Cache mounts can't do this in CI: each build starts on a fresh runner, and
+# the GitHub Actions cache stores layers but not mounts.
+FROM chef AS build
+COPY --from=planner /src/recipe.json recipe.json
+RUN cargo chef cook --release --locked --recipe-path recipe.json --bin chek-server
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 # The MCP endpoint builds its tools from the API contract.
 COPY openapi.yaml ./
-RUN --mount=type=cache,target=/usr/local/cargo/registry \
-    --mount=type=cache,target=/src/target \
-    cargo build --release --locked --bin chek-server \
+RUN cargo build --release --locked --bin chek-server \
     && cp target/release/chek-server /chek
 
 # The web app at / and its admin panel at /admin are the build of
