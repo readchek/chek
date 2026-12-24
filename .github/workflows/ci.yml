@@ -26,27 +26,26 @@ jobs:
     # variable is "true", and on GitHub's runners otherwise. Fork pull requests
     # always use GitHub's runners. See .github/RUNNERS.md.
     runs-on: ${{ vars.SELF_HOSTED_LINUX == 'true' && github.event.pull_request.head.repo.fork != true && fromJSON('["self-hosted","chek-linux"]') || 'ubuntu-latest' }}
-    # On the server the job runs in the image the Dockerfile builds with, and
-    # Docker volumes keep the registry, target directory and apt downloads
-    # between runs, which is faster than restoring a cache from GitHub.
-    container: ${{ vars.SELF_HOSTED_LINUX == 'true' && github.event.pull_request.head.repo.fork != true && fromJSON('{"image":"rust:1.97-slim-trixie","volumes":["chek-cargo-registry:/usr/local/cargo/registry","chek-cargo-target:/cargo-target","chek-apt-cache:/var/cache/apt","chek-apt-lists:/var/lib/apt/lists"]}') || '' }}
+    # Its slowest run took 5 minutes. A stuck run stops here instead of
+    # holding the server for GitHub's six-hour limit.
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
+      # On the server, Cargo runs in a container of the image in
+      # .github/ci/rust.Dockerfile, and Docker volumes keep the registry and
+      # target directory between runs, which is faster than restoring a cache
+      # from GitHub. Docker keeps the image too, so building it takes a second
+      # unless the file or the week changed.
       - name: Set up the server's container
         if: runner.environment == 'self-hosted'
         run: |
-          # Keep downloaded packages in the apt volumes, and refresh the package
-          # lists at most daily, so most runs install without downloading.
-          rm -f /etc/apt/apt.conf.d/docker-clean
-          echo 'Binary::apt::APT::Keep-Downloaded-Packages "true";' > /etc/apt/apt.conf.d/keep-cache
-          packages="libvips-dev libarchive-dev pkg-config"
-          if [ -z "$(find /var/lib/apt/lists -maxdepth 1 -name '*Packages*' -mmin -1440)" ]; then
-            apt-get update
-          fi
-          apt-get install -y --no-install-recommends $packages \
-            || { apt-get update && apt-get install -y --no-install-recommends $packages; }
-          rustup component add rustfmt clippy
-          echo CARGO_TARGET_DIR=/cargo-target >> "$GITHUB_ENV"
+          docker build --quiet --build-arg WEEK="$(date +%G-%V)" \
+            -t chek-ci-rust -f .github/ci/rust.Dockerfile .github/ci
+          echo "CARGO=docker run --rm \
+            -v chek-cargo-registry:/usr/local/cargo/registry \
+            -v chek-cargo-target:/cargo-target -e CARGO_TARGET_DIR=/cargo-target \
+            -e CARGO_TERM_COLOR -e RUSTFLAGS -e CARGO_PROFILE_DEV_DEBUG -e CI \
+            -v $GITHUB_WORKSPACE:/src -w /src chek-ci-rust cargo" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@1.97
         if: runner.environment == 'github-hosted'
         with:
@@ -58,9 +57,12 @@ jobs:
         with:
           packages: libvips-dev libarchive-dev
           version: 1
-      - run: cargo fmt --all --check
-      - run: cargo clippy --locked --all-targets
-      - run: cargo test --locked
+      - name: Use the runner's Cargo
+        if: runner.environment == 'github-hosted'
+        run: echo CARGO=cargo >> "$GITHUB_ENV"
+      - run: $CARGO fmt --all --check
+      - run: $CARGO clippy --locked --all-targets
+      - run: $CARGO test --locked
 
   openapi:
     name: OpenAPI
