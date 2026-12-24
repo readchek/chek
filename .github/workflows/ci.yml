@@ -30,6 +30,12 @@ jobs:
     # holding the server for GitHub's six-hour limit.
     timeout-minutes: 20
     steps:
+      # Cargo runs as root in its container, and the job ran in a root
+      # container before, so files in the workspace can belong to root, which
+      # stops checkout from cleaning it. Hand them back to the runner's user.
+      - name: Take back the workspace
+        if: runner.environment == 'self-hosted'
+        run: docker run --rm -v "$GITHUB_WORKSPACE:/w" rust:1.97-slim-trixie chown -R "$(id -u):$(id -g)" /w
       - uses: actions/checkout@v7
       # On the server, Cargo runs in a container of the image in
       # .github/ci/rust.Dockerfile, and Docker volumes keep the registry and
