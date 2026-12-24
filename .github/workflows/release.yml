@@ -3,7 +3,8 @@ name: Release
 # Cuts a release: tags `main` with the version, pushes the tag, writes the
 # release page on GitHub and starts the Publish image workflow on the tag,
 # which pushes ghcr.io/readchek/chek under the version, its minor series
-# and `latest`. Run it from the Actions tab. Tagging by hand
+# and `latest`, and the Release the CLI workflow, which attaches the
+# `chek` command to the release page. Run it from the Actions tab. Tagging by hand
 # (`git tag 0.1.0 && git push origin 0.1.0`) starts the publish on its own
 # but writes no release page.
 on:
@@ -56,3 +57,10 @@ jobs:
           VERSION: ${{ inputs.version }}
         # A tag pushed with the Actions token starts no workflow by itself.
         run: gh workflow run publish.yml --ref "$VERSION"
+      - name: Release the CLI
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ inputs.version }}
+        # Attaches prebuilt `chek` commands to the release page, for
+        # extension repositories to download.
+        run: gh workflow run cli.yml --ref "$VERSION"
