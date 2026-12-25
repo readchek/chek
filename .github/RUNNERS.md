@@ -28,8 +28,13 @@ covers installing Docker and the runner. The job needs a runner with the
    Actions → Variables**. Set it to `false` while the server is down, or queued
    jobs wait for it.
 
-The job runs in the `rust:1.97-slim-trixie` container and keeps the Cargo
-registry, target directory and apt downloads in the Docker volumes
-`chek-cargo-registry`, `chek-cargo-target`, `chek-apt-cache` and
-`chek-apt-lists`. If a build behaves oddly, remove them with
-`docker volume rm chek-cargo-registry chek-cargo-target chek-apt-cache chek-apt-lists`.
+Cargo runs in a container of `chek-ci-rust`, an image the job builds from
+`.github/ci/rust.Dockerfile`: `rust:1.97-slim-trixie` with libvips, libarchive,
+rustfmt and Clippy installed. Docker keeps the image, so the job rebuilds it
+only when that file changes or a new week starts. The Cargo registry and target
+directory live in the Docker volumes `chek-cargo-registry` and
+`chek-cargo-target`. If a build behaves oddly, remove them with
+`docker volume rm chek-cargo-registry chek-cargo-target`. The volumes
+`chek-apt-cache` and `chek-apt-lists` from the job's earlier setup are no
+longer used, and can be removed with
+`docker volume rm chek-apt-cache chek-apt-lists`.
