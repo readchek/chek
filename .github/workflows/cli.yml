@@ -3,11 +3,18 @@ name: Release the CLI
 # Builds the `chek` command for Linux and macOS and attaches it to a
 # release's page on GitHub, so extension repositories and their CI can
 # download it in seconds instead of compiling it, and Wasmtime with it, for
-# about seven minutes. The Release workflow starts this one on each new tag.
-# To add the CLI to an earlier release, run it from the Actions tab on that
-# tag; it writes the release page first when the tag has none.
+# about seven minutes. The Release workflow starts this one for each new
+# tag. To add the CLI to an earlier release, run it from the Actions tab on
+# main with that tag; it writes the release page first when the tag has
+# none. It runs from main because a tag made before this file existed has
+# no copy of it to run.
 on:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "The release tag to build and attach to, such as 0.5.4"
+        required: true
+        type: string
 
 permissions:
   contents: write
@@ -15,7 +22,6 @@ permissions:
 jobs:
   build:
     name: Build for ${{ matrix.target }}
-    if: github.ref_type == 'tag'
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     strategy:
@@ -32,6 +38,8 @@ jobs:
             runner: macos-15
     steps:
       - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ inputs.tag }}
       - uses: dtolnay/rust-toolchain@1.97
       - name: Build
         run: cargo build --release --locked -p chek-cli
@@ -49,7 +57,7 @@ jobs:
           retention-days: 1
 
   attach:
-    name: Attach to ${{ github.ref_name }}
+    name: Attach to ${{ inputs.tag }}
     needs: build
     runs-on: ubuntu-latest
     steps:
@@ -61,7 +69,7 @@ jobs:
       - name: Upload to the release page
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.ref_name }}
+          TAG: ${{ inputs.tag }}
         run: |
           if ! gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release create "$TAG" -R "$GITHUB_REPOSITORY" --verify-tag --title "Chek $TAG" --generate-notes

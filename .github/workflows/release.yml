@@ -63,4 +63,4 @@ jobs:
           VERSION: ${{ inputs.version }}
         # Attaches prebuilt `chek` commands to the release page, for
         # extension repositories to download.
-        run: gh workflow run cli.yml --ref "$VERSION"
+        run: gh workflow run cli.yml --ref main -f tag="$VERSION"
