@@ -10,7 +10,7 @@ use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use chek_catalog::{ExtensionRepository, Role};
-use chek_sources::repository::{self, Challenge, Credentials, Index, RepositoryError};
+use chek_sources::repository::{self, Challenge, Credentials, Index, Reach, RepositoryError};
 use serde::{Deserialize, Serialize};
 
 use crate::api::{ApiError, AppState, blocking};
@@ -161,7 +161,7 @@ pub async fn add_repository(
         });
     }
     let credentials = checked(body.credentials)?;
-    let index = fetch(url.clone(), credentials.clone()).await?;
+    let index = fetch(url.clone(), credentials.clone(), reach(owner_id)).await?;
     let stored = serde_json::to_string(&index).map_err(ApiError::internal)?;
     let credentials = stored_credentials(credentials.as_ref())?;
     let repository = blocking(&state, move |c| {
@@ -218,7 +218,12 @@ pub async fn update_repository(
         current.require_admin()?;
     }
     let credentials = checked(body.credentials)?;
-    let index = fetch(repository.url, credentials.clone()).await?;
+    let index = fetch(
+        repository.url,
+        credentials.clone(),
+        reach(repository.owner_id),
+    )
+    .await?;
     let stored = serde_json::to_string(&index).map_err(ApiError::internal)?;
     let credentials = stored_credentials(credentials.as_ref())?;
     let (repository, allow_any) = blocking(&state, move |c| {
@@ -261,7 +266,7 @@ async fn refresh(
 ) -> Result<Option<ExtensionRepository>, ApiError> {
     let id = repository.id;
     let credentials = credentials(&repository)?;
-    let fetched = match fetch(repository.url, credentials).await {
+    let fetched = match fetch(repository.url, credentials, reach(repository.owner_id)).await {
         Ok(index) => Ok((
             index.name.clone(),
             serde_json::to_string(&index).map_err(ApiError::internal)?,
@@ -466,11 +471,25 @@ fn stored_credentials(credentials: Option<&Credentials>) -> Result<Option<String
         .map_err(ApiError::internal)
 }
 
-async fn fetch(url: String, credentials: Option<Credentials>) -> Result<Index, ApiError> {
-    tokio::task::spawn_blocking(move || repository::fetch_index(&url, credentials.as_ref()))
+async fn fetch(
+    url: String,
+    credentials: Option<Credentials>,
+    reach: Reach,
+) -> Result<Index, ApiError> {
+    tokio::task::spawn_blocking(move || repository::fetch_index(&url, credentials.as_ref(), reach))
         .await
         .map_err(ApiError::internal)?
         .map_err(repository_error)
+}
+
+/// Server-wide repositories, which only an admin adds, may be on the
+/// server's own network. A user's own repository may not.
+pub(crate) fn reach(owner_id: Option<i64>) -> Reach {
+    if owner_id.is_some() {
+        Reach::Public
+    } else {
+        Reach::Any
+    }
 }
 
 pub(crate) fn repository_error(error: RepositoryError) -> ApiError {
