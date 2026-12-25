@@ -78,8 +78,12 @@ jobs:
       - uses: oven-sh/setup-bun@v2
       - run: bunx @redocly/cli@2.64.1 lint openapi.yaml
 
+  # Pushes to main skip the images: publish.yml builds, starts and pushes the
+  # same four on every push, with the same build cache, so building them here
+  # too only doubled the work.
   docker:
     name: ${{ matrix.target == 'default' && 'Docker image' || 'Browser image' }}
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -92,13 +96,12 @@ jobs:
           fetch-depth: 2
       # A release build in Docker takes minutes when any Rust code changes, and the
       # Rust job already checks the code, so pull requests build the image only
-      # when the build inputs change. Pushes to main always build. The job still
-      # reports success when it skips, so it can stay a required check.
+      # when the build inputs change. The job still reports success when it
+      # skips, so it can stay a required check.
       - name: Check for image changes
         id: changes
         run: |
-          if [ "${{ github.event_name }}" = push ] \
-            || git diff --name-only HEAD^1 HEAD \
+          if git diff --name-only HEAD^1 HEAD \
               | grep -qE '^(Dockerfile|\.dockerignore|deploy/server/.*|Cargo\.(toml|lock)|crates/[^/]+/(Cargo\.toml|build\.rs)|\.github/workflows/ci\.yml)$'; then
             echo build=true >> "$GITHUB_OUTPUT"
           else
@@ -122,45 +125,6 @@ jobs:
           cache-to: type=gha,scope=amd64-${{ matrix.target }},mode=max
       - name: Start the image
         if: steps.changes.outputs.build == 'true'
-        run: |
-          docker run -d --name chek -p 8080:8080 chek:ci
-          for _ in $(seq 30); do
-            if curl -fsS localhost:8080/health; then
-              # The admin panel is bundled and its screens get its page.
-              curl -fsS localhost:8080/admin/libraries | grep -q 'id="root"' && exit 0
-              break
-            fi
-            sleep 1
-          done
-          docker logs chek
-          exit 1
-
-  # Builds natively on GitHub's arm64 runner, since building under emulation
-  # took over half an hour. Only pushes to main build arm64.
-  docker-arm64:
-    name: ${{ matrix.target == 'default' && 'Docker image (arm64)' || 'Browser image (arm64)' }}
-    if: github.event_name == 'push'
-    runs-on: ubuntu-24.04-arm
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [default, browser]
-    steps:
-      - uses: actions/checkout@v7
-      - uses: docker/setup-buildx-action@v4
-      - uses: docker/build-push-action@v7
-        with:
-          context: .
-          platforms: linux/arm64
-          target: ${{ matrix.target }}
-          push: false
-          load: true
-          tags: chek:ci
-          cache-from: |
-            type=gha,scope=arm64
-            type=gha,scope=arm64-${{ matrix.target }}
-          cache-to: type=gha,scope=arm64-${{ matrix.target }},mode=max
-      - name: Start the image
         run: |
           docker run -d --name chek -p 8080:8080 chek:ci
           for _ in $(seq 30); do

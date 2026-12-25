@@ -1,0 +1,90 @@
+name: Release the CLI
+
+# Builds the `chek` command for Linux and macOS and attaches it to a
+# release's page on GitHub, so extension repositories and their CI can
+# download it in seconds instead of compiling it, and Wasmtime with it, for
+# about seven minutes. The Release workflow starts this one for each new
+# tag. It can also be run from the Actions tab on main with a tag that has
+# no release page yet, or only a draft one. A published release can't take
+# new files. It runs from main because a tag made before this file existed
+# has no copy of it to run.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "The release tag to build and attach to, such as 0.5.4"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build for ${{ matrix.target }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Ubuntu 22.04 links against an older glibc, so the Linux builds
+          # also run on older distributions and on Debian-based runners.
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-22.04-arm
+          - target: aarch64-apple-darwin
+            runner: macos-15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ inputs.tag }}
+      - uses: dtolnay/rust-toolchain@1.97
+      - name: Build
+        run: cargo build --release --locked -p chek-cli
+      - name: Package
+        run: |
+          mkdir -p dist
+          tar -czf "dist/chek-${{ matrix.target }}.tar.gz" -C target/release chek
+          cd dist
+          shasum -a 256 "chek-${{ matrix.target }}.tar.gz" > "chek-${{ matrix.target }}.tar.gz.sha256"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: chek-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 1
+
+  attach:
+    name: Attach to ${{ inputs.tag }}
+    needs: build
+    # GitHub's macOS runners are sometimes too busy to take a job at all, so
+    # the builds that did finish are attached anyway, rather than leaving the
+    # release unpublished.
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          pattern: chek-*
+          merge-multiple: true
+      - name: Upload to the release page
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          # Releases here are immutable once published, so assets can only
+          # be added while the release is a draft. The Release workflow
+          # leaves it as one, and this step publishes it.
+          if ! draft=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null); then
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --verify-tag --draft --title "Chek $TAG" --generate-notes
+            draft=true
+          fi
+          if [ "$draft" != true ]; then
+            echo "::error::$TAG is already published, and published releases here can't take new files. The CLI goes on the next release."
+            exit 1
+          fi
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber dist/*
+          gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --draft=false

@@ -7,7 +7,9 @@ name: Publish image
 # so it needs no visibility setting of its own. Pull requests are
 # checked by the Docker jobs in ci.yml, which build the same image without
 # pushing; both share the GitHub Actions build cache, so a push to main
-# mostly reuses what its pull request already built.
+# mostly reuses what its pull request already built. ci.yml doesn't build
+# images for pushes to main, so this workflow is also where main's images
+# are started and checked.
 #
 # Each architecture builds natively on its own runner and pushes by digest,
 # then one job joins the two digests into a multi-platform manifest under the
@@ -77,7 +79,11 @@ jobs:
         run: |
           docker run -d --name chek -p 8080:8080 "$IMAGE@${{ steps.build.outputs.digest }}"
           for _ in $(seq 30); do
-            curl -fsS localhost:8080/health && exit 0
+            if curl -fsS localhost:8080/health; then
+              # The admin panel is bundled and its screens get its page.
+              curl -fsS localhost:8080/admin/libraries | grep -q 'id="root"' && exit 0
+              break
+            fi
             sleep 1
           done
           docker logs chek
