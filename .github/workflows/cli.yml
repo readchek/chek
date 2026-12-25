@@ -59,6 +59,10 @@ jobs:
   attach:
     name: Attach to ${{ inputs.tag }}
     needs: build
+    # GitHub's macOS runners are sometimes too busy to take a job at all, so
+    # the builds that did finish are attached anyway. Run the workflow again
+    # later for the rest; --clobber replaces what's already there.
+    if: always()
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v8
