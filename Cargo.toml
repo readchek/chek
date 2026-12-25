@@ -75,3 +75,11 @@ debug = false
 [profile.release]
 debug = "line-tables-only"
 strip = "debuginfo"
+
+# Tests hash a password on every sign-in, and unoptimized Argon2 takes about
+# 0.4 s per hash, which made the server tests spend most of their time hashing.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
