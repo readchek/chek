@@ -1,0 +1,69 @@
+name: Release the CLI
+
+# Builds the `chek` command for Linux and macOS and attaches it to a
+# release's page on GitHub, so extension repositories and their CI can
+# download it in seconds instead of compiling it, and Wasmtime with it, for
+# about seven minutes. The Release workflow starts this one on each new tag.
+# To add the CLI to an earlier release, run it from the Actions tab on that
+# tag; it writes the release page first when the tag has none.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build for ${{ matrix.target }}
+    if: github.ref_type == 'tag'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Ubuntu 22.04 links against an older glibc, so the Linux builds
+          # also run on older distributions and on Debian-based runners.
+          - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-22.04
+          - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-22.04-arm
+          - target: aarch64-apple-darwin
+            runner: macos-15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.97
+      - name: Build
+        run: cargo build --release --locked -p chek-cli
+      - name: Package
+        run: |
+          mkdir -p dist
+          tar -czf "dist/chek-${{ matrix.target }}.tar.gz" -C target/release chek
+          cd dist
+          shasum -a 256 "chek-${{ matrix.target }}.tar.gz" > "chek-${{ matrix.target }}.tar.gz.sha256"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: chek-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 1
+
+  attach:
+    name: Attach to ${{ github.ref_name }}
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          pattern: chek-*
+          merge-multiple: true
+      - name: Upload to the release page
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          if ! gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --verify-tag --title "Chek $TAG" --generate-notes
+          fi
+          gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber dist/*
