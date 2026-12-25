@@ -1,4 +1,5 @@
 import { readFile } from "node:fs/promises";
+import { basename } from "node:path";
 import { loadSession } from "./session.ts";
 import type { Operation } from "./spec.ts";
 
@@ -31,6 +32,23 @@ export async function readConfig(env: Record<string, string | undefined> = proce
 	}
 	if (saved && (!envUrl || envUrl === saved.url)) return { baseUrl: saved.url, token: saved.token };
 	throw new Error(notSignedIn);
+}
+
+/** A name that's safe to save a file as, with no folders in it. */
+export function safeName(name: string): string {
+	return name.replace(/[/\\?%*:|"<>\x00-\x1f]+/g, " ").trim().slice(0, 120) || "chek-export";
+}
+
+/**
+ * The file name in a `Content-Disposition` header, as a plain name. A source
+ * extension may choose it, and it's joined onto the downloads folder, so a
+ * folder or `..` in it must not reach the path.
+ */
+function suggestedName(disposition: string): string | undefined {
+	const raw = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(disposition)?.[1];
+	if (!raw) return undefined;
+	const name = basename(raw.replaceAll("\\", "/"));
+	return name === "" || name === "." || name === ".." ? undefined : safeName(name);
 }
 
 /** A response from the server, with its body read as bytes. */
@@ -117,7 +135,7 @@ export class ChekClient {
 			status: response.status,
 			mediaType: (response.headers.get("content-type") ?? "").split(";")[0]?.trim() ?? "",
 			bytes,
-			fileName: /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(disposition)?.[1],
+			fileName: suggestedName(disposition),
 		};
 	}
 

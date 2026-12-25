@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { zipSync } from "fflate";
 import { PDFDocument } from "pdf-lib";
-import type { ChekClient } from "./client.ts";
+import { type ChekClient, safeName } from "./client.ts";
 import { extensionFor, sniffImage, toJpeg } from "./images.ts";
 
 export interface ExportRequest {
@@ -36,10 +36,6 @@ const fileExtensions: Record<string, string> = {
 
 function downloadsFolder(): string {
 	return process.env.CHEK_DOWNLOADS ?? join(homedir(), "Downloads");
-}
-
-function safeName(name: string): string {
-	return name.replace(/[/\\?%*:|"<>\x00-\x1f]+/g, " ").trim().slice(0, 120) || "chek-export";
 }
 
 async function write(path: string, bytes: Uint8Array): Promise<void> {
