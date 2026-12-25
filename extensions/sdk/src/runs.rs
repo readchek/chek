@@ -260,7 +260,12 @@ fn decode(text: &str) -> String {
     while let Some(at) = rest.find('&') {
         decoded.push_str(&rest[..at]);
         rest = &rest[at..];
-        let Some(end) = rest[..rest.len().min(12)].find(';') else {
+        // Searched as bytes: the twelfth byte may fall inside a character,
+        // and `;` is ASCII, so where it's found is a character boundary.
+        let Some(end) = rest.as_bytes()[..rest.len().min(12)]
+            .iter()
+            .position(|&b| b == b';')
+        else {
             decoded.push('&');
             rest = &rest[1..];
             continue;
@@ -341,6 +346,16 @@ mod tests {
                 ("dies", RunStyle::SPOILER, None),
                 (".", RunStyle::empty(), None),
             ]
+        );
+    }
+
+    /// The twelfth byte after `&` falls inside `本`.
+    #[test]
+    fn a_bare_ampersand_before_wide_characters() {
+        let runs = runs_from_html("Tom & Jerry 日本語 &amp; more");
+        assert_eq!(
+            shown(&runs),
+            [("Tom & Jerry 日本語 & more", RunStyle::empty(), None)]
         );
     }
 
