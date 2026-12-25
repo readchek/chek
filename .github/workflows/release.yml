@@ -49,8 +49,10 @@ jobs:
           VERSION: ${{ inputs.version }}
         # The notes list the pull requests merged since the last release.
         # People running a server read this page to see what an update
-        # changes, and the docs link to it.
-        run: gh release create "$VERSION" --verify-tag --title "Chek $VERSION" --generate-notes
+        # changes, and the docs link to it. It starts as a draft, because
+        # this repository's releases are immutable once published, and the
+        # Release the CLI workflow publishes it after attaching the CLI.
+        run: gh release create "$VERSION" --verify-tag --draft --title "Chek $VERSION" --generate-notes
       - name: Publish the image
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
