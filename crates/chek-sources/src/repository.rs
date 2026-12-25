@@ -377,9 +377,25 @@ fn github_url(spec: &str) -> Option<String> {
     ))
 }
 
+/// Which addresses a repository fetch may reach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reach {
+    /// Only public addresses. For repositories a user added for
+    /// themselves, so a user can't make the server reach its own network.
+    Public,
+    /// Any address, including the server's own network. For server-wide
+    /// repositories, which only an admin adds, so a self-hoster can keep
+    /// one on their LAN.
+    Any,
+}
+
 /// Fetches and checks a repository's index.
-pub fn fetch_index(url: &str, credentials: Option<&Credentials>) -> Result<Index, RepositoryError> {
-    let bytes = get(url, url, credentials, MAX_INDEX)?;
+pub fn fetch_index(
+    url: &str,
+    credentials: Option<&Credentials>,
+    reach: Reach,
+) -> Result<Index, RepositoryError> {
+    let bytes = get(url, url, credentials, MAX_INDEX, reach)?;
     parse_index(&bytes)
 }
 
@@ -478,13 +494,14 @@ pub fn download(
     index_url: &str,
     entry: &IndexEntry,
     credentials: Option<&Credentials>,
+    reach: Reach,
 ) -> Result<Vec<u8>, RepositoryError> {
     let base =
         Url::parse(index_url).map_err(|_| RepositoryError::NotHttps(index_url.to_owned()))?;
     let url = base
         .join(&entry.file)
         .map_err(|e| RepositoryError::Invalid(format!("`{}`: {e}", entry.file)))?;
-    let bytes = get(url.as_str(), index_url, credentials, MAX_COMPONENT)?;
+    let bytes = get(url.as_str(), index_url, credentials, MAX_COMPONENT, reach)?;
     if sha256_hex(&bytes) != entry.sha256 {
         return Err(RepositoryError::Invalid(format!(
             "{url} doesn't match the digest in the index"
@@ -510,14 +527,14 @@ fn get(
     index_url: &str,
     credentials: Option<&Credentials>,
     max: u64,
+    reach: Reach,
 ) -> Result<Vec<u8>, RepositoryError> {
     let url = Url::parse(url).map_err(|_| RepositoryError::NotHttps(url.to_owned()))?;
     if url.scheme() != "https" {
         return Err(RepositoryError::NotHttps(url.to_string()));
     }
-    // Users may add repositories of their own, so a repository can't make
-    // the server reach its own network.
-    if private_literal(&url) {
+    let public = reach == Reach::Public;
+    if public && private_literal(&url) {
         return Err(RepositoryError::Fetch(format!(
             "{url} isn't on a public address"
         )));
@@ -533,16 +550,19 @@ fn get(
         None => Vec::new(),
     };
     let signed = !headers.is_empty();
-    let client = Client::builder()
+    let mut client = Client::builder()
         .user_agent(concat!("Chek/", env!("CARGO_PKG_VERSION")))
-        .dns_resolver(Arc::new(PublicResolver))
-        .no_proxy()
+        .no_proxy();
+    if public {
+        client = client.dns_resolver(Arc::new(PublicResolver));
+    }
+    let client = client
         .timeout(TIMEOUT)
         .https_only(true)
         .redirect(Policy::custom(move |attempt| {
             if attempt.previous().len() >= 5 {
                 attempt.error("too many redirects")
-            } else if private_literal(attempt.url()) {
+            } else if public && private_literal(attempt.url()) {
                 attempt.error("redirected to an address that isn't public")
             } else if signed && attempt.url().origin() != origin {
                 attempt.error("redirected to another site, which isn't sent the credentials")
@@ -640,11 +660,24 @@ mod tests {
             "https://[::1]/index.json",
             "https://localhost/index.json",
         ] {
-            let Err(RepositoryError::Fetch(error)) = fetch_index(url, None) else {
+            let Err(RepositoryError::Fetch(error)) = fetch_index(url, None, Reach::Public) else {
                 panic!("{url} was fetched");
             };
             assert!(error.contains("public address"), "{url}: {error}");
         }
+    }
+
+    /// An admin's server-wide repository may sit on the server's own
+    /// network, so the address check doesn't stop it. Nothing listens on
+    /// port 9 here, so the fetch fails to connect instead.
+    #[test]
+    fn server_wide_repositories_may_be_on_the_servers_network() {
+        let Err(RepositoryError::Fetch(error)) =
+            fetch_index("https://127.0.0.1:9/index.json", None, Reach::Any)
+        else {
+            panic!("the fetch didn't fail to connect");
+        };
+        assert!(!error.contains("public address"), "{error}");
     }
 
     #[test]
