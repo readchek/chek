@@ -4,10 +4,10 @@ name: Release the CLI
 # release's page on GitHub, so extension repositories and their CI can
 # download it in seconds instead of compiling it, and Wasmtime with it, for
 # about seven minutes. The Release workflow starts this one for each new
-# tag. To add the CLI to an earlier release, run it from the Actions tab on
-# main with that tag; it writes the release page first when the tag has
-# none. It runs from main because a tag made before this file existed has
-# no copy of it to run.
+# tag. It can also be run from the Actions tab on main with a tag that has
+# no release page yet, or only a draft one. A published release can't take
+# new files. It runs from main because a tag made before this file existed
+# has no copy of it to run.
 on:
   workflow_dispatch:
     inputs:
@@ -60,8 +60,8 @@ jobs:
     name: Attach to ${{ inputs.tag }}
     needs: build
     # GitHub's macOS runners are sometimes too busy to take a job at all, so
-    # the builds that did finish are attached anyway. Run the workflow again
-    # later for the rest; --clobber replaces what's already there.
+    # the builds that did finish are attached anyway, rather than leaving the
+    # release unpublished.
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -75,7 +75,16 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ inputs.tag }}
         run: |
-          if ! gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --verify-tag --title "Chek $TAG" --generate-notes
+          # Releases here are immutable once published, so assets can only
+          # be added while the release is a draft. The Release workflow
+          # leaves it as one, and this step publishes it.
+          if ! draft=$(gh release view "$TAG" -R "$GITHUB_REPOSITORY" --json isDraft --jq .isDraft 2>/dev/null); then
+            gh release create "$TAG" -R "$GITHUB_REPOSITORY" --verify-tag --draft --title "Chek $TAG" --generate-notes
+            draft=true
+          fi
+          if [ "$draft" != true ]; then
+            echo "::error::$TAG is already published, and published releases here can't take new files. The CLI goes on the next release."
+            exit 1
           fi
           gh release upload "$TAG" -R "$GITHUB_REPOSITORY" --clobber dist/*
+          gh release edit "$TAG" -R "$GITHUB_REPOSITORY" --draft=false
