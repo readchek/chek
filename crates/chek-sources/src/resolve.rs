@@ -48,6 +48,16 @@ pub(crate) fn lookup(host: &str) -> Result<Vec<SocketAddr>, String> {
     Ok(addresses)
 }
 
+/// Whether `url` names its host by an address that isn't public. Clients
+/// connect to such an address without asking [`PublicResolver`], so callers
+/// check it themselves.
+pub fn private_literal(url: &reqwest::Url) -> bool {
+    url.host_str()
+        .map(|host| host.trim_start_matches('[').trim_end_matches(']'))
+        .and_then(|host| host.parse::<IpAddr>().ok())
+        .is_some_and(|ip| !public(ip))
+}
+
 /// Whether an address is routable on the internet rather than loopback,
 /// private, link-local, reserved or otherwise local to the server.
 pub fn public(ip: IpAddr) -> bool {

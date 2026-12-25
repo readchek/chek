@@ -7,6 +7,7 @@
 //! origin.
 
 use std::io::Read;
+use std::sync::Arc;
 use std::time::Duration;
 
 use reqwest::StatusCode;
@@ -16,6 +17,7 @@ use reqwest::header::{AUTHORIZATION, HeaderName, HeaderValue, WWW_AUTHENTICATE};
 use reqwest::redirect::Policy;
 use serde::{Deserialize, Serialize};
 
+use crate::resolve::{PublicResolver, private_literal};
 use crate::{MAX_FIELD, valid_id};
 
 /// The largest index the server reads.
@@ -513,6 +515,13 @@ fn get(
     if url.scheme() != "https" {
         return Err(RepositoryError::NotHttps(url.to_string()));
     }
+    // Users may add repositories of their own, so a repository can't make
+    // the server reach its own network.
+    if private_literal(&url) {
+        return Err(RepositoryError::Fetch(format!(
+            "{url} isn't on a public address"
+        )));
+    }
     let origin = Url::parse(index_url)
         .map_err(|_| RepositoryError::NotHttps(index_url.to_owned()))?
         .origin();
@@ -526,11 +535,15 @@ fn get(
     let signed = !headers.is_empty();
     let client = Client::builder()
         .user_agent(concat!("Chek/", env!("CARGO_PKG_VERSION")))
+        .dns_resolver(Arc::new(PublicResolver))
+        .no_proxy()
         .timeout(TIMEOUT)
         .https_only(true)
         .redirect(Policy::custom(move |attempt| {
             if attempt.previous().len() >= 5 {
                 attempt.error("too many redirects")
+            } else if private_literal(attempt.url()) {
+                attempt.error("redirected to an address that isn't public")
             } else if signed && attempt.url().origin() != origin {
                 attempt.error("redirected to another site, which isn't sent the credentials")
             } else {
@@ -617,6 +630,21 @@ mod tests {
             repository_url("example.org/chek").unwrap(),
             "https://example.org/chek/index.json"
         );
+    }
+
+    /// `localhost` and address literals need no network, so this holds anywhere.
+    #[test]
+    fn repositories_on_the_servers_network_are_refused() {
+        for url in [
+            "https://127.0.0.1/index.json",
+            "https://[::1]/index.json",
+            "https://localhost/index.json",
+        ] {
+            let Err(RepositoryError::Fetch(error)) = fetch_index(url, None) else {
+                panic!("{url} was fetched");
+            };
+            assert!(error.contains("public address"), "{url}: {error}");
+        }
     }
 
     #[test]
