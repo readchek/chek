@@ -4,7 +4,7 @@
 
 ## Connect without installing anything
 
-Chek servers newer than 0.5.4 serve MCP themselves at `/mcp`. Add the address, and your client opens a Chek page in your browser to sign in:
+Chek servers from 0.6.0 serve MCP themselves at `/mcp`. Add the address, and your client opens a Chek page in your browser to sign in:
 
 - Claude Code: `claude mcp add --transport http chek https://your-server/mcp`, then run `/mcp` to sign in.
 - Codex: `codex mcp add chek --url https://your-server/mcp`, then `codex mcp login chek`.
@@ -96,6 +96,6 @@ bun run typecheck
 bun run build            # writes dist/, the package npm gets
 ```
 
-The package runs on Node, so it uses Node's APIs rather than Bun's. Signing in with a provider needs a server that accepts loopback redirect addresses, which Chek does from the release after 0.5.4.
+The package runs on Node, so it uses Node's APIs rather than Bun's. Signing in with a provider needs a server that accepts loopback redirect addresses, which Chek does from 0.6.0.
 
 To publish, set `version` in `package.json` and push a tag such as `mcp-v0.1.0`. The MCP workflow publishes to npm through trusted publishing.
