@@ -91,7 +91,7 @@ async fn a_scan_lists_each_file_it_could_not_read_and_reads_the_rest() {
     .await;
     assert_eq!(state["scan"]["status"], "idle", "{state}");
     assert_eq!(state["scan"]["error"], Value::Null);
-    assert_eq!(state["scan"]["failures"], 4, "{state}");
+    assert_eq!(state["scan"]["failures"], 5, "{state}");
     let publications = server.publications(&admin, library).await;
     assert_eq!(publications.len(), 1, "{publications:?}");
     assert!(!stale.exists(), "the scan clears an upload left unfinished");
@@ -105,7 +105,13 @@ async fn a_scan_lists_each_file_it_could_not_read_and_reads_the_rest() {
     let listed = failures(&server, &admin, library, "").await;
     assert_eq!(
         paths(&listed),
-        ["Series/cut.cbz", "empty.epub", "no-pages.cbz", "not-a.pdf"],
+        [
+            "Series/cut.cbz",
+            "empty.epub",
+            "header-only.epub",
+            "no-pages.cbz",
+            "not-a.pdf"
+        ],
         "{listed}"
     );
     for failure in listed["items"].as_array().unwrap() {
@@ -125,7 +131,7 @@ async fn a_scan_lists_each_file_it_could_not_read_and_reads_the_rest() {
         &format!("?limit=3&cursor={cursor}"),
     )
     .await;
-    assert_eq!(paths(&rest), ["not-a.pdf"]);
+    assert_eq!(paths(&rest), ["no-pages.cbz", "not-a.pdf"]);
 
     // Paths on the server are for admins.
     let reader = server.reader(&admin, "reader", &[library]).await;
@@ -146,7 +152,7 @@ async fn a_scan_lists_each_file_it_could_not_read_and_reads_the_rest() {
 
     // Scanning again changes nothing: the same publication, the same list.
     let state = server.rescan(&admin, library).await;
-    assert_eq!(state["scan"]["failures"], 4, "{state}");
+    assert_eq!(state["scan"]["failures"], 5, "{state}");
     let publications = server.publications(&admin, library).await;
     assert_eq!(publications.len(), 1);
     assert_eq!(publications[0]["id"], good_id);
@@ -154,10 +160,18 @@ async fn a_scan_lists_each_file_it_could_not_read_and_reads_the_rest() {
     // Replacing a bad file with a good one clears its entry.
     std::fs::write(folder.join("Series/cut.cbz"), &good).unwrap();
     let state = server.rescan(&admin, library).await;
-    assert_eq!(state["scan"]["failures"], 3, "{state}");
+    assert_eq!(state["scan"]["failures"], 4, "{state}");
     assert_eq!(server.publications(&admin, library).await.len(), 2);
     let listed = failures(&server, &admin, library, "").await;
-    assert_eq!(paths(&listed), ["empty.epub", "no-pages.cbz", "not-a.pdf"]);
+    assert_eq!(
+        paths(&listed),
+        [
+            "empty.epub",
+            "header-only.epub",
+            "no-pages.cbz",
+            "not-a.pdf"
+        ]
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
