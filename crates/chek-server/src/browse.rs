@@ -233,6 +233,8 @@ type KeptChapters = (Instant, Arc<Vec<Chapter>>);
 #[derive(Hash, PartialEq, Eq, Clone)]
 struct ChapterListKey {
     extension: String,
+    /// The build that read the list, so an update reads it again.
+    digest: String,
     user: i64,
     series: String,
 }
@@ -456,7 +458,7 @@ pub async fn chapters(
             "language must be a BCP 47 tag such as en or pt-BR",
         ));
     }
-    let (_, source) = usable_source(&state, &current, &id).await?;
+    let (install, source) = usable_source(&state, &current, &id).await?;
     let preferred = preferred_group(&state, &current, &id, &query.series_id).await?;
     let language = query.language.as_deref();
     if query.after.is_none()
@@ -481,6 +483,7 @@ pub async fn chapters(
     }
     let key = ChapterListKey {
         extension: id.clone(),
+        digest: install.sha256,
         user: current.user.id,
         series: query.series_id.clone(),
     };

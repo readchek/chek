@@ -278,7 +278,7 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/settings",
             get(extensions::get_settings).put(extensions::update_settings),
         )
-        .merge(crate::opds::router())
+        .merge(crate::opds::router(state.clone()))
         .merge(crate::oauth::router())
         .merge(app)
         .layer(axum::middleware::from_fn_with_state(

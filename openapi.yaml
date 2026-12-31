@@ -2237,7 +2237,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "409":
-          description: The repository has already been added to this list.
+          description: The repository is already on the allow list, or on your own.
           content:
             application/json:
               schema:

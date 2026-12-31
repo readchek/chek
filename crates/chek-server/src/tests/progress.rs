@@ -1,7 +1,7 @@
 //! Reading progress sync between devices, and the OPDS sign-in challenge.
 
 use reqwest::StatusCode;
-use reqwest::header::WWW_AUTHENTICATE;
+use reqwest::header::{LINK, WWW_AUTHENTICATE};
 use serde_json::json;
 
 use super::{PASSWORD, RED_PNG, Server, assert_error, body, cbz, locator};
@@ -86,6 +86,20 @@ async fn opds_asks_for_basic_credentials() {
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
     let challenge = response.headers()[WWW_AUTHENTICATE].to_str().unwrap();
     assert!(challenge.starts_with("Basic realm=\"Chek\""), "{challenge}");
+
+    // Behind a proxy, the sign-in document is at the address people use.
+    let response = server
+        .get("/opds/v2/catalog")
+        .header("x-forwarded-proto", "https")
+        .header("x-forwarded-host", "books.example")
+        .send()
+        .await
+        .unwrap();
+    let link = response.headers()[LINK].to_str().unwrap();
+    assert!(
+        link.starts_with("<https://books.example/opds/v2/auth>"),
+        "{link}"
+    );
 
     let response = server
         .get("/opds/v2/catalog")

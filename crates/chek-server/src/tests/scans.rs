@@ -39,6 +39,11 @@ async fn a_scan_lists_each_file_it_could_not_read_and_reads_the_rest() {
             ("Series/good.cbz", &good),
             ("Series/cut.cbz", cut),
             ("empty.epub", b""),
+            // A ZIP's first bytes and nothing an EPUB needs after them.
+            (
+                "header-only.epub",
+                b"PK\x03\x04 the rest of the download never came",
+            ),
             ("not-a.pdf", b"This is text, not a PDF."),
             ("no-pages.cbz", &no_pages),
             // Not a book, and not named like one.

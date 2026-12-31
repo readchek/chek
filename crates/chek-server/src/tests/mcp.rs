@@ -290,6 +290,112 @@ async fn a_client_signs_in_with_oauth_and_calls_the_api() {
     assert_eq!(initialized["result"]["protocolVersion"], "2025-06-18");
 }
 
+/// A client may name a bare host as its address, without the `/` that
+/// parsing adds, and sends it the same way when it trades the code.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_whose_address_has_no_path_can_sign_in() {
+    let server = Server::start().await;
+    server.admin().await;
+    let redirect = "https://assistant.example";
+    let registered = body(
+        server
+            .post("/oauth/register")
+            .json(&json!({ "client_name": "Bare", "redirect_uris": [redirect] }))
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    let client_id = registered["client_id"].as_str().unwrap();
+    let browser = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let page = browser
+        .get(server.url("/oauth/authorize"))
+        .query(&[
+            ("response_type", "code"),
+            ("client_id", client_id),
+            ("redirect_uri", redirect),
+            (
+                "code_challenge",
+                &URL_SAFE_NO_PAD.encode(Sha256::digest(VERIFIER.as_bytes())),
+            ),
+            ("code_challenge_method", "S256"),
+        ])
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    let form = [
+        ("request", field(&page, "request")),
+        ("name", "admin".to_owned()),
+        ("password", PASSWORD.to_owned()),
+    ];
+    let response = browser
+        .post(server.url("/oauth/authorize"))
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(serde_urlencoded::to_string(&form).unwrap())
+        .send()
+        .await
+        .unwrap();
+    let code = query(response.headers()[LOCATION].to_str().unwrap(), "code").unwrap();
+    let form = [
+        ("grant_type", "authorization_code"),
+        ("code", &code),
+        ("client_id", client_id),
+        ("redirect_uri", redirect),
+        ("code_verifier", VERIFIER),
+    ];
+    let tokens = body(
+        server
+            .post("/oauth/token")
+            .header("content-type", "application/x-www-form-urlencoded")
+            .body(serde_urlencoded::to_string(form).unwrap())
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(tokens["token_type"], "Bearer", "{tokens}");
+}
+
+/// Protocol version 2025-03-26 lets a client send messages in one array.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_batch_is_answered_message_by_message() {
+    let server = Server::start().await;
+    let admin = server.admin().await;
+    let send = |messages: Value| {
+        server
+            .post("/mcp")
+            .bearer_auth(&admin)
+            .json(&messages)
+            .send()
+    };
+    let response = send(json!([
+        { "jsonrpc": "2.0", "id": 1, "method": "ping" },
+        { "jsonrpc": "2.0", "method": "notifications/initialized" },
+        { "jsonrpc": "2.0", "id": "two", "method": "nothing/here" },
+    ]))
+    .await
+    .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let replies = body(response).await;
+    assert_eq!(replies.as_array().unwrap().len(), 2);
+    assert_eq!(replies[0]["id"], 1);
+    assert!(replies[0]["result"].is_object());
+    assert_eq!(replies[1]["id"], "two");
+    assert_eq!(replies[1]["error"]["code"], -32601);
+
+    let notifications = json!([{ "jsonrpc": "2.0", "method": "notifications/initialized" }]);
+    let response = send(notifications).await.unwrap();
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let response = send(json!([])).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
 /// Anyone can name a client id URL before signing in, so the server won't
 /// fetch one on its own network.
 #[tokio::test(flavor = "multi_thread")]

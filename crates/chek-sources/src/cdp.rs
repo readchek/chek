@@ -265,7 +265,10 @@ fn serve(
                 if let Some(error) = navigation.get("errorText").and_then(Value::as_str) {
                     return Err(error.to_owned());
                 }
-                while !cdp.loaded {
+                // Moving to a fragment of the page already open loads
+                // nothing: there's no loader, and no event to wait for.
+                let loads = navigation.get("loaderId").is_some();
+                while loads && !cdp.loaded {
                     cdp.receive()?;
                 }
                 "null".to_owned()

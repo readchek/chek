@@ -31,12 +31,16 @@ pub(crate) fn cover_image(path: &Path) -> Result<Option<Vec<u8>>, FormatError> {
     read_entry(&mut archive, &entry, MAX_ENTRY_BYTES)
 }
 
-/// Reads the book's metadata from its package document.
+/// Reads the book's metadata from its package document. A book with no
+/// package document can't be opened by any reader, so it fails.
 pub(crate) fn metadata(path: &Path) -> Result<Metadata, FormatError> {
     let mut archive = ZipArchive::new(BufReader::new(File::open(path)?))?;
-    Ok(package(&mut archive)?
-        .map(|(_, package)| metadata::epub_package(&package))
-        .unwrap_or_default())
+    let Some((_, package)) = package(&mut archive)? else {
+        return Err(FormatError::Invalid(
+            "the EPUB has no package document, so it can't be opened; the file may be cut short",
+        ));
+    };
+    Ok(metadata::epub_package(&package))
 }
 
 /// The package document's path and bytes, found through the container file.
