@@ -13,7 +13,8 @@ pub struct Failure {
     operation_id: Option<String>,
     hint: Option<String>,
     /// What else the API said, such as `current` on a `progress_conflict`.
-    details: Option<Value>,
+    /// Boxed so a `Result` that carries a failure stays small.
+    details: Option<Box<Value>>,
 }
 
 impl Failure {
@@ -57,7 +58,7 @@ impl Failure {
             Value::Object(mut object) => {
                 object.remove("code");
                 object.remove("message");
-                (!object.is_empty()).then_some(Value::Object(object))
+                (!object.is_empty()).then(|| Box::new(Value::Object(object)))
             }
             _ => None,
         };
@@ -97,7 +98,7 @@ impl Failure {
             error.insert("hint".to_owned(), json!(hint));
         }
         if let Some(details) = self.details {
-            error.insert("details".to_owned(), details);
+            error.insert("details".to_owned(), *details);
         }
         json!({
             "content": [{ "type": "text", "text": text }],
