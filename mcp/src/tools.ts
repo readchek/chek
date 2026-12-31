@@ -1,8 +1,11 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
+import { checkArguments } from "./arguments.ts";
 import type { Answer, ChekClient } from "./client.ts";
+import { closest, hintFor, invalid, ToolFailure, type ToolError } from "./errors.ts";
 import { exportChapter, type ExportRequest } from "./export.ts";
+import { overview } from "./overview.ts";
 import { extensionFor, sniffImage } from "./images.ts";
 import { type Operation, operations, type Schema } from "./spec.ts";
 
@@ -19,6 +22,8 @@ export type Content = { type: "text"; text: string } | { type: "image"; data: st
 export interface ToolResult {
 	content: Content[];
 	isError?: boolean;
+	/** On a failure, `{ error }`: the same failure as data, for clients that read it. */
+	structuredContent?: { error: ToolError };
 	[key: string]: unknown;
 }
 
@@ -123,6 +128,17 @@ const exportTool: Tool = {
 	annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
 };
 
+const overviewTool: Tool = {
+	name: "getOverview",
+	title: "See what's on this Chek server",
+	description:
+		"Returns, in one call, who is signed in, the server's version, the libraries, what the person is reading, " +
+		"what was added lately and the installed extensions. Start here: the ids it returns are the ones other " +
+		"operations take. A part that fails is reported in its place and the rest still comes back.",
+	inputSchema: { type: "object", properties: {} },
+	annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+};
+
 // The compact tool set: look operations up and call them on demand, so the
 // client holds three small schemas instead of one per operation.
 const findTool: Tool = {
@@ -131,7 +147,8 @@ const findTool: Tool = {
 	description:
 		"Searches the Chek server API for operations matching a few words, such as 'search books', 'reading progress' " +
 		"or 'source chapters'. Returns each operation's id, method, path and summary. Leave query empty to list all of " +
-		"them. Then read one with describeOperation and run it with callOperation.",
+		"them. Each line ends with the arguments the operation can't run without. Then read one with " +
+		"describeOperation and run it with callOperation.",
 	inputSchema: {
 		type: "object",
 		properties: {
@@ -165,7 +182,8 @@ const callOperationTool: Tool = {
 		"Runs an operation on the signed-in Chek server. arguments holds its path and query parameters by name, plus " +
 		"body for a JSON request body or bodyFile for an upload's local path, as describeOperation lists them. JSON " +
 		"answers come back as text, images inline, and files are saved to disk. Operations other than GET change data " +
-		"on the server.",
+		"on the server. A failure comes back with isError and structuredContent.error, which holds a code, the " +
+		"message, the HTTP status when the server answered, and a hint for what to try next.",
 	inputSchema: {
 		type: "object",
 		properties: {
@@ -193,8 +211,9 @@ function listsEveryOperation(env: Env): boolean {
 }
 
 export function listTools(env: Env = process.env): Tool[] {
-	if (!listsEveryOperation(env)) return [findTool, describeTool, callOperationTool, exportTool];
+	if (!listsEveryOperation(env)) return [overviewTool, findTool, describeTool, callOperationTool, exportTool];
 	return [
+		overviewTool,
 		exportTool,
 		...offeredOperations(env).map((operation) => ({
 			name: operation.id,
@@ -230,7 +249,11 @@ export function findOperations(query: string, tag: string | undefined, env: Env 
 }
 
 function summaryLine(operation: Operation): string {
-	return `${operation.id}: ${operation.method} ${operation.path} (${operation.tag}). ${operation.summary}`;
+	const needed = operation.parameters.filter((parameter) => parameter.required).map((parameter) => parameter.name);
+	if (operation.body?.kind === "json" && operation.body.required) needed.push("body");
+	if (operation.body?.kind === "file") needed.push("bodyFile");
+	const needs = needed.length > 0 ? ` Needs ${needed.join(", ")}.` : "";
+	return `${operation.id}: ${operation.method} ${operation.path} (${operation.tag}). ${operation.summary}.${needs}`;
 }
 
 async function save(path: string, bytes: Uint8Array): Promise<string> {
@@ -267,19 +290,56 @@ async function present(
 	return text(`Saved ${answer.bytes.length} bytes of ${answer.mediaType || "data"} to ${path}`);
 }
 
-function text(value: string, isError = false): ToolResult {
-	return isError ? { content: [{ type: "text", text: value }], isError } : { content: [{ type: "text", text: value }] };
+function text(value: string): ToolResult {
+	return { content: [{ type: "text", text: value }] };
+}
+
+/** A failure as MCP expects it: `isError`, the message and hint as text, and the same as data. */
+export function failure(error: ToolError): ToolResult {
+	return {
+		content: [
+			{
+				type: "text",
+				text: [error.message, error.details && JSON.stringify(error.details), error.hint].filter(Boolean).join("\n\n"),
+			},
+		],
+		isError: true,
+		structuredContent: { error },
+	};
+}
+
+/** The operation by that id, or a failure that names the ids that are close. */
+function offered(id: unknown, env: Env): Operation {
+	if (typeof id !== "string" || id === "") throw invalid("operationId is required, such as searchPublications.");
+	const available = offeredOperations(env);
+	const operation = available.find((candidate) => candidate.id === id);
+	if (operation) return operation;
+	if (operations.some((candidate) => candidate.id === id)) {
+		throw new ToolFailure({
+			code: "unknown_operation",
+			operationId: id,
+			message: `${id} isn't offered here.`,
+			hint: "This MCP server is set to offer only some operations, with CHEK_MCP_READ_ONLY or CHEK_MCP_TAGS.",
+		});
+	}
+	const near = closest(id, available.map((candidate) => candidate.id));
+	throw new ToolFailure({
+		code: "unknown_operation",
+		operationId: id,
+		message: `There's no operation named ${id}.`,
+		hint: near.length > 0 ? `Did you mean ${near.join(" or ")}? findOperations lists them all.` : "Look one up with findOperations.",
+	});
 }
 
 async function runOperation(
 	client: ChekClient,
-	id: string,
-	args: Record<string, unknown>,
+	id: unknown,
+	args: unknown,
 	inlineImages: boolean,
 ): Promise<ToolResult> {
-	const operation = offeredOperations().find((candidate) => candidate.id === id);
-	if (!operation) return text(`No operation named ${id}. Use findOperations to look one up.`, true);
-	return present(operation, await client.call(operation, args), args, inlineImages);
+	const operation = offered(id, process.env);
+	const checked = checkArguments(operation, args);
+	return present(operation, await client.call(operation, checked), checked, inlineImages);
 }
 
 /** Runs a tool by name. Errors come back as results with `isError`, as MCP expects. */
@@ -291,6 +351,8 @@ export async function callTool(
 ): Promise<ToolResult> {
 	try {
 		switch (name) {
+			case overviewTool.name:
+				return text(JSON.stringify(await overview(client)));
 			case exportTool.name:
 				return text(JSON.stringify(await exportChapter(client, args as ExportRequest), null, 2));
 			case findTool.name: {
@@ -298,23 +360,25 @@ export async function callTool(
 				return text(found.length > 0 ? found.map(summaryLine).join("\n") : "No operation matches. Try other words.");
 			}
 			case describeTool.name: {
-				const operation = offeredOperations().find((candidate) => candidate.id === args.operationId);
-				if (!operation) return text(`No operation named ${String(args.operationId)}.`, true);
+				const operation = offered(args.operationId, process.env);
 				return text(`${describe(operation)}\n\nArguments (JSON Schema):\n${JSON.stringify(inputSchema(operation))}`);
 			}
 			case callOperationTool.name:
-				return await runOperation(
-					client,
-					String(args.operationId),
-					(args.arguments ?? {}) as Record<string, unknown>,
-					options.inlineImages,
-				);
+				return await runOperation(client, args.operationId, args.arguments, options.inlineImages);
 			default:
 				// With every operation listed, a tool's name is its operation id.
 				if (listsEveryOperation(process.env)) return await runOperation(client, name, args, options.inlineImages);
-				return text(`No tool named ${name}`, true);
+				return failure({
+					code: "unknown_tool",
+					message: `There's no tool named ${name}.`,
+					hint: `The tools are ${listTools().map((tool) => tool.name).join(", ")}.`,
+				});
 		}
 	} catch (error) {
-		return text(error instanceof Error ? error.message : String(error), true);
+		if (error instanceof ToolFailure) {
+			// Calls a tool makes on its own, such as an export's, carry no operation to hint from.
+			return failure({ ...error.detail, hint: error.detail.hint ?? hintFor(error.detail.code) });
+		}
+		return failure({ code: "failed", message: error instanceof Error ? error.message : String(error) });
 	}
 }

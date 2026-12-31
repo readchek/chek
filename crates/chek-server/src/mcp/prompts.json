@@ -1,0 +1,33 @@
+[
+	{
+		"name": "reading-now",
+		"title": "What am I reading?",
+		"description": "Lists what you are in the middle of on your Chek server and suggests what to pick up next.",
+		"arguments": [],
+		"text": "Use the Chek tools. Call getOverview, then tell me what I'm in the middle of, how far through each one I am, and what was added lately that I haven't started. Keep it short, and name each book or comic by its title, not its id. Don't change anything on the server."
+	},
+	{
+		"name": "find",
+		"title": "Find a book or comic",
+		"description": "Searches your libraries, then your installed sources, for a title.",
+		"arguments": [{ "name": "title", "description": "The title, or part of it.", "required": true }],
+		"text": "Use the Chek tools to find \"{{title}}\". Search my libraries first with the searchPublications operation. If nothing there matches, list my installed extensions with listInstalledExtensions and search each one with searchSource. Tell me where each match is, a library or a source, and which chapters or volumes it has. Don't change anything on the server."
+	},
+	{
+		"name": "export-chapter",
+		"title": "Save a chapter as a PDF or CBZ",
+		"description": "Finds a chapter by title and saves it as one file.",
+		"arguments": [
+			{ "name": "title", "description": "The series and chapter, such as 'Pepper & Carrot episode 2'.", "required": true },
+			{ "name": "format", "description": "pdf (default) or cbz.", "required": false }
+		],
+		"text": "Use the Chek tools to save \"{{title}}\" as one {{format}} file. Find it with the searchPublications operation, or with searchSource and listRemoteChapters when it comes from a source. If more than one chapter matches, ask me which one before exporting. Then call exportChapter and tell me where the file is."
+	},
+	{
+		"name": "server-checkup",
+		"title": "Check my Chek server",
+		"description": "For admins: reports each library's scan status, extensions with updates and signed-in devices.",
+		"arguments": [],
+		"text": "Use the Chek tools to check my server, without changing anything. Call getOverview. Then report each library's scan status and any scan error (listLibraries), installed extensions that have an update or aren't usable (listInstalledExtensions), and my signed-in devices that haven't been used for more than 30 days (listSessions). End with the one thing most worth fixing, if anything is."
+	}
+]

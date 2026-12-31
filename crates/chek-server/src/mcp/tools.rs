@@ -11,6 +11,7 @@ use tower::ServiceExt as _;
 
 use super::Call;
 use super::downloads::File;
+use super::failure::{Failure, closest};
 use super::operations::{self, Body as OperationBody, Operation};
 
 /// Images up to this size come back inline; larger ones as a link, since
@@ -25,11 +26,21 @@ const EXPORT_CONCURRENCY: usize = 4;
 pub fn list() -> Value {
     json!([
         {
+            "name": "getOverview",
+            "title": "See what's on this Chek server",
+            "description": "Returns, in one call, who is signed in, the server's version, the libraries, what the \
+    person is reading, what was added lately and the installed extensions. Start here: the ids it returns are the \
+    ones other operations take. A part that fails is reported in its place and the rest still comes back.",
+            "inputSchema": { "type": "object", "properties": {} },
+            "annotations": { "readOnlyHint": true, "openWorldHint": true }
+        },
+        {
             "name": "findOperations",
             "title": "Find Chek API operations",
             "description": "Searches the Chek server API for operations matching a few words, such as 'search books', \
     'reading progress' or 'source chapters'. Returns each operation's id, method, path and summary. Leave query empty \
-    to list all of them. Then read one with describeOperation and run it with callOperation.",
+    to list all of them. Each line ends with the arguments the operation can't run without. Then read one with \
+    describeOperation and run it with callOperation.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -56,7 +67,8 @@ pub fn list() -> Value {
             "description": "Runs an operation on this Chek server as the signed-in person. arguments holds its path and \
     query parameters by name, plus body for a JSON request body, as describeOperation lists them. JSON answers come \
     back as text, images inline, and files as a download link that works for an hour. Operations other than GET change \
-    data on the server.",
+    data on the server. A failure comes back with isError and structuredContent.error, which holds a code, the \
+    message, the HTTP status when the API answered, and a hint for what to try next.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -93,8 +105,30 @@ fn text(value: impl Into<String>) -> Value {
     json!({ "content": [{ "type": "text", "text": value.into() }], "isError": false })
 }
 
-fn failure(value: impl Into<String>) -> Value {
-    json!({ "content": [{ "type": "text", "text": value.into() }], "isError": true })
+/// The operation by that id, or a failure that names the ids close to it.
+fn find_operation(id: Option<&Value>) -> Result<&'static Operation, Failure> {
+    let Some(id) = id.and_then(Value::as_str).filter(|id| !id.is_empty()) else {
+        return Err(Failure::invalid(
+            "operationId is required, such as searchPublications.",
+        ));
+    };
+    operations::find(id).ok_or_else(|| {
+        let near = closest(id, operations::OPERATIONS.iter().map(|o| o.id.as_str()));
+        let hint = if near.is_empty() {
+            "Look one up with findOperations.".to_owned()
+        } else {
+            format!(
+                "Did you mean {}? findOperations lists them all.",
+                near.join(" or ")
+            )
+        };
+        Failure::new(
+            "unknown_operation",
+            format!("There's no operation named {id}."),
+        )
+        .operation(id)
+        .hint(hint)
+    })
 }
 
 /// Runs a tool. `None` when there's no tool by that name.
@@ -124,21 +158,21 @@ pub async fn call(call: &Call<'_>, name: &str, arguments: &Value) -> Option<Valu
                 )
             }
         }
-        "describeOperation" => match string("operationId").as_deref().and_then(operations::find) {
-            Some(operation) => text(describe(operation)),
-            None => failure("There's no operation by that id. Use findOperations to look one up."),
+        "getOverview" => overview(call).await,
+        "describeOperation" => match find_operation(arguments.get("operationId")) {
+            Ok(operation) => text(describe(operation)),
+            Err(failure) => failure.into_result(),
         },
-        "callOperation" => match string("operationId").as_deref().and_then(operations::find) {
-            Some(operation) => {
-                let empty = Value::Object(Map::new());
-                let args = arguments.get("arguments").unwrap_or(&empty);
-                call_operation(call, operation, args).await
-            }
-            None => failure("There's no operation by that id. Use findOperations to look one up."),
+        "callOperation" => match find_operation(arguments.get("operationId")) {
+            Ok(operation) => match check_arguments(operation, arguments.get("arguments")) {
+                Ok(args) => call_operation(call, operation, &Value::Object(args)).await,
+                Err(failure) => failure.into_result(),
+            },
+            Err(failure) => failure.into_result(),
         },
         "exportChapter" => match export(call, arguments).await {
             Ok(result) => result,
-            Err(message) => failure(message),
+            Err(failure) => failure.into_result(),
         },
         _ => return None,
     })
@@ -238,7 +272,9 @@ impl Client {
             .get(header::CONTENT_DISPOSITION)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.split("filename=").nth(1))
-            .map(|name| name.trim_matches('"').to_owned());
+            // A `filename*=` for other alphabets may follow the plain name.
+            .and_then(|name| name.split(';').next())
+            .map(|name| name.trim().trim_matches('"').to_owned());
         Ok(Answer {
             status,
             media_type,
@@ -248,21 +284,243 @@ impl Client {
     }
 
     /// GETs JSON, failing with the API's own message on an error.
-    async fn get_json(&self, uri: &str) -> Result<Value, String> {
+    async fn get_json(&self, uri: &str) -> Result<Value, Failure> {
         let answer = self.send(Method::GET, uri, None).await?;
         if !answer.status.is_success() {
-            return Err(error_text(&answer));
+            return Err(Failure::refused(
+                answer.status.as_u16(),
+                &answer.bytes,
+                None,
+            ));
         }
-        serde_json::from_slice(&answer.bytes).map_err(|e| format!("{uri} didn't answer JSON: {e}"))
+        serde_json::from_slice(&answer.bytes)
+            .map_err(|e| Failure::new("failed", format!("{uri} didn't answer JSON: {e}")))
     }
 }
 
-fn error_text(answer: &Answer) -> String {
-    format!(
-        "Chek answered {}: {}",
-        answer.status.as_u16(),
-        String::from_utf8_lossy(&answer.bytes)
+/// The path parameter that names a file under a library's folder, so it
+/// keeps its slashes.
+const FILE_PATH_PARAMETER: &str = "path";
+
+/// Checks arguments before the API is called, so a mistake comes back as
+/// one message naming every problem, not as the API's answer to a request
+/// the assistant didn't mean to make.
+fn check_arguments(
+    operation: &Operation,
+    raw: Option<&Value>,
+) -> Result<Map<String, Value>, Failure> {
+    let describe = format!("Read them with describeOperation {}.", operation.id);
+    let not_an_object = || {
+        Failure::invalid("arguments must be an object of the operation's arguments by name.")
+            .operation(&operation.id)
+            .hint(describe.clone())
+    };
+    let args = match raw {
+        None | Some(Value::Null) => Map::new(),
+        Some(Value::Object(args)) => args.clone(),
+        // Some clients send the arguments object as JSON text.
+        Some(Value::String(text)) => match serde_json::from_str(text) {
+            Ok(Value::Object(args)) => args,
+            _ => return Err(not_an_object()),
+        },
+        Some(_) => return Err(not_an_object()),
+    };
+
+    let mut allowed: Vec<&str> = operation
+        .parameters
+        .iter()
+        .map(|p| p.name.as_str())
+        .collect();
+    let body_schema = match &operation.body {
+        Some(OperationBody::Json { schema, .. }) => {
+            allowed.push("body");
+            Some(schema)
+        }
+        _ => None,
+    };
+    let present = |name: &str| args.get(name).is_some_and(|v| !v.is_null());
+    let mut problems: Vec<String> = Vec::new();
+    for name in args.keys() {
+        if allowed.contains(&name.as_str()) {
+            continue;
+        }
+        if body_schema
+            .is_some_and(|schema| schema.pointer(&format!("/properties/{name}")).is_some())
+        {
+            problems.push(format!("{name} belongs inside body"));
+            continue;
+        }
+        let near = closest(name, allowed.iter().copied());
+        problems.push(if near.is_empty() {
+            format!("there's no argument {name}")
+        } else {
+            format!(
+                "there's no argument {name} (did you mean {}?)",
+                near.join(" or ")
+            )
+        });
+    }
+
+    let mut missing: Vec<&str> = operation
+        .parameters
+        .iter()
+        .filter(|p| p.required && !present(&p.name))
+        .map(|p| p.name.as_str())
+        .collect();
+    if matches!(
+        &operation.body,
+        Some(OperationBody::Json { required: true, .. })
+    ) && !present("body")
+    {
+        missing.push("body");
+    }
+    if !missing.is_empty() {
+        problems.push(format!(
+            "{} {} required",
+            missing.join(" and "),
+            if missing.len() > 1 { "are" } else { "is" }
+        ));
+    }
+
+    for parameter in &operation.parameters {
+        let Some(given) = args.get(&parameter.name).filter(|v| !v.is_null()) else {
+            continue;
+        };
+        if !parameter.in_path {
+            let nested = match given {
+                Value::Array(items) => items.iter().any(|i| !is_scalar(i)),
+                other => !is_scalar(other),
+            };
+            if nested {
+                problems.push(format!(
+                    "{} must be text, a number or true or false",
+                    parameter.name
+                ));
+            }
+            continue;
+        }
+        if !matches!(given, Value::String(_) | Value::Number(_)) {
+            problems.push(format!("{} must be text or a number", parameter.name));
+            continue;
+        }
+        let text = plain(given);
+        // "." and ".." would name another route once the path is put together.
+        let dotted = |segment: &str| segment.is_empty() || segment == "." || segment == "..";
+        let bad = if parameter.name == FILE_PATH_PARAMETER {
+            text.split('/').any(dotted)
+        } else {
+            dotted(&text)
+        };
+        if bad {
+            problems.push(format!(
+                "{} can't be empty, \".\" or \"..\"",
+                parameter.name
+            ));
+        }
+    }
+    if let (Some(schema), Some(body)) = (body_schema, args.get("body").filter(|v| !v.is_null()))
+        && schema.get("type").and_then(Value::as_str) == Some("object")
+        && !body.is_object()
+    {
+        problems.push("body must be an object".to_owned());
+    }
+
+    if problems.is_empty() {
+        return Ok(args);
+    }
+    let takes = if allowed.is_empty() {
+        "no arguments".to_owned()
+    } else {
+        allowed.join(", ")
+    };
+    Err(
+        Failure::invalid(format!("{}: {}.", operation.id, problems.join("; ")))
+            .operation(&operation.id)
+            .hint(format!("{} takes {takes}. {describe}", operation.id)),
     )
+}
+
+fn is_scalar(value: &Value) -> bool {
+    matches!(value, Value::String(_) | Value::Number(_) | Value::Bool(_))
+}
+
+/// One answer that orients an assistant: who it is, what the server holds
+/// and what the person is reading. Each part is read on its own, so one
+/// that fails doesn't lose the rest.
+async fn overview(call: &Call<'_>) -> Value {
+    const LISTED: usize = 5;
+    let client = Client::new(call);
+    let read = async |uri: String| match client.get_json(&uri).await {
+        Ok(value) => value,
+        Err(failure) => json!({ "error": failure.message() }),
+    };
+    let (server, user, libraries, reading, added, extensions) = tokio::join!(
+        read("/api/v1/server".to_owned()),
+        read("/api/v1/me".to_owned()),
+        read("/api/v1/libraries".to_owned()),
+        read(format!("/api/v1/me/continue-reading?limit={LISTED}")),
+        read(format!("/api/v1/recently-added?limit={LISTED}")),
+        read("/api/v1/me/extensions".to_owned()),
+    );
+    // A part that failed is passed on as it is; a list is cut down to what names each item.
+    let items = |value: &Value, shape: &dyn Fn(&Value) -> Value| match value.get("items") {
+        Some(Value::Array(items)) => Value::Array(items.iter().map(shape).collect()),
+        _ => value.clone(),
+    };
+    let brief = |publication: &Value| {
+        let mut out = json!({
+            "publicationId": publication["id"],
+            "title": publication["title"],
+            "format": publication["format"],
+        });
+        if let Some(series) = publication.get("series").filter(|s| !s.is_null()) {
+            out["seriesId"] = series["id"].clone();
+            out["series"] = series["title"].clone();
+        }
+        out
+    };
+    let pick = |value: &Value, keys: &[&str]| match value {
+        Value::Object(object) if !object.contains_key("error") => Value::Object(
+            keys.iter()
+                .filter_map(|key| Some(((*key).to_owned(), object.get(*key)?.clone())))
+                .collect(),
+        ),
+        other => other.clone(),
+    };
+    let result = json!({
+        "server": pick(&server, &["version"]),
+        "user": pick(&user, &["id", "name", "role"]),
+        "libraries": items(&libraries, &|library| {
+            let mut out = json!({ "libraryId": library["id"], "name": library["name"], "kind": library["kind"] });
+            if let Some(status) = library.pointer("/scan/status") {
+                out["scan"] = status.clone();
+            }
+            out
+        }),
+        "continueReading": items(&reading, &|item| {
+            let mut out = brief(&item["publication"]);
+            // 0 to 1, how far through the person is.
+            if let Some(read) = item
+                .pointer("/progress/locator/locations/totalProgression")
+                .filter(|read| read.is_number())
+            {
+                out["read"] = read.clone();
+            }
+            out
+        }),
+        "recentlyAdded": items(&added, &brief),
+        "installedExtensions": items(&extensions, &|extension| {
+            json!({ "extensionId": extension["id"], "name": extension["name"] })
+        }),
+        "next": [
+            "searchPublications finds books and comics in the libraries by title.",
+            "listLibraryPublications and listLibrarySeries list a library.",
+            "searchSource searches an installed extension's source, and listRemoteChapters lists a series' chapters.",
+            "getProgress and saveProgress read and save a reading position.",
+            "exportChapter makes one PDF or CBZ of a chapter.",
+        ],
+    });
+    text(result.to_string())
 }
 
 async fn call_operation(call: &Call<'_>, operation: &Operation, args: &Value) -> Value {
@@ -270,14 +528,16 @@ async fn call_operation(call: &Call<'_>, operation: &Operation, args: &Value) ->
     let mut query: Vec<(String, String)> = Vec::new();
     for parameter in &operation.parameters {
         match args.get(&parameter.name) {
-            None | Some(Value::Null) if parameter.required => {
-                return failure(format!("{} needs {}.", operation.id, parameter.name));
-            }
             None | Some(Value::Null) => {}
             Some(value) if parameter.in_path => {
-                // A library file's path keeps its slashes.
-                let encoded: Vec<String> = plain(value).split('/').map(encode_segment).collect();
-                path = path.replace(&format!("{{{}}}", parameter.name), &encoded.join("/"));
+                let value = plain(value);
+                let encoded = if parameter.name == FILE_PATH_PARAMETER {
+                    let segments: Vec<String> = value.split('/').map(encode_segment).collect();
+                    segments.join("/")
+                } else {
+                    encode_segment(&value)
+                };
+                path = path.replace(&format!("{{{}}}", parameter.name), &encoded);
             }
             Some(Value::Array(items)) => {
                 query.extend(
@@ -295,10 +555,16 @@ async fn call_operation(call: &Call<'_>, operation: &Operation, args: &Value) ->
     }
     let body = match &operation.body {
         Some(OperationBody::File) => {
-            return failure(format!(
-                "{} takes a file's bytes, which can't be sent through MCP. Use the HTTP API directly.",
-                operation.id
-            ));
+            return Failure::new(
+                "unsupported",
+                format!(
+                    "{} takes a file's bytes, which can't be sent through MCP.",
+                    operation.id
+                ),
+            )
+            .operation(&operation.id)
+            .hint("Send the file to the HTTP API directly, or use the @readchek/mcp package, which reads local files.")
+            .into_result();
         }
         Some(OperationBody::Json { .. }) => args.get("body"),
         None => None,
@@ -306,10 +572,15 @@ async fn call_operation(call: &Call<'_>, operation: &Operation, args: &Value) ->
     let method = Method::from_bytes(operation.method.as_bytes()).unwrap_or(Method::GET);
     let answer = match Client::new(call).send(method, &path, body).await {
         Ok(answer) => answer,
-        Err(message) => return failure(message),
+        Err(message) => {
+            return Failure::new("failed", message)
+                .operation(&operation.id)
+                .into_result();
+        }
     };
     if !answer.status.is_success() {
-        return failure(error_text(&answer));
+        return Failure::refused(answer.status.as_u16(), &answer.bytes, Some(&operation.id))
+            .into_result();
     }
     if answer.bytes.is_empty() {
         return text(format!("Done (HTTP {}).", answer.status.as_u16()));
@@ -395,11 +666,54 @@ fn safe_name(name: &str) -> String {
     }
 }
 
-async fn export(call: &Call<'_>, arguments: &Value) -> Result<Value, String> {
+const EXPORT_ARGUMENTS: &[&str] = &[
+    "publicationId",
+    "extensionId",
+    "chapterId",
+    "format",
+    "title",
+];
+
+async fn export(call: &Call<'_>, arguments: &Value) -> Result<Value, Failure> {
     let get = |key: &str| arguments.get(key).filter(|v| !v.is_null()).map(plain);
     let format = get("format").unwrap_or_else(|| "pdf".to_owned());
+    let mut problems: Vec<String> = Vec::new();
+    let unknown: Vec<&str> = arguments
+        .as_object()
+        .into_iter()
+        .flat_map(|o| o.keys())
+        .map(String::as_str)
+        .filter(|key| !EXPORT_ARGUMENTS.contains(key))
+        .collect();
+    if !unknown.is_empty() {
+        problems.push(format!("there's no argument {}", unknown.join(" or ")));
+    }
     if format != "pdf" && format != "cbz" {
-        return Err("format must be pdf or cbz".to_owned());
+        problems.push("format must be pdf or cbz".to_owned());
+    }
+    for key in ["extensionId", "chapterId", "title"] {
+        let text = arguments.get(key).filter(|v| !v.is_null());
+        if text.is_some_and(|v| v.as_str().is_none_or(str::is_empty)) {
+            problems.push(format!("{key} must be text"));
+        }
+    }
+    let source = get("extensionId").is_some() || get("chapterId").is_some();
+    match get("publicationId") {
+        Some(id) if id.is_empty() || !id.bytes().all(|b| b.is_ascii_digit()) => {
+            problems.push("publicationId must be a publication's number".to_owned());
+        }
+        Some(_) if source => {
+            problems.push("give publicationId or extensionId and chapterId, not both".to_owned());
+        }
+        None if get("extensionId").is_none() || get("chapterId").is_none() => {
+            problems.push("give publicationId, or extensionId and chapterId".to_owned());
+        }
+        _ => {}
+    }
+    if !problems.is_empty() {
+        return Err(Failure::invalid(format!("exportChapter: {}.", problems.join("; "))).hint(
+            "Publication ids come from searchPublications. Chapter ids come from listRemoteChapters.",
+        ));
     }
     let client = Client::new(call);
     let mut title = get("title");
@@ -459,7 +773,9 @@ async fn export(call: &Call<'_>, arguments: &Value) -> Result<Value, String> {
             .map(str::to_owned);
         (pages.into_iter().map(|(_, url)| url).collect(), file)
     } else {
-        return Err("Give publicationId, or extensionId and chapterId.".to_owned());
+        return Err(Failure::invalid(
+            "exportChapter: give publicationId, or extensionId and chapterId.",
+        ));
     };
     let title = safe_name(title.as_deref().unwrap_or("chapter"));
 
@@ -468,7 +784,11 @@ async fn export(call: &Call<'_>, arguments: &Value) -> Result<Value, String> {
         let uri = file_uri.ok_or("The chapter has no pages and no file.")?;
         let answer = client.send(Method::GET, &uri, None).await?;
         if !answer.status.is_success() {
-            return Err(error_text(&answer));
+            return Err(Failure::refused(
+                answer.status.as_u16(),
+                &answer.bytes,
+                None,
+            ));
         }
         let extension = match answer.media_type.as_str() {
             "application/epub+zip" => "epub",
@@ -493,9 +813,9 @@ async fn export(call: &Call<'_>, arguments: &Value) -> Result<Value, String> {
         ));
     }
     if page_uris.len() > MAX_EXPORT_PAGES {
-        return Err(format!(
+        return Err(Failure::from(format!(
             "The chapter has more than {MAX_EXPORT_PAGES} pages."
-        ));
+        )));
     }
 
     let mut pages: Vec<Option<Bytes>> = vec![None; page_uris.len()];
@@ -513,7 +833,12 @@ async fn export(call: &Call<'_>, arguments: &Value) -> Result<Value, String> {
         let (index, answer) = done.map_err(|e| format!("a page download stopped: {e}"))?;
         let answer = answer?;
         if !answer.status.is_success() {
-            return Err(format!("Page {}: {}", index + 1, error_text(&answer)));
+            let refused = Failure::refused(answer.status.as_u16(), &answer.bytes, None);
+            return Err(Failure::from(format!(
+                "Page {}: {}",
+                index + 1,
+                refused.message()
+            )));
         }
         pages[index] = Some(answer.bytes);
     }
