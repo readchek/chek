@@ -1,5 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { basename } from "node:path";
+import { encodePathValue } from "./arguments.ts";
+import { hintFor, ToolFailure } from "./errors.ts";
 import { loadSession } from "./session.ts";
 import type { Operation } from "./spec.ts";
 
@@ -11,7 +13,11 @@ export interface Config {
 	password?: string;
 }
 
-export const notSignedIn = "Not signed in to Chek. Run `npx -y @readchek/mcp login` in a terminal, then try again.";
+const signInHint = "Ask the person to run `npx -y @readchek/mcp login` in a terminal, then try again.";
+export const notSignedIn = `Not signed in to Chek. ${signInHint}`;
+
+/** How long one request may take, a whole file's download included. */
+const requestTimeoutMs = 5 * 60_000;
 
 export function normalizeUrl(url: string): string {
 	const withScheme = /^https?:\/\//i.test(url) ? url : `https://${url}`;
@@ -31,7 +37,7 @@ export async function readConfig(env: Record<string, string | undefined> = proce
 		return { baseUrl, token: env.CHEK_TOKEN, name: env.CHEK_NAME, password: env.CHEK_PASSWORD };
 	}
 	if (saved && (!envUrl || envUrl === saved.url)) return { baseUrl: saved.url, token: saved.token };
-	throw new Error(notSignedIn);
+	throw new ToolFailure({ code: "not_signed_in", message: "Not signed in to Chek.", hint: signInHint });
 }
 
 /** A name that's safe to save a file as, with no folders in it. */
@@ -59,16 +65,45 @@ export interface Answer {
 	fileName?: string;
 }
 
-export class ChekError extends Error {
+/** The server refused a request. Carries the API's own `code` and `message`. */
+export class ChekError extends ToolFailure {
 	constructor(
 		readonly status: number,
 		readonly body: string,
 	) {
-		super(
-			status === 401
-				? `Chek answered 401: the session has ended. ${notSignedIn}`
-				: `Chek answered ${status}: ${body || "(no body)"}`,
-		);
+		let parsed: { code?: unknown; message?: unknown; [key: string]: unknown } = {};
+		try {
+			const value: unknown = JSON.parse(body);
+			if (value !== null && typeof value === "object" && !Array.isArray(value)) parsed = value as typeof parsed;
+		} catch {
+			// Not every refusal is JSON, such as a proxy's error page.
+		}
+		const code = typeof parsed.code === "string" ? parsed.code : status === 401 ? "unauthorized" : `http_${status}`;
+		const said = typeof parsed.message === "string" ? parsed.message : body.slice(0, 500) || "(no body)";
+		const { code: _code, message: _message, ...details } = parsed;
+		super({
+			code,
+			status,
+			message: `Chek answered ${status}: ${said}`,
+			...(Object.keys(details).length > 0 ? { details } : {}),
+			...(status === 401 ? { hint: `The session has ended. ${signInHint}` } : {}),
+		});
+	}
+}
+
+/** Sends a request, turning a network failure into one that says which server couldn't be reached. */
+async function request(url: URL, init: RequestInit): Promise<Response> {
+	try {
+		return await fetch(url, { ...init, signal: AbortSignal.timeout(requestTimeoutMs) });
+	} catch (error) {
+		const timedOut = error instanceof Error && error.name === "TimeoutError";
+		throw new ToolFailure({
+			code: timedOut ? "timed_out" : "unreachable",
+			message: timedOut
+				? `${url.origin} didn't answer within ${requestTimeoutMs / 60_000} minutes.`
+				: `Couldn't reach the Chek server at ${url.origin}: ${error instanceof Error ? error.message : String(error)}`,
+			hint: "Check that the server is running and that this computer can reach it. `npx -y @readchek/mcp whoami` shows the saved address.",
+		});
 	}
 }
 
@@ -78,14 +113,19 @@ export async function signInWithPassword(
 	password: string,
 	device?: string,
 ): Promise<{ token: string; user: { name: string } }> {
-	const response = await fetch(`${baseUrl}/api/v1/auth/sign-in`, {
+	const response = await request(new URL(`${baseUrl}/api/v1/auth/sign-in`), {
 		method: "POST",
 		headers: { "content-type": "application/json" },
 		body: JSON.stringify(device ? { name, password, device } : { name, password }),
 	});
 	if (!response.ok) {
 		const body = await response.text();
-		throw new Error(`Sign-in failed (${response.status}): ${body || response.statusText}`);
+		const refused = new ChekError(response.status, body).detail;
+		throw new ToolFailure({
+			...refused,
+			message: `Sign-in failed. ${refused.message}`,
+			hint: "Check the name and password, or the CHEK_NAME and CHEK_PASSWORD settings.",
+		});
 	}
 	return (await response.json()) as { token: string; user: { name: string } };
 }
@@ -106,7 +146,9 @@ export class ChekClient {
 	}
 
 	private async signIn(config: Config): Promise<string> {
-		if (!config.name || !config.password) throw new Error(notSignedIn);
+		if (!config.name || !config.password) {
+			throw new ToolFailure({ code: "not_signed_in", message: "Not signed in to Chek.", hint: signInHint });
+		}
 		const session = await signInWithPassword(config.baseUrl, config.name, config.password);
 		config.token = session.token;
 		return session.token;
@@ -118,7 +160,7 @@ export class ChekClient {
 		const send = async (token: string) => {
 			const headers = new Headers(init.headers);
 			headers.set("authorization", `Bearer ${token}`);
-			return fetch(new URL(path.replace(/^\/+/, ""), `${config.baseUrl}/`), { ...init, headers });
+			return request(new URL(path.replace(/^\/+/, ""), `${config.baseUrl}/`), { ...init, headers });
 		};
 		let response = await send(config.token ?? (await this.signIn(config)));
 		if (response.status === 401 && config.name && config.password) {
@@ -139,7 +181,10 @@ export class ChekClient {
 		};
 	}
 
-	/** Calls an operation with arguments named as its parameters, plus `body` or `bodyFile`. */
+	/**
+	 * Calls an operation with arguments named as its parameters, plus `body` or
+	 * `bodyFile`. `checkArguments` has already been through them.
+	 */
 	async call(operation: Operation, args: Record<string, unknown>): Promise<Answer> {
 		let path = operation.path;
 		const query = new URLSearchParams();
@@ -150,9 +195,7 @@ export class ChekClient {
 				continue;
 			}
 			if (parameter.in === "path") {
-				// A library file's path keeps its slashes; every other segment is one value.
-				const encoded = String(value).split("/").map(encodeURIComponent).join("/");
-				path = path.replace(`{${parameter.name}}`, encoded);
+				path = path.replace(`{${parameter.name}}`, encodePathValue(parameter.name, value));
 			} else if (Array.isArray(value)) {
 				for (const item of value) query.append(parameter.name, String(item));
 			} else {
@@ -167,9 +210,29 @@ export class ChekClient {
 			init.headers = { "content-type": "application/json" };
 		} else if (operation.body?.kind === "file") {
 			if (typeof args.bodyFile !== "string") throw new Error(`${operation.id} needs bodyFile, a local file path`);
-			init.body = await readFile(args.bodyFile);
+			try {
+				init.body = await readFile(args.bodyFile);
+			} catch (error) {
+				throw new ToolFailure({
+					code: "invalid_arguments",
+					operationId: operation.id,
+					message: `Couldn't read bodyFile ${args.bodyFile}: ${error instanceof Error ? error.message : String(error)}`,
+					hint: "bodyFile is a path on the computer this MCP server runs on.",
+				});
+			}
 			init.headers = { "content-type": operation.body.mediaType };
 		}
-		return this.fetch(`${path}${search}`, init);
+		try {
+			return await this.fetch(`${path}${search}`, init);
+		} catch (error) {
+			if (error instanceof ChekError) {
+				throw new ToolFailure({
+					...error.detail,
+					operationId: operation.id,
+					hint: error.detail.hint ?? hintFor(error.detail.code, operation.id),
+				});
+			}
+			throw error;
+		}
 	}
 }

@@ -287,31 +287,41 @@ async fn refresh(
 /// up as updates without anyone refreshing by hand.
 pub const REFRESH_EVERY: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
 
-/// Reads every repository's index again each `interval`, one at a time.
+/// Whether the background refresh reads `repository` on this pass. Users'
+/// own repositories can't be used while only the allow list is allowed, so
+/// they aren't read either. The pass at start reads only repositories never
+/// read before: the one a new server starts with comes from a migration,
+/// not from someone adding it, so nothing else reads its index, and a new
+/// server would offer no extensions until the first interval passed.
+fn due(repository: &ExtensionRepository, allow_any: bool, at_start: bool) -> bool {
+    (allow_any || repository.owner_id.is_none()) && (!at_start || repository.fetched_at.is_none())
+}
+
+/// Reads every repository's index again each `interval`, one at a time,
+/// and at start the ones never read.
 pub fn refresh_repositories_every(state: AppState, interval: std::time::Duration) {
     tokio::spawn(async move {
         let mut ticks = tokio::time::interval(interval);
         ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // The first tick is immediate; indexes were read when added.
-        ticks.tick().await;
+        let mut at_start = true;
         loop {
+            // The first tick is immediate.
             ticks.tick().await;
             let listed = blocking(&state, |c| {
                 Ok((c.all_extension_repositories()?, c.allow_any_repository()?))
             })
             .await;
             let repositories = match listed {
-                // Users' own repositories can't be used while only the allow
-                // list is allowed, so they aren't read either.
                 Ok((repositories, allow_any)) => repositories
                     .into_iter()
-                    .filter(|r| allow_any || r.owner_id.is_none())
+                    .filter(|r| due(r, allow_any, at_start))
                     .collect::<Vec<_>>(),
                 Err(e) => {
                     tracing::error!(error = %e.message, "couldn't list extension repositories to refresh");
                     continue;
                 }
             };
+            at_start = false;
             for repository in repositories {
                 let url = repository.url.clone();
                 // A failed read is recorded on the repository, which keeps its
@@ -524,4 +534,48 @@ pub(crate) fn repository_error(error: RepositoryError) -> ApiError {
 
 fn repository_not_found(id: i64) -> ApiError {
     ApiError::not_found(format!("extension repository {id} does not exist"))
+}
+
+#[cfg(test)]
+mod refresh_tests {
+    use super::*;
+
+    fn repository(owner_id: Option<i64>, fetched_at: Option<&str>) -> ExtensionRepository {
+        ExtensionRepository {
+            id: 1,
+            url: "https://chek.page/extensions/index.json".to_owned(),
+            owner_id,
+            name: None,
+            index: None,
+            fetched_at: fetched_at.map(str::to_owned),
+            fetch_error: None,
+            created_at: "2026-01-01T00:00:00Z".to_owned(),
+            credentials: None,
+        }
+    }
+
+    /// The repository a new server starts with was never read, so the
+    /// pass at start reads it, and leaves alone what was read before.
+    #[test]
+    fn the_pass_at_start_reads_only_repositories_never_read() {
+        assert!(due(&repository(None, None), false, true));
+        assert!(!due(
+            &repository(None, Some("2026-01-01T00:00:00Z")),
+            false,
+            true
+        ));
+        assert!(due(
+            &repository(None, Some("2026-01-01T00:00:00Z")),
+            false,
+            false
+        ));
+    }
+
+    /// A user's own repository is read only while the admin allows them.
+    #[test]
+    fn own_repositories_are_read_only_when_allowed() {
+        assert!(!due(&repository(Some(7), None), false, true));
+        assert!(!due(&repository(Some(7), None), false, false));
+        assert!(due(&repository(Some(7), None), true, true));
+    }
 }

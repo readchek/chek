@@ -385,27 +385,33 @@ async fn run(
                 source,
             })?;
     }
-    let (files, unreadable) = {
+    let (unchanged, changed, unlisted) = {
         let root = root.clone();
-        tokio::task::spawn_blocking(move || list_candidates(&root)).await??
+        let catalog = catalog.clone();
+        tokio::task::spawn_blocking(move || {
+            let stamps = catalog.file_stamps(library_id)?;
+            list_candidates(&root, &stamps)
+        })
+        .await??
     };
 
     let mut report = ScanReport {
-        files_seen: files.len() + unreadable.len(),
+        files_seen: unchanged.len() + unlisted.len(),
+        files_unchanged: unchanged.len(),
         ..ScanReport::default()
     };
-    for failure in unreadable {
+    for failure in unlisted {
         report.fail(failure.path, failure.reason);
     }
     // Only files that read count as present. A recorded file that can no
     // longer be read is marked unavailable, like a missing one, rather than
     // served from a page index that no longer describes it.
-    let mut seen = HashSet::with_capacity(files.len());
+    let mut seen: HashSet<String> = unchanged.into_iter().collect();
     let permits = Arc::new(Semaphore::new(options.workers.max(1)));
     let covers_dir = Arc::new(options.covers_dir);
     let mut tasks = JoinSet::new();
 
-    for (path, relative_path, format) in files {
+    for (path, relative_path) in changed {
         let permit = permits
             .clone()
             .acquire_owned()
@@ -416,14 +422,13 @@ async fn run(
         let covers_dir = covers_dir.clone();
         tasks.spawn_blocking(move || {
             let _permit = permit;
-            let outcome = scan_file_guarded(
+            let outcome = read_candidate(
                 &catalog,
                 library_id,
                 &root,
                 &covers_dir,
                 &path,
                 relative_path.clone(),
-                format,
             );
             (relative_path, outcome)
         });
@@ -453,15 +458,23 @@ pub enum FileError {
     Format(#[from] chek_formats::FormatError),
     #[error(transparent)]
     Catalog(#[from] CatalogError),
+    #[error("{0}")]
+    WrongContents(String),
     #[error("reading the file crashed the reader ({0}); please report it with the file")]
     Crashed(String),
 }
 
+/// Counts a file a worker finished. `None` is a file that turned out not to
+/// be a publication, which the scan doesn't count.
 fn tally(
     report: &mut ScanReport,
     seen: &mut HashSet<String>,
-    (relative_path, outcome): (String, Result<FileOutcome, FileError>),
+    (relative_path, outcome): (String, Option<Result<FileOutcome, FileError>>),
 ) -> Result<(), ScanError> {
+    let Some(outcome) = outcome else {
+        return Ok(());
+    };
+    report.files_seen += 1;
     match outcome {
         Ok(FileOutcome::Recorded) => {
             report.files_recorded += 1;
@@ -481,9 +494,48 @@ fn tally(
     Ok(())
 }
 
+/// Checks that a changed file's bytes are what its extension claims and
+/// reads it. `None` is a `.zip` that holds no book, which isn't a failure.
+/// A panic anywhere in the reading is that file's error, so one file that
+/// trips a bug in a parser is skipped like any damaged file instead of
+/// ending the scan for every file after it.
+fn read_candidate(
+    catalog: &Catalog,
+    library_id: i64,
+    root: &Path,
+    covers_dir: &Path,
+    path: &Path,
+    relative_path: String,
+) -> Option<Result<FileOutcome, FileError>> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let format = match chek_formats::detect(path) {
+            Ok(Some(format)) => format,
+            // A `.zip` is only read when it holds a FictionBook, so any
+            // other one, whole or damaged, is simply not a book.
+            Ok(None) | Err(_) if is_plain_zip(path) => return None,
+            Ok(None) => {
+                let claimed = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .and_then(Format::from_extension)?;
+                return Some(Err(FileError::WrongContents(wrong_contents(claimed))));
+            }
+            Err(e) => return Some(Err(e.into())),
+        };
+        Some(scan_file(
+            catalog,
+            library_id,
+            root,
+            covers_dir,
+            path,
+            relative_path,
+            format,
+        ))
+    }))
+    .unwrap_or_else(|panic| Some(Err(FileError::Crashed(panic_message(panic)))))
+}
+
 /// [`scan_file`], with a panic while reading turned into that file's error.
-/// One file that trips a bug in a parser is then skipped like any damaged
-/// file instead of ending the scan for every file after it.
 fn scan_file_guarded(
     catalog: &Catalog,
     library_id: i64,
@@ -525,14 +577,28 @@ pub const UPLOAD_PREFIX: &str = ".chek-upload-";
 const STALE_UPLOAD: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
 
 /// Whether a file name is one an upload is received under: the prefix,
-/// sixteen hex digits and an extension. Nothing else is ever removed.
+/// sixteen lowercase hex digits and a format's name. Nothing else is ever
+/// removed.
 fn is_upload_name(name: &str) -> bool {
+    const FORMATS: [Format; 11] = [
+        Format::Epub,
+        Format::Pdf,
+        Format::Cbz,
+        Format::Cbt,
+        Format::Cbr,
+        Format::Cb7,
+        Format::Mobi,
+        Format::Azw3,
+        Format::Fb2,
+        Format::Txt,
+        Format::Markdown,
+    ];
     name.strip_prefix(UPLOAD_PREFIX)
         .and_then(|rest| rest.split_once('.'))
         .is_some_and(|(id, extension)| {
             id.len() == 16
-                && id.bytes().all(|b| b.is_ascii_hexdigit())
-                && Format::from_extension(extension).is_some()
+                && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                && FORMATS.iter().any(|f| f.as_str() == extension)
         })
 }
 
@@ -549,25 +615,35 @@ fn remove_stale_upload(path: &Path) {
         match fs::remove_file(path) {
             Ok(()) => info!(path = %path.display(), "removed an upload left unfinished"),
             Err(e) => {
-                warn!(path = %path.display(), error = %e, "cannot remove an unfinished upload")
+                warn!(path = %path.display(), error = %e, "cannot remove an unfinished upload");
             }
         }
     }
 }
 
-type Candidates = (Vec<(PathBuf, String, Format)>, Vec<ScanFailure>);
+/// The relative paths of files that are unchanged since they were recorded.
+type Unchanged = Vec<String>;
+/// Files to read, with their paths relative to the root.
+type Changed = Vec<(PathBuf, String)>;
 
-/// Walks the folder and returns each supported file with its path relative to
-/// the root, and each path that couldn't be listed or isn't the kind of file
-/// its name says. Hidden files and folders are skipped, and symlinks are not
-/// followed so a library can't reach outside its folder.
-fn list_candidates(root: &Path) -> Result<Candidates, ScanError> {
+/// Walks the folder and sorts each file with a supported extension into
+/// unchanged, when its size and modification time are the ones in `stamps`,
+/// or changed. An unchanged file is never opened, so rescanning a library
+/// where nothing changed only lists its folders. Paths that can't be listed
+/// or named come back as failures. Hidden files and folders are skipped,
+/// and symlinks are not followed so a library can't reach outside its
+/// folder.
+fn list_candidates(
+    root: &Path,
+    stamps: &HashMap<String, FileStamp>,
+) -> Result<(Unchanged, Changed, Vec<ScanFailure>), ScanError> {
     fs::read_dir(root).map_err(|source| ScanError::Root {
         path: root.to_owned(),
         source,
     })?;
 
-    let mut files = Vec::new();
+    let mut unchanged = Vec::new();
+    let mut changed = Vec::new();
     let mut failures = Vec::new();
     let mut fail = |path: String, reason: String| {
         warn!(path = %path, error = %reason, "skipping file");
@@ -587,9 +663,10 @@ fn list_candidates(root: &Path) -> Result<Candidates, ScanError> {
         let entry = match entry {
             Ok(entry) => entry,
             Err(e) => {
-                let path = e
-                    .path()
-                    .map_or_else(|| root.display().to_string(), |p| lossy_relative(root, p));
+                let path = e.path().map_or_else(
+                    || root.display().to_string(),
+                    |p| lossy_relative(root, p),
+                );
                 fail(path, format!("cannot be listed: {e}"));
                 continue;
             }
@@ -598,39 +675,28 @@ fn list_candidates(root: &Path) -> Result<Candidates, ScanError> {
             continue;
         }
         let path = entry.into_path();
-        let claimed = path
+        let supported = path
             .extension()
             .and_then(|e| e.to_str())
-            .and_then(Format::from_extension);
+            .is_some_and(|e| Format::from_extension(e).is_some());
+        if !supported {
+            continue;
+        }
         let Some(relative_path) = relative(root, &path) else {
-            // Only worth a line when the file would have been read.
-            if claimed.is_some() {
-                fail(
-                    lossy_relative(root, &path),
-                    "its name isn't valid UTF-8; rename the file".to_owned(),
-                );
-            }
+            fail(
+                lossy_relative(root, &path),
+                "its name isn't valid UTF-8; rename the file".to_owned(),
+            );
             continue;
         };
-        // Telling a Kindle or zipped book apart reads into the file, so a
-        // crash there is that file's failure too.
-        let detected = std::panic::catch_unwind(|| chek_formats::detect(&path))
-            .map(|found| found.map_err(FileError::from))
-            .unwrap_or_else(|panic| Err(FileError::Crashed(panic_message(panic))));
-        match detected {
-            Ok(Some(format)) => files.push((path, relative_path, format)),
-            // A `.zip` is only read when it holds a FictionBook, so any
-            // other one, whole or damaged, is simply not a book.
-            Ok(None) | Err(_) if is_plain_zip(&path) => {}
-            Ok(None) => {
-                if let Some(claimed) = claimed {
-                    fail(relative_path, wrong_contents(claimed));
-                }
+        match stamps.get(&relative_path) {
+            Some(recorded) if file_stamp(&path).is_ok_and(|stamp| stamp == *recorded) => {
+                unchanged.push(relative_path);
             }
-            Err(e) => fail(relative_path, e.to_string()),
+            _ => changed.push((path, relative_path)),
         }
     }
-    Ok((files, failures))
+    Ok((unchanged, changed, failures))
 }
 
 fn is_plain_zip(path: &Path) -> bool {

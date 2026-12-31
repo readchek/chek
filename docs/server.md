@@ -30,6 +30,7 @@ are in the planning doc; this page keeps the decisions next to the code.
 
 | Crate | Responsibility |
 | --- | --- |
+| `chek-bench` | Benchmark of scans and catalog queries on a synthetic library; see its [README](../crates/chek-bench/README.md) |
 | `chek-catalog` | Data model, SQLite migrations and queries |
 | `chek-cli` | The `chek` command, whose `chek ext` extension authors use to start a source, build a repository and deploy it |
 | `chek-formats` | Format detection, metadata, page indexes and covers for each format, and chapter export to PDF and CBZ |
@@ -315,16 +316,27 @@ their own repositories, and `chek ext build` builds them into a repository folde
   2026-07-28, with the version in each request's `_meta`, and 2025-11-25
   and older after `initialize`. No session id is issued, so it needs no
   memory between requests.
-- It offers four tools instead of one per operation: `findOperations`,
-  `describeOperation`, `callOperation` and `exportChapter`. A tool list of
-  80 schemas costs a client about 17,000 tokens of context on every turn;
-  four cost about 1,000. Operations are read from `openapi.yaml`, built
+- It offers five tools instead of one per operation: `getOverview`,
+  `findOperations`, `describeOperation`, `callOperation` and `exportChapter`.
+  A tool list of 80 schemas costs a client about 17,000 tokens of context on
+  every turn; five cost about 1,000. `getOverview` answers what a session
+  otherwise opens with five calls for: who is signed in, the libraries,
+  what's being read and the installed extensions. Operations are read from `openapi.yaml`, built
   into the binary, so the tools can't drift from the routes.
 - `callOperation` sends the request through the API's own router with the
   caller's token, so permissions, library grants and the demo's rules apply
   unchanged. Files and large images come back as a link under
   `/mcp/downloads` that works for an hour, since clients refuse large tool
   results. Downloads are held in memory, 1 GiB at most, oldest dropped first.
+- Arguments are checked before the API is called: an unknown name, a body
+  field beside `body`, a missing required argument or an id of `.` or `..`
+  fails with every problem in one message. A failed call carries
+  `structuredContent.error` with the API's own `code`, the `status`, the
+  `operationId` and a `hint` naming what to try next, so an assistant can
+  recover without a person.
+- `prompts/list` offers ready-made requests from
+  `crates/chek-server/src/mcp/prompts.json`, which the `@readchek/mcp` package reads too, so the two
+  offer the same ones.
 - `exportChapter` fetches a chapter's pages four at a time and packs them as
   a CBZ, or as a PDF written by hand in `chek-formats`, with JPEG pages
   embedded unchanged and other formats converted to JPEG through libvips.

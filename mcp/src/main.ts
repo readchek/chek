@@ -1,10 +1,19 @@
 import { readFileSync } from "node:fs";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
-import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
+import {
+	CallToolRequestSchema,
+	ErrorCode,
+	GetPromptRequestSchema,
+	ListPromptsRequestSchema,
+	ListToolsRequestSchema,
+	McpError,
+} from "@modelcontextprotocol/sdk/types.js";
 import { ChekClient } from "./client.ts";
 import { install } from "./install.ts";
+import { ToolFailure } from "./errors.ts";
 import { login, logout } from "./login.ts";
+import { getPrompt, listPrompts } from "./prompts.ts";
 import { loadSession, sessionPath } from "./session.ts";
 import { apiVersion } from "./spec.ts";
 import { callTool, listTools } from "./tools.ts";
@@ -29,7 +38,7 @@ Commands:
 Environment (optional; they override the saved session):
   CHEK_URL, CHEK_TOKEN, CHEK_NAME, CHEK_PASSWORD
   CHEK_DOWNLOADS        Where files are saved (default ~/Downloads)
-  CHEK_MCP_TOOLS=all    One tool per operation instead of the 4 on-demand tools
+  CHEK_MCP_TOOLS=all    One tool per operation instead of find, describe and call
   CHEK_MCP_READ_ONLY=1  Offer only operations that read
   CHEK_MCP_TAGS         Offer only these groups, such as Catalog,Reading,Extensions
 `;
@@ -43,19 +52,30 @@ async function serve(): Promise<void> {
 	const server = new Server(
 		{ name: "chek", title: "Chek", version: apiVersion },
 		{
-			capabilities: { tools: {} },
+			capabilities: { tools: {}, prompts: {} },
 			instructions:
-				"Chek is a self-hosted server for books and comics. Find an API operation with findOperations, read its " +
-				"arguments with describeOperation, and run it with callOperation. Useful starting points: " +
-				"searchPublications, listContinueReading, listInstalledExtensions, searchSource, listRemoteChapters. " +
-				"Use exportChapter to save a whole chapter as a PDF or CBZ on this computer. If a call says the person " +
-				"isn't signed in, tell them to run `npx -y @readchek/mcp login` in a terminal.",
+				"Chek is a self-hosted server for books and comics. Start with getOverview, which returns the libraries, " +
+				"what the person is reading and the installed extensions in one call. For anything else, find an API " +
+				"operation with findOperations, read its arguments with describeOperation, and run it with callOperation. " +
+				"Useful operations: searchPublications, listContinueReading, listInstalledExtensions, searchSource, " +
+				"listRemoteChapters. Use exportChapter to save a whole chapter as a PDF or CBZ on this computer. A failed " +
+				"call has a code and a hint in structuredContent.error; follow the hint. If a call says the person isn't " +
+				"signed in, tell them to run `npx -y @readchek/mcp login` in a terminal.",
 		},
 	);
 	server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: listTools() }));
 	server.setRequestHandler(CallToolRequestSchema, async (request) =>
 		callTool(client, request.params.name, request.params.arguments ?? {}),
 	);
+	server.setRequestHandler(ListPromptsRequestSchema, async () => ({ prompts: listPrompts() }));
+	server.setRequestHandler(GetPromptRequestSchema, async (request) => {
+		try {
+			return getPrompt(request.params.name, request.params.arguments);
+		} catch (error) {
+			if (error instanceof ToolFailure) throw new McpError(ErrorCode.InvalidParams, error.detail.message);
+			throw error;
+		}
+	});
 	await server.connect(new StdioServerTransport());
 }
 
@@ -101,7 +121,17 @@ async function main(argv: string[]): Promise<number> {
 				return 2;
 			}
 			const input = json === "-" ? readStdin() : (json ?? "{}");
-			const result = await callTool(new ChekClient(), name, JSON.parse(input), { inlineImages: false });
+			let args: unknown;
+			try {
+				args = JSON.parse(input);
+			} catch {
+				args = undefined;
+			}
+			if (args === null || typeof args !== "object" || Array.isArray(args)) {
+				console.error(`The arguments must be a JSON object, such as '{"query":"search"}'.`);
+				return 2;
+			}
+			const result = await callTool(new ChekClient(), name, args as Record<string, unknown>, { inlineImages: false });
 			for (const part of result.content) if (part.type === "text") console.log(part.text);
 			return result.isError ? 1 : 0;
 		}

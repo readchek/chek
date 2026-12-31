@@ -3,7 +3,7 @@
 //! [`Catalog`] wraps one SQLite connection. Every method blocks, so callers on
 //! an async runtime run them on a blocking thread.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
@@ -54,7 +54,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0020_content_ratings.sql"),
     include_str!("../migrations/0021_extension_formats.sql"),
     include_str!("../migrations/0022_extension_comments.sql"),
-    include_str!("../migrations/0023_scan_failures.sql"),
+    include_str!("../migrations/0024_scan_failures.sql"),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -490,6 +490,26 @@ impl Catalog {
         Ok(stamp.flatten())
     }
 
+    /// The stamp recorded for every file in a library, by relative path, so a
+    /// scan can tell which files changed without a query for each.
+    pub fn file_stamps(&self, library_id: i64) -> Result<HashMap<String, FileStamp>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT relative_path, size, modified_at FROM content
+             WHERE library_id = ?1 AND kind = 'file' AND size IS NOT NULL AND modified_at IS NOT NULL",
+        )?;
+        let rows = stmt.query_map([library_id], |row| {
+            Ok((
+                row.get(0)?,
+                FileStamp {
+                    size: row.get::<_, i64>(1)? as u64,
+                    modified_at: row.get(2)?,
+                },
+            ))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Records a new or changed file. An existing file keeps its publication
     /// id, so progress survives edits to the file.
     pub fn record_file(&self, library_id: i64, file: &ScannedFile) -> Result<()> {
@@ -575,22 +595,33 @@ impl Catalog {
         limit: u32,
         reversed: bool,
     ) -> Result<Vec<PublicationSummary>> {
-        let (past, order) = if reversed {
-            ("<", ORDER_KEY_REVERSED)
+        let (past, past_or_same, order) = if reversed {
+            ("<", "<=", ORDER_KEY_REVERSED)
         } else {
-            (">", ORDER_KEY)
+            (">", ">=", ORDER_KEY)
         };
         // The cursor is the last publication's id; comparing whole sort keys
         // against that row's keeps pages stable and complete as long as the
         // row exists, and publications are never deleted, only marked
-        // unavailable.
+        // unavailable. The series comparison says nothing the whole key
+        // doesn't, but it is the part SQLite can seek the `series_order`
+        // index with, so a page deep in a library starts at its series
+        // rather than walking there from the first one.
+        let cursor = if after.is_some() {
+            format!(
+                "AND (s.sort_title, s.id) {past_or_same} (
+                     SELECT s.sort_title, s.id FROM publication p JOIN series s ON s.id = p.series_id WHERE p.id = ?2)
+                 AND ({ORDER_KEY}) {past} (
+                     SELECT {ORDER_KEY} FROM publication p JOIN series s ON s.id = p.series_id WHERE p.id = ?2)"
+            )
+        } else {
+            String::new()
+        };
         let conn = self.conn();
         let mut stmt = conn.prepare(&format!(
             "SELECT p.id, s.id, s.title, p.title, p.number_label, p.format, p.page_count, p.available, p.cover IS NOT NULL
              FROM publication p JOIN series s ON s.id = p.series_id
-             WHERE {scope} = ?1
-               AND (?2 IS NULL OR ({ORDER_KEY}) {past} (
-                   SELECT {ORDER_KEY} FROM publication p JOIN series s ON s.id = p.series_id WHERE p.id = ?2))
+             WHERE {scope} = ?1 {cursor}
              ORDER BY {order}
              LIMIT ?3"
         ))?;
@@ -606,11 +637,17 @@ impl Catalog {
         after: Option<i64>,
         limit: u32,
     ) -> Result<Vec<SeriesSummary>> {
+        // Without a cursor the comparison is left out rather than switched
+        // off inside the statement, so SQLite can seek the index with it.
+        let cursor = if after.is_some() {
+            "AND (s.sort_title, s.id) > (SELECT sort_title, id FROM series WHERE id = ?2)"
+        } else {
+            ""
+        };
         let conn = self.conn();
         let mut stmt = conn.prepare(&format!(
             "{SERIES_SELECT}
-             WHERE s.library_id = ?1
-               AND (?2 IS NULL OR (s.sort_title, s.id) > (SELECT sort_title, id FROM series WHERE id = ?2))
+             WHERE s.library_id = ?1 {cursor}
              ORDER BY s.sort_title, s.id
              LIMIT ?3"
         ))?;

@@ -247,6 +247,7 @@ async fn a_client_signs_in_with_oauth_and_calls_the_api() {
     assert_eq!(
         names,
         [
+            "getOverview",
             "findOperations",
             "describeOperation",
             "callOperation",
@@ -316,4 +317,206 @@ async fn a_client_id_url_on_the_servers_network_is_refused() {
             .unwrap();
         assert!(page.contains("public address"), "{client_id}: {page}");
     }
+}
+
+async fn tool(server: &Server, token: &str, name: &str, arguments: Value) -> Value {
+    let called = rpc(
+        server,
+        token,
+        "tools/call",
+        json!({ "name": name, "arguments": arguments }),
+    )
+    .await;
+    called["result"].clone()
+}
+
+/// A failed call tells the assistant what went wrong as data, with the
+/// API's own code, and what to try next.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_call_carries_a_code_and_a_hint() {
+    let server = Server::start().await;
+    let admin = server.admin().await;
+    let reader = server.reader(&admin, "reader", &[]).await;
+
+    let missing = tool(
+        &server,
+        &admin,
+        "callOperation",
+        json!({ "operationId": "getPublication", "arguments": { "publicationId": 999 } }),
+    )
+    .await;
+    assert_eq!(missing["isError"], true);
+    let error = &missing["structuredContent"]["error"];
+    assert_eq!(error["code"], "not_found");
+    assert_eq!(error["status"], 404);
+    assert_eq!(error["operationId"], "getPublication");
+    assert!(
+        error["hint"]
+            .as_str()
+            .unwrap()
+            .contains("searchPublications")
+    );
+    let text = missing["content"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with("Chek answered 404: "), "{text}");
+
+    // The API's rules still apply: a reader can't do what only an admin may.
+    let refused = tool(
+        &server,
+        &reader,
+        "callOperation",
+        json!({ "operationId": "listUsers" }),
+    )
+    .await;
+    assert_eq!(refused["structuredContent"]["error"]["code"], "forbidden");
+
+    let unknown = tool(
+        &server,
+        &admin,
+        "callOperation",
+        json!({ "operationId": "searchPublication" }),
+    )
+    .await;
+    assert_eq!(
+        unknown["structuredContent"]["error"]["code"],
+        "unknown_operation"
+    );
+    assert!(
+        unknown["structuredContent"]["error"]["hint"]
+            .as_str()
+            .unwrap()
+            .contains("searchPublications")
+    );
+}
+
+/// Mistaken arguments fail before the API is called, with every problem in
+/// one message, and an id can't name another route.
+#[tokio::test(flavor = "multi_thread")]
+async fn mistaken_arguments_are_refused_before_the_api_is_called() {
+    let server = Server::start().await;
+    let admin = server.admin().await;
+
+    let misnamed = tool(
+        &server,
+        &admin,
+        "callOperation",
+        json!({ "operationId": "searchPublications", "arguments": { "query": "dune" } }),
+    )
+    .await;
+    assert_eq!(
+        misnamed["structuredContent"]["error"]["code"],
+        "invalid_arguments"
+    );
+    let text = misnamed["content"][0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("there's no argument query (did you mean q?)"),
+        "{text}"
+    );
+    assert!(text.contains("q is required"), "{text}");
+
+    let beside_body = tool(
+        &server,
+        &admin,
+        "callOperation",
+        json!({ "operationId": "createUser", "arguments": { "name": "eve", "password": "long-enough-password" } }),
+    )
+    .await;
+    let text = beside_body["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("name belongs inside body"), "{text}");
+    // Nothing was created by the call that was refused.
+    let users = tool(
+        &server,
+        &admin,
+        "callOperation",
+        json!({ "operationId": "listUsers" }),
+    )
+    .await;
+    assert!(
+        !users["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("eve")
+    );
+
+    for id in ["..", ".", ""] {
+        let walked = tool(
+            &server,
+            &admin,
+            "callOperation",
+            json!({ "operationId": "getLibrary", "arguments": { "libraryId": id } }),
+        )
+        .await;
+        assert_eq!(
+            walked["structuredContent"]["error"]["code"], "invalid_arguments",
+            "{id:?}: {walked}"
+        );
+    }
+
+    // Arguments sent as JSON text are read as the object they hold.
+    let as_text = tool(
+        &server,
+        &admin,
+        "callOperation",
+        json!({ "operationId": "searchPublications", "arguments": "{\"q\":\"dune\"}" }),
+    )
+    .await;
+    assert_eq!(as_text["isError"], false, "{as_text}");
+
+    for arguments in [
+        json!({ "publicationId": "1", "format": "docx" }),
+        json!({ "publicationId": "../1" }),
+        json!({ "publicationID": "1" }),
+        json!({ "publicationId": 1, "title": 5 }),
+        json!({ "extensionId": { "a": 1 }, "chapterId": ["x"] }),
+        json!({}),
+    ] {
+        let export = tool(&server, &admin, "exportChapter", arguments.clone()).await;
+        assert_eq!(
+            export["structuredContent"]["error"]["code"], "invalid_arguments",
+            "{arguments}: {export}"
+        );
+    }
+}
+
+/// One call orients an assistant, and the ready-made prompts are offered.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_overview_and_prompts_are_offered() {
+    let server = Server::start().await;
+    let admin = server.admin().await;
+
+    let overview = tool(&server, &admin, "getOverview", json!({})).await;
+    let overview: Value =
+        serde_json::from_str(overview["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(overview["user"]["name"], "admin");
+    assert_eq!(overview["user"]["role"], "admin");
+    assert_eq!(overview["server"]["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(overview["libraries"], json!([]));
+    assert_eq!(overview["continueReading"], json!([]));
+
+    let listed = rpc(&server, &admin, "prompts/list", json!({})).await;
+    let names: Vec<&str> = listed["result"]["prompts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| p["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        ["reading-now", "find", "export-chapter", "server-checkup"]
+    );
+    assert!(listed["result"]["prompts"][0].get("text").is_none());
+
+    let prompt = rpc(
+        &server,
+        &admin,
+        "prompts/get",
+        json!({ "name": "export-chapter", "arguments": { "title": "Dune 1" } }),
+    )
+    .await;
+    let text = prompt["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .unwrap();
+    assert!(text.contains("\"Dune 1\" as one pdf file"), "{text}");
+
+    let missing = rpc(&server, &admin, "prompts/get", json!({ "name": "find" })).await;
+    assert_eq!(missing["error"]["code"], -32602);
 }

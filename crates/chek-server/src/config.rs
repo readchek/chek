@@ -1,6 +1,6 @@
 use std::env;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use axum::http::HeaderName;
 use reqwest::Url;
@@ -98,8 +98,13 @@ impl Config {
     pub fn from_env() -> Result<Self, ConfigError> {
         Ok(Self {
             bind: parse("CHEK_BIND", "127.0.0.1:8080")?,
-            data_dir: env::var_os("CHEK_DATA_DIR")
-                .map_or_else(|| PathBuf::from("data"), PathBuf::from),
+            data_dir: data_dir(
+                env::var_os("CHEK_DATA_DIR").map(PathBuf::from),
+                &env::current_dir().map_err(|e| ConfigError {
+                    name: "CHEK_DATA_DIR",
+                    reason: format!("the folder the server runs in can't be read: {e}"),
+                })?,
+            ),
             scan_workers: match env::var("CHEK_SCAN_WORKERS") {
                 Ok(_) => parse::<usize>("CHEK_SCAN_WORKERS", "")?.max(1),
                 Err(_) => chek_library::default_scan_workers(),
@@ -197,6 +202,14 @@ impl Config {
             Ok(config)
         })
     }
+}
+
+/// The data folder as an absolute path. `./data`, the default, and any
+/// other relative folder are taken from the folder the server runs in:
+/// the extension host's compile cache refuses a relative path, which
+/// stopped a server run from source before it listened.
+fn data_dir(configured: Option<PathBuf>, running_in: &Path) -> PathBuf {
+    running_in.join(configured.unwrap_or_else(|| PathBuf::from("data")))
 }
 
 fn outbound_proxy() -> Result<Option<chek_sources::OutboundProxy>, ConfigError> {
@@ -310,4 +323,28 @@ where
         name,
         reason: format!("{value:?}: {e}"),
     })
+}
+
+#[cfg(test)]
+mod data_dir_tests {
+    use super::*;
+
+    #[test]
+    fn the_default_and_relative_folders_are_made_absolute() {
+        let running_in = Path::new("/srv/chek");
+        assert_eq!(data_dir(None, running_in), Path::new("/srv/chek/data"));
+        assert_eq!(
+            data_dir(Some(PathBuf::from("./state")), running_in),
+            Path::new("/srv/chek/./state")
+        );
+        assert!(data_dir(None, running_in).is_absolute());
+    }
+
+    #[test]
+    fn an_absolute_folder_is_kept() {
+        assert_eq!(
+            data_dir(Some(PathBuf::from("/data")), Path::new("/srv/chek")),
+            Path::new("/data")
+        );
+    }
 }
