@@ -1,6 +1,8 @@
 //! PDF metadata from the document information dictionary, read through
 //! libvips' poppler loader, which already opens PDFs for covers.
 
+use std::fs::File;
+use std::io::Read;
 use std::path::Path;
 
 use libvips::VipsImage;
@@ -20,15 +22,14 @@ pub(crate) fn metadata(path: &Path) -> Result<Metadata, FormatError> {
     // Opening reads only the header; no page is rendered.
     let image = match VipsImage::new_from_file(path).map_err(vips_error) {
         Ok(image) => image,
-        // A PDF locked with a password is a real book the reader can ask the
-        // password for; it only has no metadata here.
-        Err(FormatError::Image(detail)) if is_locked(&detail) => return Ok(Metadata::default()),
-        Err(FormatError::Image(_)) => {
+        // Decided from the file, never from libvips' message: its error text
+        // is one buffer for the whole process, which other scan workers clear.
+        Err(_) if has_structure(Path::new(path))? => return Ok(Metadata::default()),
+        Err(_) => {
             return Err(FormatError::Invalid(
                 "the PDF can't be opened; the file may be damaged or cut short",
             ));
         }
-        Err(e) => return Err(e),
     };
     let field = |name: &str| match image.get_as_string(name) {
         Ok(value) => Some(value),
@@ -53,10 +54,35 @@ pub(crate) fn metadata(path: &Path) -> Result<Metadata, FormatError> {
     Ok(metadata)
 }
 
-/// Whether the PDF library refused the file for want of a password.
-fn is_locked(detail: &str) -> bool {
-    let detail = detail.to_lowercase();
-    detail.contains("encrypt") || detail.contains("password")
+/// Whether a PDF that libvips won't open still has what a reader needs to try:
+/// a lock, for which the reader can ask the password, or the trailer that
+/// leads to its pages. One that was cut short, or is noise after its first
+/// bytes, has neither.
+fn has_structure(path: &Path) -> Result<bool, FormatError> {
+    const MARKS: [&[u8]; 3] = [b"/Encrypt", b"startxref", b"trailer"];
+    /// One byte less than the longest mark, so one split across two reads is
+    /// still found.
+    const OVERLAP: usize = 8;
+    let mut file = File::open(path)?;
+    let mut buf = vec![0; 64 * 1024];
+    let mut kept = 0;
+    loop {
+        let read = match file.read(&mut buf[kept..]) {
+            Ok(0) => return Ok(false),
+            Ok(read) => read,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
+        let end = kept + read;
+        if MARKS
+            .iter()
+            .any(|mark| buf[..end].windows(mark.len()).any(|w| w == *mark))
+        {
+            return Ok(true);
+        }
+        kept = end.min(OVERLAP);
+        buf.copy_within(end - kept..end, 0);
+    }
 }
 
 /// Whether a title is a document's file name, such as
