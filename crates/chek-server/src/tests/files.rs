@@ -188,16 +188,19 @@ async fn uploads_land_inside_the_library_folder() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let address = server.url("").trim_start_matches("http://").to_owned();
         let mut socket = tokio::net::TcpStream::connect(&address).await.unwrap();
-        let head = format!(
+        let mut request = format!(
             "PUT /api/v1/libraries/{library}/files/{path} HTTP/1.1\r\n\
              Host: {address}\r\nAuthorization: Bearer {admin}\r\n\
              Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
              {:x}\r\n",
             book.len()
-        );
-        socket.write_all(head.as_bytes()).await.unwrap();
-        socket.write_all(&book).await.unwrap();
-        socket.write_all(b"\r\n0\r\n\r\n").await.unwrap();
+        )
+        .into_bytes();
+        request.extend_from_slice(&book);
+        request.extend_from_slice(b"\r\n0\r\n\r\n");
+        // In one write: the server can answer from the headers alone and
+        // hang up, and a second write would then fail.
+        socket.write_all(&request).await.unwrap();
         let mut answer = Vec::new();
         socket.read_to_end(&mut answer).await.unwrap();
         let answer = String::from_utf8_lossy(&answer);
