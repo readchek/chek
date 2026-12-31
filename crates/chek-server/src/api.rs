@@ -105,7 +105,7 @@ pub fn scan_every(state: AppState, kind: LibraryKind, interval: std::time::Durat
 
 pub fn router(state: AppState) -> Router {
     let app = match &state.web_dir {
-        Some(dir) => crate::app::router(dir),
+        Some(dir) => crate::app::router(dir, state.public_url.as_ref()),
         None => Router::new(),
     };
     let api = Router::new()

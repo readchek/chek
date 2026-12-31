@@ -69,6 +69,52 @@ async fn built_files_are_kept_and_the_frame_has_its_own_policy() {
     assert!(!headers.contains_key("x-frame-options"));
 }
 
+/// Over plain http, Safari before 26.5 needs the server's address in the
+/// frame's policy to load the reader's scripts. It comes from the visitor's `Host`, so nothing
+/// but an address may get through.
+#[tokio::test]
+async fn the_frame_names_the_servers_address_and_nothing_else() {
+    let (server, _build) = server().await;
+    let scripts = async |host: &str, proto: Option<&str>| {
+        let mut request = server
+            .get("/reader-frame/frame.html")
+            .header("host", host)
+            .header("x-forwarded-host", "elsewhere.example");
+        if let Some(proto) = proto {
+            request = request.header("x-forwarded-proto", proto);
+        }
+        let response = request.send().await.unwrap();
+        let policy = response.headers()["content-security-policy"].to_str();
+        let directives: Vec<_> = policy.unwrap().split("; ").collect();
+        assert_eq!(directives.len(), 9, "{host}");
+        directives[1].to_owned()
+    };
+    assert_eq!(
+        scripts("nas.local:8080", None).await,
+        "script-src 'self' http://nas.local:8080"
+    );
+    assert_eq!(
+        scripts("books.example", Some("https")).await,
+        "script-src 'self'"
+    );
+    for host in [
+        "*",
+        "*.example",
+        "a.example https:",
+        "a.example; script-src *",
+        "a.example, script-src *",
+        "a.example:*",
+        "a.example:+80",
+        "a.example:80 data:",
+        "me@a.example",
+        "a.example/x",
+        "'unsafe-inline'",
+        "https:",
+    ] {
+        assert_eq!(scripts(host, None).await, "script-src 'self'", "{host}");
+    }
+}
+
 #[tokio::test]
 async fn api_addresses_stay_the_apis() {
     let (server, _build) = server().await;

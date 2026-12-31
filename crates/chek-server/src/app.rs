@@ -8,10 +8,11 @@
 use std::path::Path;
 
 use axum::Router;
-use axum::extract::Request;
-use axum::http::{HeaderValue, header};
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, HeaderValue, header};
 use axum::middleware::Next;
 use axum::response::Response;
+use reqwest::Url;
 use tower_http::services::{ServeDir, ServeFile};
 
 use crate::api::{ApiError, AppState};
@@ -23,11 +24,12 @@ const APP_POLICY: &str = "default-src 'self'; connect-src 'self' https:; img-src
 /// The book reader's frame shows a publication's own pages. It runs in a
 /// sandbox of its own origin, takes the book's styles, images and fonts as
 /// blob URLs, runs only the reader's scripts, and reaches nothing on the
-/// network. Only the app may frame it.
+/// network. Only the app may frame it. [`frame_policy`] adds the server's
+/// address to it.
 const FRAME_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'unsafe-inline' blob:; img-src blob: data:; font-src blob: data:; media-src blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
 
-/// Serves the app's build from `dir`.
-pub fn router(dir: &Path) -> Router<AppState> {
+/// Serves the app's build from `dir`. `public_url` is `CHEK_PUBLIC_URL`.
+pub fn router(dir: &Path, public_url: Option<&Url>) -> Router<AppState> {
     // The image keeps a brotli and a gzip copy beside each built file (see
     // the Dockerfile), so browsers download a fraction of the app's bytes.
     let files = |dir: &Path| ServeDir::new(dir).precompressed_br().precompressed_gzip();
@@ -36,6 +38,9 @@ pub fn router(dir: &Path) -> Router<AppState> {
             .precompressed_br()
             .precompressed_gzip(),
     );
+    let public = public_url
+        .filter(|url| url.scheme() == "http")
+        .map(|url| url.origin().ascii_serialization());
     Router::new()
         .route("/api/{*rest}", axum::routing::any(missing))
         .route("/opds/{*rest}", axum::routing::any(missing))
@@ -43,15 +48,58 @@ pub fn router(dir: &Path) -> Router<AppState> {
         // Given the app's page instead, the browser could keep it as the file.
         .nest_service("/assets", files(&dir.join("assets")))
         .fallback_service(screens)
-        .layer(axum::middleware::from_fn(headers))
+        .layer(axum::middleware::from_fn_with_state(public, headers))
 }
 
 async fn missing(request: Request) -> ApiError {
     ApiError::not_found(format!("there's nothing at {}", request.uri().path()))
 }
 
-async fn headers(request: Request, next: Next) -> Response {
+/// `FRAME_POLICY` with the server's own address beside `'self'` in
+/// `script-src`, when it's opened over plain http. Before Safari 26.5
+/// `'self'` in a sandboxed frame doesn't match an http address, so without
+/// it the reader's scripts don't load and books are blank. The address is
+/// `CHEK_PUBLIC_URL` when set, and what the request was sent to, since a
+/// server is often opened at home by another.
+fn frame_policy(public: Option<&str>, headers: &HeaderMap) -> HeaderValue {
+    let mut scripts = "script-src 'self'".to_owned();
+    let asked = asked_address(headers);
+    for address in public.into_iter().chain(asked.as_deref()) {
+        scripts.push(' ');
+        scripts.push_str(address);
+    }
+    HeaderValue::from_str(&FRAME_POLICY.replacen("script-src 'self'", &scripts, 1))
+        .unwrap_or(HeaderValue::from_static(FRAME_POLICY))
+}
+
+/// The http address in the request's `Host`, unless a proxy says the page is
+/// on https. The visitor writes that header, so one that isn't a plain host
+/// and port is left out: a space, `;` or `*` would change what the policy
+/// allows. `X-Forwarded-Host` isn't read, because a cache may keep an answer
+/// without telling two of them apart.
+fn asked_address(headers: &HeaderMap) -> Option<String> {
+    if headers
+        .get("x-forwarded-proto")
+        .is_some_and(|scheme| scheme == "https")
+    {
+        return None;
+    }
+    let host = headers.get(header::HOST)?.to_str().ok()?;
+    let (name, port) = host.split_once(':').unwrap_or((host, "80"));
+    let plain = !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok();
+    plain.then(|| format!("http://{host}"))
+}
+
+async fn headers(State(public): State<Option<String>>, request: Request, next: Next) -> Response {
     let path = request.uri().path().to_owned();
+    let frame = path
+        .starts_with("/reader-frame/")
+        .then(|| frame_policy(public.as_deref(), request.headers()));
     let mut response = next.run(request).await;
     let found = !response.status().is_client_error();
     if path.starts_with("/api/") || path.starts_with("/opds/") {
@@ -71,11 +119,8 @@ async fn headers(request: Request, next: Next) -> Response {
             "no-cache"
         }),
     );
-    if path.starts_with("/reader-frame/") {
-        headers.insert(
-            header::CONTENT_SECURITY_POLICY,
-            HeaderValue::from_static(FRAME_POLICY),
-        );
+    if let Some(policy) = frame {
+        headers.insert(header::CONTENT_SECURITY_POLICY, policy);
     } else if html {
         headers.insert(
             header::CONTENT_SECURITY_POLICY,
