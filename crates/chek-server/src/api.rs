@@ -135,7 +135,6 @@ pub fn router(state: AppState) -> Router {
                 .delete(crate::admin::delete_library),
         )
         .route("/api/v1/libraries/{id}/scan", post(scan_library))
-        .route("/api/v1/libraries/{id}/scan/failures", get(scan_failures))
         .route(
             "/api/v1/libraries/{id}/files/{*path}",
             put(crate::upload::upload),
@@ -334,8 +333,6 @@ struct ScanDto {
     status: &'static str,
     error: Option<String>,
     finished_at: Option<String>,
-    /// How many files or source items the last scan couldn't read.
-    failures: u64,
 }
 
 impl From<Library> for LibraryDto {
@@ -382,7 +379,6 @@ impl From<Library> for LibraryDto {
                 },
                 error: l.scan_error,
                 finished_at: l.scanned_at,
-                failures: l.scan_failures,
             },
             created_at: l.created_at,
         }
@@ -644,50 +640,6 @@ async fn scan_library(
     }
     start_scan(&state, id);
     Ok(StatusCode::ACCEPTED)
-}
-
-#[derive(Serialize)]
-struct ScanFailureDto {
-    path: String,
-    reason: String,
-}
-
-/// `GET /api/v1/libraries/{id}/scan/failures`: what the library's last scan
-/// couldn't read, by path. Admin only, since paths and reasons describe the
-/// server's folders.
-async fn scan_failures(
-    State(state): State<AppState>,
-    current: CurrentUser,
-    Path(id): Path<i64>,
-    Query(query): Query<PageQuery>,
-) -> Result<Json<Page<ScanFailureDto>>, ApiError> {
-    current.require_admin()?;
-    let limit = query
-        .limit
-        .unwrap_or(DEFAULT_PAGE_SIZE)
-        .clamp(1, MAX_PAGE_SIZE);
-    let found = blocking(&state, move |c| {
-        if c.library(id)?.is_none() {
-            return Ok(None);
-        }
-        Ok(Some(c.scan_failures(id, query.cursor.as_deref(), limit)?))
-    })
-    .await?
-    .ok_or_else(|| ApiError::library_not_found(id))?;
-    // The cursor is the last path, which the list is ordered by.
-    let next_cursor = (found.len() == limit as usize)
-        .then(|| found.last().map(|f| f.path.clone()))
-        .flatten();
-    Ok(Json(Page {
-        items: found
-            .into_iter()
-            .map(|f| ScanFailureDto {
-                path: f.path,
-                reason: f.reason,
-            })
-            .collect(),
-        next_cursor,
-    }))
 }
 
 #[derive(Deserialize)]
