@@ -299,7 +299,11 @@ their own repositories, and `chek ext build` builds them into a repository folde
   do: a missing endpoint or built file answers 404.
 - The book reader shows each part of a book in a sandboxed frame from
   `/reader-frame/`, which gets its own policy: no network, only the
-  reader's scripts, and only the app may frame it.
+  reader's scripts, and only the app may frame it. Over plain
+  http the policy also names the server's address, since `'self'` doesn't
+  match one in a sandboxed frame before Safari 26.5. The address is an http
+  `CHEK_PUBLIC_URL`, and the request's `Host` when that's a plain host and
+  port.
 - `GET /api/v1/server` answers before sign-in with the version and whether
   setup is still needed, so the panel knows to ask for the setup token.
 - `GET /api/v1/server/folders` lists an admin's choice of folder on the
