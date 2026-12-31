@@ -1937,7 +1937,13 @@ paths:
         another device saved since, the response is a conflict carrying that
         position; the client asks the reader which one to keep and saves
         again with the revision from the conflict. The server never resolves a
-        conflict by keeping the position furthest along.
+        conflict by keeping the position furthest along, or by a clock.
+
+        Sending a save again is safe, for example when its answer was lost.
+        A save of the position already stored is answered with it and
+        changes nothing. A save from the session that made the stored save
+        replaces it, whatever `expectedRevision` says, since a session
+        can't conflict with itself. Take the revision from every answer.
 
         A demo account's save is answered as saved but not kept, since
         everyone trying the demo shares the account.

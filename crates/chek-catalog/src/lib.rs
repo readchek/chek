@@ -22,7 +22,7 @@ pub use annotations::{Annotation, AnnotationChanges, AnnotationKind, NewAnnotati
 pub use edits::{FileLocation, PublicationEdit};
 pub use extensions::{ExtensionInstall, ExtensionRepository};
 pub use identities::{Identity, LinkOutcome, UnlinkOutcome};
-pub use progress::{Progress, ProgressSave};
+pub use progress::{Progress, ProgressSave, SavedBy};
 pub use remote::{RemoteContent, RemoteItem};
 pub use sources::{RemoteChapter, RemoteSeries};
 pub use users::{
@@ -54,6 +54,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0020_content_ratings.sql"),
     include_str!("../migrations/0021_extension_formats.sql"),
     include_str!("../migrations/0022_extension_comments.sql"),
+    include_str!("../migrations/0026_progress_session.sql"),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -417,6 +418,50 @@ impl Catalog {
         record_file(&tx, library_id, file)?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Gives `new_path` the publication of a file with the same bytes that
+    /// has gone from the library, so a moved or renamed file keeps its
+    /// publication id, and with it everyone's progress, notes and edits.
+    /// `is_gone` says whether the file at a path of this library is gone.
+    /// Returns whether a publication was taken over; recording the file
+    /// afterwards updates it like any changed file.
+    pub fn adopt_moved_file(
+        &self,
+        library_id: i64,
+        hash: &str,
+        new_path: &str,
+        is_gone: impl Fn(&str) -> bool,
+    ) -> Result<bool> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let known: bool = tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM content WHERE library_id = ?1 AND relative_path = ?2)",
+            params![library_id, new_path],
+            |row| row.get(0),
+        )?;
+        if known {
+            return Ok(false);
+        }
+        let candidates: Vec<(i64, String)> = tx
+            .prepare(
+                "SELECT id, relative_path FROM content
+                 WHERE library_id = ?1 AND kind = 'file' AND hash = ?2
+                 ORDER BY id",
+            )?
+            .query_map(params![library_id, hash], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let Some((content_id, _)) = candidates.into_iter().find(|(_, path)| is_gone(path)) else {
+            return Ok(false);
+        };
+        tx.execute(
+            "UPDATE content SET relative_path = ?2 WHERE id = ?1",
+            params![content_id, new_path],
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     /// Marks each file publication in the library available if its path was

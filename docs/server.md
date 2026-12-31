@@ -437,6 +437,19 @@ their own repositories, and `chek ext build` builds them into a repository folde
   reread is as deliberate as moving forward.
 - A position records the device name of the session that saved it, so the
   app can say where the other position came from.
+- A device can send a save again without having seen the answer to its
+  last one. A save of the position already stored changes nothing, and a
+  save from the session that made the stored save replaces it. Neither is a
+  conflict, so a lost answer never makes a device ask about its own place.
+  The session is remembered by its token's hash, not its id, which SQLite
+  gives to a later session once this one ends.
+- Order comes from revisions alone. A save can't carry a time, so a device
+  whose clock is wrong can't make its position look newer.
+- A file that is moved or renamed inside its library keeps its publication,
+  and with it everyone's position, when the scan finds the same bytes at a
+  new path and the old path gone. A copy whose original is still there is a
+  new publication. A file replaced at the same path keeps its publication
+  too, so a position past the new end is the app's to bring back in range.
 - Continue reading lists publications with a saved position that hasn't
   reached the end (a `totalProgression` below 1, or none), most recently
   saved first. Recently added lists publications by id, newest first, since
