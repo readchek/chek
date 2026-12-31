@@ -23,6 +23,9 @@ use crate::{FormatError, MAX_ENTRY_BYTES, MAX_FIELD_CHARS};
 /// aren't parsed.
 const MAX_DOCUMENT_BYTES: u64 = 128 * 1024 * 1024;
 
+/// Elements nested deeper than this end the read with what was found.
+const MAX_DEPTH: usize = 256;
+
 /// Whether the file's start looks like a FictionBook document.
 pub(crate) fn is_fb2(prefix: &[u8]) -> bool {
     let text = String::from_utf8_lossy(prefix);
@@ -105,14 +108,23 @@ fn parse(xml: &str, cover: bool) -> (Metadata, Option<Vec<u8>>) {
     let mut cover_id = None;
     let mut author = Author::default();
     let mut image = None;
+    // How many open elements are `title-info` or `publish-info`, kept as
+    // counts so each tag costs the same however deep the document goes.
+    let mut title_info = 0usize;
+    let mut publish_info = 0usize;
     loop {
         let event = reader.read_event_into(&mut buf);
         match event {
             Ok(Event::Start(e)) => {
                 let name = e.local_name().as_ref().to_owned();
                 let parent = path.last().map(String::as_str);
-                let in_title_info = path.iter().any(|p| p == "title-info");
-                let in_publish_info = path.iter().any(|p| p == "publish-info");
+                let in_title_info = title_info > 0;
+                let in_publish_info = publish_info > 0;
+                // No real book nests this deep; one that does is damaged
+                // or made to waste the scan's time and memory.
+                if path.len() >= MAX_DEPTH {
+                    break;
+                }
                 match (name.as_str(), parent) {
                     // The book's text starts here; nothing after it but
                     // images is metadata.
@@ -178,11 +190,16 @@ fn parse(xml: &str, cover: bool) -> (Metadata, Option<Vec<u8>>) {
                     }
                     _ => {}
                 }
+                match name.as_str() {
+                    "title-info" => title_info += 1,
+                    "publish-info" => publish_info += 1,
+                    _ => {}
+                }
                 path.push(name);
             }
             Ok(Event::Empty(e)) => {
                 let name = e.local_name();
-                let in_title_info = path.iter().any(|p| p == "title-info");
+                let in_title_info = title_info > 0;
                 if in_title_info && name.as_ref() == "sequence" && metadata.series.is_none() {
                     metadata.series =
                         attribute(&e, "name").and_then(|n| clean(&n, MAX_FIELD_CHARS));
@@ -196,12 +213,14 @@ fn parse(xml: &str, cover: bool) -> (Metadata, Option<Vec<u8>>) {
                 }
             }
             Ok(Event::End(_)) => {
-                if let Some(name) = path.pop()
-                    && path.iter().any(|p| p == "title-info")
-                {
+                if let Some(name) = path.pop() {
                     match name.as_str() {
-                        "author" => author.take(&mut metadata, Role::Author),
-                        "translator" => author.take(&mut metadata, Role::Translator),
+                        "title-info" => title_info -= 1,
+                        "publish-info" => publish_info -= 1,
+                        "author" if title_info > 0 => author.take(&mut metadata, Role::Author),
+                        "translator" if title_info > 0 => {
+                            author.take(&mut metadata, Role::Translator);
+                        }
                         _ => {}
                     }
                 }

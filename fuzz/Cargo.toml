@@ -1,0 +1,27 @@
+# Coverage-guided fuzzing of the format readers, run with cargo-fuzz on a
+# nightly toolchain. See docs/fuzzing.md. Kept out of the workspace so the
+# server's build and lock file don't carry libFuzzer.
+[package]
+name = "chek-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+base64 = "0.23"
+chek-formats = { path = "../crates/chek-formats" }
+libfuzzer-sys = "0.4"
+tempfile = "3"
+zip = { version = "9", default-features = false, features = ["deflate"] }
+
+[[bin]]
+name = "read_file"
+path = "fuzz_targets/read_file.rs"
+test = false
+doc = false
+bench = false
+
+[workspace]

@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::UNIX_EPOCH;
 
@@ -125,12 +126,33 @@ impl From<KavitaError> for ScanError {
 }
 
 /// What a finished scan did.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone)]
 pub struct ScanReport {
     pub files_seen: usize,
     pub files_recorded: usize,
     pub files_unchanged: usize,
     pub files_failed: usize,
+    /// Each file or source item that couldn't be read, and why.
+    pub failures: Vec<ScanFailure>,
+}
+
+/// A file or source item a scan couldn't read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanFailure {
+    /// The file's path relative to the library folder, or a source item's
+    /// name.
+    pub path: String,
+    pub reason: String,
+}
+
+impl ScanReport {
+    fn fail(&mut self, path: impl Into<String>, reason: impl ToString) {
+        self.files_failed += 1;
+        self.failures.push(ScanFailure {
+            path: path.into(),
+            reason: reason.to_string(),
+        });
+    }
 }
 
 /// How many files a scan reads at once: one fewer than the cores, at least one.
@@ -162,9 +184,9 @@ pub fn file_stamp(path: &Path) -> io::Result<FileStamp> {
 }
 
 /// Scans a folder library, or syncs a source library, and records what it
-/// finds. Files or items that fail to read are logged and skipped; the scan
-/// only fails if the folder or source itself can't be read or the catalog
-/// can't be written.
+/// finds. Files or items that fail to read are logged, skipped and listed
+/// with the library as its scan failures; the scan only fails if the folder
+/// or source itself can't be read or the catalog can't be written.
 pub async fn scan(
     catalog: Arc<Catalog>,
     library_id: i64,
@@ -215,7 +237,14 @@ pub async fn scan(
     };
     let report = result?;
     finished?;
-    info!(library_id, ?report, "scan finished");
+    info!(
+        library_id,
+        seen = report.files_seen,
+        recorded = report.files_recorded,
+        unchanged = report.files_unchanged,
+        failed = report.files_failed,
+        "scan finished"
+    );
     Ok(report)
 }
 
@@ -309,7 +338,7 @@ pub async fn add_file(
             path: options.covers_dir.clone(),
             source,
         })?;
-        match scan_file(
+        match scan_file_guarded(
             &catalog,
             library_id,
             &root,
@@ -349,7 +378,7 @@ async fn run(
                 source,
             })?;
     }
-    let (unchanged, changed) = {
+    let (unchanged, changed, unlisted) = {
         let root = root.clone();
         let catalog = catalog.clone();
         tokio::task::spawn_blocking(move || {
@@ -360,10 +389,16 @@ async fn run(
     };
 
     let mut report = ScanReport {
-        files_seen: unchanged.len(),
+        files_seen: unchanged.len() + unlisted.len(),
         files_unchanged: unchanged.len(),
         ..ScanReport::default()
     };
+    for failure in unlisted {
+        report.fail(failure.path, failure.reason);
+    }
+    // Only files that read count as present. A recorded file that can no
+    // longer be read is marked unavailable, like a missing one, rather than
+    // served from a page index that no longer describes it.
     let mut seen: HashSet<String> = unchanged.into_iter().collect();
     let permits = Arc::new(Semaphore::new(options.workers.max(1)));
     let covers_dir = Arc::new(options.covers_dir);
@@ -380,25 +415,15 @@ async fn run(
         let covers_dir = covers_dir.clone();
         tasks.spawn_blocking(move || {
             let _permit = permit;
-            // The file's bytes have to match what its extension claims.
-            let format = match chek_formats::detect(&path) {
-                Ok(Some(format)) => format,
-                Ok(None) => return None,
-                Err(e) => {
-                    warn!(path = %path.display(), error = %e, "skipping file");
-                    return None;
-                }
-            };
-            let outcome = scan_file(
+            let outcome = read_candidate(
                 &catalog,
                 library_id,
                 &root,
                 &covers_dir,
                 &path,
                 relative_path.clone(),
-                format,
             );
-            Some((path, relative_path, outcome))
+            (relative_path, outcome)
         });
         // Drain finished tasks as we go so results don't pile up.
         while let Some(done) = tasks.try_join_next() {
@@ -426,31 +451,174 @@ pub enum FileError {
     Format(#[from] chek_formats::FormatError),
     #[error(transparent)]
     Catalog(#[from] CatalogError),
+    #[error("{0}")]
+    WrongContents(String),
+    #[error("reading the file crashed the reader ({0}); please report it with the file")]
+    Crashed(String),
 }
 
 /// Counts a file a worker finished. `None` is a file that turned out not to
-/// be a publication, which the scan doesn't count as seen.
+/// be a publication, which the scan doesn't count.
 fn tally(
     report: &mut ScanReport,
     seen: &mut HashSet<String>,
-    done: Option<(PathBuf, String, Result<FileOutcome, FileError>)>,
+    (relative_path, outcome): (String, Option<Result<FileOutcome, FileError>>),
 ) -> Result<(), ScanError> {
-    let Some((path, relative_path, outcome)) = done else {
+    let Some(outcome) = outcome else {
         return Ok(());
     };
     report.files_seen += 1;
-    seen.insert(relative_path);
     match outcome {
-        Ok(FileOutcome::Recorded) => report.files_recorded += 1,
-        Ok(FileOutcome::Unchanged) => report.files_unchanged += 1,
+        Ok(FileOutcome::Recorded) => {
+            report.files_recorded += 1;
+            seen.insert(relative_path);
+        }
+        Ok(FileOutcome::Unchanged) => {
+            report.files_unchanged += 1;
+            seen.insert(relative_path);
+        }
         // A catalog failure would fail every later file too, so stop the scan.
         Err(FileError::Catalog(e)) => return Err(e.into()),
         Err(e) => {
-            warn!(path = %path.display(), error = %e, "skipping file");
-            report.files_failed += 1;
+            warn!(path = %relative_path, error = %e, "skipping file");
+            report.fail(relative_path, e);
         }
     }
     Ok(())
+}
+
+/// Checks that a changed file's bytes are what its extension claims and
+/// reads it. `None` is a `.zip` that holds no book, which isn't a failure.
+/// A panic anywhere in the reading is that file's error, so one file that
+/// trips a bug in a parser is skipped like any damaged file instead of
+/// ending the scan for every file after it.
+fn read_candidate(
+    catalog: &Catalog,
+    library_id: i64,
+    root: &Path,
+    covers_dir: &Path,
+    path: &Path,
+    relative_path: String,
+) -> Option<Result<FileOutcome, FileError>> {
+    guarded(|| {
+        let format = match chek_formats::detect(path) {
+            Ok(Some(format)) => format,
+            // A `.zip` is only read when it holds a FictionBook, so any
+            // other one, whole or damaged, is simply not a book.
+            Ok(None) | Err(_) if is_plain_zip(path) => return None,
+            Ok(None) => {
+                let claimed = path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .and_then(Format::from_extension)?;
+                return Some(Err(FileError::WrongContents(wrong_contents(claimed))));
+            }
+            Err(e) => return Some(Err(e.into())),
+        };
+        Some(scan_file(
+            catalog,
+            library_id,
+            root,
+            covers_dir,
+            path,
+            relative_path,
+            format,
+        ))
+    })
+}
+
+/// Runs the reading of one file, with a panic turned into that file's error.
+fn guarded(
+    read: impl FnOnce() -> Option<Result<FileOutcome, FileError>>,
+) -> Option<Result<FileOutcome, FileError>> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(read))
+        .unwrap_or_else(|panic| Some(Err(FileError::Crashed(panic_message(panic)))))
+}
+
+/// [`scan_file`], with a panic while reading turned into that file's error.
+fn scan_file_guarded(
+    catalog: &Catalog,
+    library_id: i64,
+    root: &Path,
+    covers_dir: &Path,
+    path: &Path,
+    relative_path: String,
+    format: Format,
+) -> Result<FileOutcome, FileError> {
+    guarded(|| {
+        Some(scan_file(
+            catalog,
+            library_id,
+            root,
+            covers_dir,
+            path,
+            relative_path,
+            format,
+        ))
+    })
+    .expect("a file with a format is always read")
+}
+
+fn panic_message(panic: Box<dyn std::any::Any + Send>) -> String {
+    panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic.downcast_ref::<&str>().copied())
+        .unwrap_or("no message")
+        .to_owned()
+}
+
+/// The start of the hidden name an upload is received under, next to its
+/// destination.
+pub const UPLOAD_PREFIX: &str = ".chek-upload-";
+
+/// Longer than any upload takes, so a file this old was left by a server
+/// that stopped mid-upload.
+const STALE_UPLOAD: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// Whether a file name is one an upload is received under: the prefix,
+/// sixteen lowercase hex digits and a format's name. Nothing else is ever
+/// removed.
+fn is_upload_name(name: &str) -> bool {
+    const FORMATS: [Format; 11] = [
+        Format::Epub,
+        Format::Pdf,
+        Format::Cbz,
+        Format::Cbt,
+        Format::Cbr,
+        Format::Cb7,
+        Format::Mobi,
+        Format::Azw3,
+        Format::Fb2,
+        Format::Txt,
+        Format::Markdown,
+    ];
+    name.strip_prefix(UPLOAD_PREFIX)
+        .and_then(|rest| rest.split_once('.'))
+        .is_some_and(|(id, extension)| {
+            id.len() == 16
+                && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+                && FORMATS.iter().any(|f| f.as_str() == extension)
+        })
+}
+
+/// Removes an upload's temporary file once it is a day old. An upload
+/// removes its own when it ends, unless the server is killed first.
+fn remove_stale_upload(path: &Path) {
+    let old = fs::symlink_metadata(path)
+        .ok()
+        .filter(fs::Metadata::is_file)
+        .and_then(|m| m.modified().ok())
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|age| age > STALE_UPLOAD);
+    if old {
+        match fs::remove_file(path) {
+            Ok(()) => info!(path = %path.display(), "removed an upload left unfinished"),
+            Err(e) => {
+                warn!(path = %path.display(), error = %e, "cannot remove an unfinished upload");
+            }
+        }
+    }
 }
 
 /// The relative paths of files that are unchanged since they were recorded.
@@ -461,13 +629,14 @@ type Changed = Vec<(PathBuf, String)>;
 /// Walks the folder and sorts each file with a supported extension into
 /// unchanged, when its size and modification time are the ones in `stamps`,
 /// or changed. An unchanged file is never opened, so rescanning a library
-/// where nothing changed only lists its folders. Hidden files and folders
-/// are skipped, and symlinks are not followed so a library can't reach
-/// outside its folder.
+/// where nothing changed only lists its folders. Paths that can't be listed
+/// or named come back as failures. Hidden files and folders are skipped,
+/// and symlinks are not followed so a library can't reach outside its
+/// folder.
 fn list_candidates(
     root: &Path,
     stamps: &HashMap<String, FileStamp>,
-) -> Result<(Unchanged, Changed), ScanError> {
+) -> Result<(Unchanged, Changed, Vec<ScanFailure>), ScanError> {
     fs::read_dir(root).map_err(|source| ScanError::Root {
         path: root.to_owned(),
         source,
@@ -475,15 +644,29 @@ fn list_candidates(
 
     let mut unchanged = Vec::new();
     let mut changed = Vec::new();
+    let mut failures = Vec::new();
+    let mut fail = |path: String, reason: String| {
+        warn!(path = %path, error = %reason, "skipping file");
+        failures.push(ScanFailure { path, reason });
+    };
     let walker = walkdir::WalkDir::new(root)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|e| e.depth() == 0 || !e.file_name().to_string_lossy().starts_with('.'));
+        .filter_entry(|e| {
+            let name = e.file_name().to_string_lossy();
+            if e.depth() > 0 && is_upload_name(&name) {
+                remove_stale_upload(e.path());
+            }
+            e.depth() == 0 || !name.starts_with('.')
+        });
     for entry in walker {
         let entry = match entry {
             Ok(entry) => entry,
             Err(e) => {
-                warn!(error = %e, "skipping unreadable path");
+                let path = e
+                    .path()
+                    .map_or_else(|| root.display().to_string(), |p| lossy_relative(root, p));
+                fail(path, format!("cannot be listed: {e}"));
                 continue;
             }
         };
@@ -499,7 +682,10 @@ fn list_candidates(
             continue;
         }
         let Some(relative_path) = relative(root, &path) else {
-            warn!(path = %path.display(), "skipping path that isn't valid UTF-8");
+            fail(
+                lossy_relative(root, &path),
+                "its name isn't valid UTF-8; rename the file".to_owned(),
+            );
             continue;
         };
         match stamps.get(&relative_path) {
@@ -509,7 +695,38 @@ fn list_candidates(
             _ => changed.push((path, relative_path)),
         }
     }
-    Ok((unchanged, changed))
+    Ok((unchanged, changed, failures))
+}
+
+fn is_plain_zip(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+}
+
+/// Why a file named like a book was left out: its bytes aren't that format.
+fn wrong_contents(claimed: Format) -> String {
+    let kind = match claimed {
+        Format::Txt | Format::Markdown => {
+            return "the file is not text; it holds binary data or an encoding other than UTF-8"
+                .to_owned();
+        }
+        Format::Fb2 => "a FictionBook, or a ZIP holding one",
+        Format::Epub => "an EPUB",
+        Format::Pdf => "a PDF",
+        Format::Mobi | Format::Azw3 => "a Kindle book",
+        Format::Cbz | Format::Cbt | Format::Cbr | Format::Cb7 => {
+            "a ZIP, RAR, 7-Zip or tar comic archive"
+        }
+    };
+    format!("the file's contents are not {kind}; it may be damaged, empty or cut short")
+}
+
+/// A path under `root` for a message, with bytes that aren't UTF-8 replaced.
+fn lossy_relative(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace(std::path::MAIN_SEPARATOR, "/")
 }
 
 fn relative(root: &Path, path: &Path) -> Option<String> {
@@ -659,12 +876,18 @@ fn make_cover(
 
 /// Writes a cover thumbnail as `name` and returns the name, or `None` when it
 /// can't be saved. Writes then renames, so a reader never sees half a cover.
-fn save_cover(covers_dir: &Path, name: &str, jpeg: &[u8]) -> Option<String> {
-    let partial = covers_dir.join(format!("{name}.jpg.partial"));
+/// Each writer has a partial file of its own: two files with the same bytes
+/// are often read at once, and sharing one left the slower with no cover.
+pub fn save_cover(covers_dir: &Path, name: &str, jpeg: &[u8]) -> Option<String> {
+    static WRITERS: AtomicU64 = AtomicU64::new(0);
+    let writer = WRITERS.fetch_add(1, Ordering::Relaxed);
+    let partial = covers_dir.join(format!("{name}.{}-{writer}.partial", std::process::id()));
     let target = covers_dir.join(format!("{name}.jpg"));
     match fs::write(&partial, jpeg).and_then(|()| fs::rename(&partial, &target)) {
         Ok(()) => Some(name.to_owned()),
         Err(e) => {
+            // Nothing else would ever clear it.
+            let _ = fs::remove_file(&partial);
             warn!(cover = %target.display(), error = %e, "could not save cover");
             None
         }
@@ -675,4 +898,66 @@ fn hash_file(path: &Path) -> io::Result<String> {
     let mut hasher = blake3::Hasher::new();
     hasher.update_reader(File::open(path)?)?;
     Ok(hasher.finalize().to_hex().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A parser that panics on one file fails that file, even a `.zip`,
+    /// which is otherwise passed over when it isn't a book.
+    #[test]
+    fn a_crash_reading_one_file_is_that_files_failure() {
+        let mut report = ScanReport::default();
+        let mut seen = HashSet::new();
+        let outcome = guarded(|| panic!("parser bug"));
+        tally(&mut report, &mut seen, ("notes.zip".to_owned(), outcome)).expect("the scan goes on");
+        assert_eq!(report.files_seen, 1);
+        assert_eq!(report.failures.len(), 1);
+        assert_eq!(report.failures[0].path, "notes.zip");
+        assert!(report.failures[0].reason.contains("parser bug"));
+        // A file that didn't read doesn't count as present.
+        assert!(seen.is_empty());
+    }
+
+    /// Files with the same bytes share a cover, and a scan reads several at
+    /// once. Every writer must come away with the cover.
+    #[test]
+    fn the_same_cover_saved_at_once_is_saved_for_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let jpeg = vec![7u8; 4 * 1024 * 1024];
+        for round in 0..20 {
+            let name = format!("cover{round}");
+            let saved: Vec<Option<String>> = std::thread::scope(|scope| {
+                let writers: Vec<_> = (0..8)
+                    .map(|_| scope.spawn(|| save_cover(dir.path(), &name, &jpeg)))
+                    .collect();
+                writers.into_iter().map(|w| w.join().unwrap()).collect()
+            });
+            assert!(saved.iter().all(|s| s.as_deref() == Some(name.as_str())));
+            assert_eq!(
+                fs::read(dir.path().join(format!("{name}.jpg"))).unwrap(),
+                jpeg
+            );
+        }
+        // No partial file is left behind.
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 20);
+    }
+
+    #[test]
+    fn only_an_uploads_own_name_is_cleared() {
+        assert!(is_upload_name(".chek-upload-0011223344556677.cbz"));
+        assert!(is_upload_name(".chek-upload-8899aabbccddeeff.markdown"));
+        for name in [
+            ".chek-upload-notes-of-mine.txt",
+            ".chek-upload-0011223344556677.CBZ",
+            ".chek-upload-00112233445566FF.cbz",
+            ".chek-upload-0011223344556677.md",
+            ".chek-upload-001122334455667.cbz",
+            ".chek-upload-0011223344556677",
+            "chek-upload-0011223344556677.cbz",
+        ] {
+            assert!(!is_upload_name(name), "{name}");
+        }
+    }
 }

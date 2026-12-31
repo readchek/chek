@@ -2,6 +2,11 @@
 //! name next to its destination, checked, moved into place and recorded, so
 //! a scan never sees a partial file and the upload shows up like any file
 //! put in the folder by hand.
+//!
+//! An upload can be sent again safely. A client that lost the answer, or
+//! stopped partway through a folder, repeats its requests: files already
+//! stored with the same bytes answer 200, and an upload that was cut off
+//! left nothing behind to be in the way.
 
 use std::path::{Component, Path as FsPath, PathBuf};
 use std::time::Duration;
@@ -63,42 +68,61 @@ pub async fn upload(
         .expect("a checked path has a file name")
         .to_owned();
     prepare_folder(&root, &parent).await?;
-    if tokio::fs::try_exists(&destination)
-        .await
-        .map_err(ApiError::internal)?
+    // Nothing is replaced through an upload. A file already at the path is
+    // fine only when the body repeats it, which its length rules out early
+    // for most other files, before the body is read.
+    let existing = match tokio::fs::symlink_metadata(&destination).await {
+        // A folder or a link at the path is never what an upload repeats.
+        Ok(metadata) if !metadata.is_file() => return Err(file_exists(&relative_path)),
+        Ok(metadata) => Some(metadata.len()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(ApiError::internal(e)),
+    };
+    if let Some(length) = existing
+        && declared.is_some_and(|declared| declared != length)
     {
         return Err(file_exists(&relative_path));
     }
 
-    let temp = parent.join(temp_name(format));
-    let written = receive(body, &temp, state.max_upload_bytes).await;
-    if let Err(e) = written {
-        remove(&temp).await;
-        return Err(e);
-    }
-    let check = {
-        let temp = temp.clone();
-        tokio::task::spawn_blocking(move || chek_formats::detect(&temp))
-            .await
-            .map_err(ApiError::internal)?
+    let temp = TempFile(parent.join(temp_name(format)));
+    receive(body, &temp.0, state.max_upload_bytes).await?;
+    let repeated = if existing.is_some() {
+        if !same_bytes(&temp.0, &destination).await? {
+            return Err(file_exists(&relative_path));
+        }
+        true
+    } else {
+        let check = {
+            let temp = temp.0.clone();
+            tokio::task::spawn_blocking(move || chek_formats::detect(&temp))
+                .await
+                .map_err(ApiError::internal)?
+        };
+        // A comic or Kindle book may be any sibling format whatever its
+        // extension says, as scans accept it.
+        if !matches!(check, Ok(Some(found)) if format.accepts(found)) {
+            return Err(ApiError::bad_request(format!(
+                "the body is not a {} file",
+                format.as_str().to_uppercase()
+            )));
+        }
+        match place(&temp.0, &destination).await {
+            Ok(()) => false,
+            // Another upload of the same path landed first; this one is a
+            // repeat if it carried the same bytes.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                if !same_bytes(&temp.0, &destination).await? {
+                    return Err(file_exists(&relative_path));
+                }
+                true
+            }
+            Err(e) => return Err(ApiError::internal(e)),
+        }
     };
-    // A comic or Kindle book may be any sibling format whatever its
-    // extension says, as scans accept it.
-    if !matches!(check, Ok(Some(found)) if format.accepts(found)) {
-        remove(&temp).await;
-        return Err(ApiError::bad_request(format!(
-            "the body is not a {} file",
-            format.as_str().to_uppercase()
-        )));
+    drop(temp);
+    if !repeated {
+        info!(library_id = id, path = %relative_path, "file uploaded");
     }
-    if let Err(e) = place(&temp, &destination).await {
-        remove(&temp).await;
-        return Err(match e.kind() {
-            std::io::ErrorKind::AlreadyExists => file_exists(&relative_path),
-            _ => ApiError::internal(e),
-        });
-    }
-    info!(library_id = id, path = %relative_path, "file uploaded");
 
     let recording = tokio::spawn(chek_library::add_file(
         state.catalog.clone(),
@@ -131,7 +155,44 @@ pub async fn upload(
     let publication = blocking(&state, move |c| c.publication(publication_id))
         .await?
         .ok_or_else(|| ApiError::internal("uploaded publication vanished"))?;
-    Ok((StatusCode::CREATED, Json(PublicationDto::from(publication))).into_response())
+    let status = if repeated {
+        StatusCode::OK
+    } else {
+        StatusCode::CREATED
+    };
+    Ok((status, Json(PublicationDto::from(publication))).into_response())
+}
+
+/// The temporary file an upload is received into, removed when the upload
+/// ends for any reason: an error, a body that stops, or a request dropped
+/// because its client went away or the server is shutting down.
+struct TempFile(PathBuf);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        match std::fs::remove_file(&self.0) {
+            Ok(()) => {}
+            // Moved into place.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => warn!(path = %self.0.display(), error = %e, "cannot remove partial upload"),
+        }
+    }
+}
+
+/// Whether two files hold the same bytes.
+async fn same_bytes(a: &FsPath, b: &FsPath) -> Result<bool, ApiError> {
+    let (a, b) = (a.to_owned(), b.to_owned());
+    tokio::task::spawn_blocking(move || {
+        let hash = |path: &FsPath| -> std::io::Result<blake3::Hash> {
+            let mut hasher = blake3::Hasher::new();
+            hasher.update_reader(std::fs::File::open(path)?)?;
+            Ok(hasher.finalize())
+        };
+        Ok::<_, std::io::Error>(hash(&a)? == hash(&b)?)
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(ApiError::internal)
 }
 
 /// Checks a path sent by the client and returns it with `/` separators and
@@ -174,24 +235,40 @@ fn checked_path(path: &str) -> Result<(String, Format), ApiError> {
     Ok((parts.join("/"), format))
 }
 
-/// Creates the destination's folders and checks they resolve inside the
-/// library's folder, so an existing symlink can't send the file elsewhere.
+/// Creates the destination's folders inside the library's folder. The part
+/// of the path that already exists is resolved first, so a link that leads
+/// out of the library is refused before any folder is made beyond it.
 async fn prepare_folder(root: &FsPath, parent: &FsPath) -> Result<(), ApiError> {
-    tokio::fs::create_dir_all(parent)
-        .await
-        .map_err(write_error)?;
+    let outside =
+        || ApiError::bad_request("the path leads outside the library folder through a link");
     let root = tokio::fs::canonicalize(root)
         .await
         .map_err(ApiError::internal)?;
+    let mut existing = parent;
+    let resolved = loop {
+        match tokio::fs::canonicalize(existing).await {
+            Ok(resolved) => break resolved,
+            // A link to nowhere is there but doesn't resolve.
+            Err(_) if tokio::fs::symlink_metadata(existing).await.is_ok() => {
+                return Err(outside());
+            }
+            Err(_) => existing = existing.parent().ok_or_else(outside)?,
+        }
+    };
+    if !resolved.starts_with(&root) {
+        return Err(outside());
+    }
+    tokio::fs::create_dir_all(parent)
+        .await
+        .map_err(write_error)?;
+    // Checked again in case a folder was swapped for a link meanwhile.
     let parent = tokio::fs::canonicalize(parent)
         .await
         .map_err(ApiError::internal)?;
     if parent.starts_with(&root) {
         Ok(())
     } else {
-        Err(ApiError::bad_request(
-            "the path leads outside the library folder through a link",
-        ))
+        Err(outside())
     }
 }
 
@@ -227,7 +304,11 @@ fn temp_name(format: Format) -> String {
     let mut bytes = [0u8; 8];
     getrandom::fill(&mut bytes).expect("the operating system provides randomness");
     let suffix: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
-    format!(".chek-upload-{suffix}.{}", format.as_str())
+    format!(
+        "{}{suffix}.{}",
+        chek_library::UPLOAD_PREFIX,
+        format.as_str()
+    )
 }
 
 /// Moves `temp` to `destination` unless something is already there. A hard
@@ -236,10 +317,7 @@ fn temp_name(format: Format) -> String {
 /// links fall back to checking and renaming, which leaves a short window.
 async fn place(temp: &FsPath, destination: &FsPath) -> std::io::Result<()> {
     match tokio::fs::hard_link(temp, destination).await {
-        Ok(()) => {
-            remove(temp).await;
-            Ok(())
-        }
+        Ok(()) => Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
         Err(_) => {
             if tokio::fs::try_exists(destination).await? {
@@ -247,12 +325,6 @@ async fn place(temp: &FsPath, destination: &FsPath) -> std::io::Result<()> {
             }
             tokio::fs::rename(temp, destination).await
         }
-    }
-}
-
-async fn remove(path: &FsPath) {
-    if let Err(e) = tokio::fs::remove_file(path).await {
-        warn!(path = %path.display(), error = %e, "cannot remove partial upload");
     }
 }
 
@@ -285,6 +357,8 @@ fn file_exists(path: &str) -> ApiError {
     ApiError {
         status: StatusCode::CONFLICT,
         code: "file_exists",
-        message: format!("{path} already exists; delete it or upload under another name"),
+        message: format!(
+            "{path} already exists with other contents; delete it or upload under another name"
+        ),
     }
 }

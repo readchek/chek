@@ -70,7 +70,10 @@ RUN useradd --system --uid 10001 --home-dir /data chek \
 COPY --from=build /chek /usr/local/bin/chek
 COPY --from=web /web/dist-server /usr/share/chek/web
 USER chek
-ENV CHEK_BIND=0.0.0.0:8080 \
+# libarchive reads entry names through the locale; without a UTF-8 one it
+# can't name entries with letters outside ASCII.
+ENV LC_ALL=C.UTF-8 \
+    CHEK_BIND=0.0.0.0:8080 \
     CHEK_DATA_DIR=/data \
     CHEK_WEB_DIR=/usr/share/chek/web
 VOLUME ["/data"]

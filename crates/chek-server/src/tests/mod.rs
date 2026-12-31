@@ -11,6 +11,7 @@ mod kavita;
 mod mcp;
 mod progress;
 mod repositories;
+mod scans;
 mod series;
 
 use std::io::Write;
@@ -258,6 +259,37 @@ impl Server {
             library["scan"]["status"] == "idle" && !library["scan"]["finishedAt"].is_null()
         })
         .await;
+    }
+
+    /// Scans the library again and waits for that scan to finish. The finish
+    /// time is kept to the second, so the scan starts in a later second than
+    /// the last one ended, which tells the two apart.
+    pub(crate) async fn rescan(&self, admin: &str, library: i64) -> Value {
+        let get = || async {
+            body(
+                self.get(&format!("/api/v1/libraries/{library}"))
+                    .bearer_auth(admin)
+                    .send()
+                    .await
+                    .expect("get library answers"),
+            )
+            .await
+        };
+        let before = get().await["scan"]["finishedAt"].clone();
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        let response = self
+            .post(&format!("/api/v1/libraries/{library}/scan"))
+            .bearer_auth(admin)
+            .send()
+            .await
+            .expect("scan answers");
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        self.wait_until(|| async {
+            let scan = get().await["scan"].clone();
+            scan["status"] != "scanning" && scan["finishedAt"] != before
+        })
+        .await;
+        get().await
     }
 
     /// Polls `done` until it's true, failing the test after [`SCAN_WAIT`].

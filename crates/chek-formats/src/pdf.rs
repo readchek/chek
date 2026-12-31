@@ -18,7 +18,18 @@ pub(crate) fn metadata(path: &Path) -> Result<Metadata, FormatError> {
         return Ok(Metadata::default());
     };
     // Opening reads only the header; no page is rendered.
-    let image = VipsImage::new_from_file(path).map_err(vips_error)?;
+    let image = match VipsImage::new_from_file(path).map_err(vips_error) {
+        Ok(image) => image,
+        // A PDF locked with a password is a real book the reader can ask the
+        // password for; it only has no metadata here.
+        Err(FormatError::Image(detail)) if is_locked(&detail) => return Ok(Metadata::default()),
+        Err(FormatError::Image(_)) => {
+            return Err(FormatError::Invalid(
+                "the PDF can't be opened; the file may be damaged or cut short",
+            ));
+        }
+        Err(e) => return Err(e),
+    };
     let field = |name: &str| match image.get_as_string(name) {
         Ok(value) => Some(value),
         // A missing field is normal; drop the error it leaves behind.
@@ -40,6 +51,12 @@ pub(crate) fn metadata(path: &Path) -> Result<Metadata, FormatError> {
         push_contributor(&mut metadata.contributors, name, Role::Author);
     }
     Ok(metadata)
+}
+
+/// Whether the PDF library refused the file for want of a password.
+fn is_locked(detail: &str) -> bool {
+    let detail = detail.to_lowercase();
+    detail.contains("encrypt") || detail.contains("password")
 }
 
 /// Whether a title is a document's file name, such as
