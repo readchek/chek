@@ -265,6 +265,8 @@ pub async fn refresh_repository(
     current: CurrentUser,
     Path(id): Path<i64>,
 ) -> Result<Json<RepositoryDto>, ApiError> {
+    // Each call makes the server fetch from another site.
+    current.refuse_demo()?;
     let repository = visible_repository(&state, &current, id).await?;
     let repository = refresh(&state, repository)
         .await?

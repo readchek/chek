@@ -44,6 +44,8 @@ pub async fn start(
     Path(id): Path<String>,
     Json(body): Json<Start>,
 ) -> Result<StatusCode, ApiError> {
+    // Visitors of a shared account would share one browser.
+    current.refuse_demo()?;
     let (_, source) = usable_source(&state, &current, &id).await?;
     tokio::task::spawn_blocking(move || source.start_handoff(&body.url))
         .await
@@ -57,6 +59,8 @@ pub async fn frame(
     current: CurrentUser,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
+    // Visitors of a shared account would share one browser.
+    current.refuse_demo()?;
     let (_, source) = usable_source(&state, &current, &id).await?;
     let data = tokio::task::spawn_blocking(move || source.handoff_frame())
         .await
@@ -81,6 +85,8 @@ pub async fn click(
     Path(id): Path<String>,
     Json(body): Json<Click>,
 ) -> Result<StatusCode, ApiError> {
+    // Visitors of a shared account would share one browser.
+    current.refuse_demo()?;
     let (_, source) = usable_source(&state, &current, &id).await?;
     tokio::task::spawn_blocking(move || source.handoff_click(body.x, body.y))
         .await
@@ -94,6 +100,8 @@ pub async fn close(
     current: CurrentUser,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
+    // Visitors of a shared account would share one browser.
+    current.refuse_demo()?;
     let (_, source) = usable_source(&state, &current, &id).await?;
     tokio::task::spawn_blocking(move || source.close_handoff())
         .await
@@ -115,6 +123,8 @@ pub async fn resume(
     current: CurrentUser,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
+    // Visitors of a shared account would share one browser.
+    current.refuse_demo()?;
     let (_, source) = usable_source(&state, &current, &id).await?;
     tokio::task::spawn_blocking(move || source.resume_handoff())
         .await
