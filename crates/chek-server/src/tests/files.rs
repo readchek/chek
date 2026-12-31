@@ -131,6 +131,25 @@ async fn uploads_land_inside_the_library_folder() {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(body(response).await["id"], id);
 
+    // A scan missed the file, as when its drive is away. Once it's back,
+    // sending it again finds the book there, without waiting for a scan.
+    let away = server.data.path().join("away");
+    std::fs::rename(folder.join("Series"), &away).unwrap();
+    server.rescan(&admin, library).await;
+    let missing = server.publications(&admin, library).await;
+    assert_eq!(missing[0]["available"], false);
+    std::fs::rename(&away, folder.join("Series")).unwrap();
+    let response = file("Series/one.cbz")
+        .bearer_auth(&admin)
+        .body(book.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let back = body(response).await;
+    assert_eq!(back["id"], id);
+    assert_eq!(back["available"], true);
+
     // Nothing is ever replaced through an upload: not by a file of another
     // size, refused before its body is read, nor by one of the same size.
     let other = cbz(&[("01.png", &RED_PNG), ("02.png", &BLUE_PNG)]);
