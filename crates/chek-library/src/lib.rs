@@ -338,7 +338,7 @@ pub async fn add_file(
             path: options.covers_dir.clone(),
             source,
         })?;
-        match scan_file_guarded(
+        let outcome = match scan_file_guarded(
             &catalog,
             library_id,
             &root,
@@ -347,7 +347,7 @@ pub async fn add_file(
             relative_path.clone(),
             format,
         ) {
-            Ok(_) => {}
+            Ok(outcome) => outcome,
             Err(FileError::Catalog(e)) => return Err(e.into()),
             Err(source) => {
                 return Err(AddFileError::File {
@@ -355,10 +355,16 @@ pub async fn add_file(
                     source,
                 });
             }
-        }
-        catalog
+        };
+        let publication_id = catalog
             .publication_at(library_id, &relative_path)?
-            .ok_or_else(|| AddFileError::Unsupported(relative_path))
+            .ok_or_else(|| AddFileError::Unsupported(relative_path))?;
+        // The file is as recorded, but a scan may have missed it since, such
+        // as while its drive was away.
+        if let FileOutcome::Unchanged = outcome {
+            catalog.mark_available(publication_id)?;
+        }
+        Ok(publication_id)
     })
     .await?
 }

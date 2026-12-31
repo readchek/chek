@@ -486,6 +486,15 @@ impl Catalog {
         Ok(true)
     }
 
+    /// Marks one publication available, once its file is known to be there.
+    pub fn mark_available(&self, publication_id: i64) -> Result<()> {
+        self.conn().execute(
+            "UPDATE publication SET available = 1 WHERE id = ?1 AND NOT available",
+            [publication_id],
+        )?;
+        Ok(())
+    }
+
     /// Marks each file publication in the library available if its path was
     /// seen by the scan and unavailable otherwise, and removes series with no
     /// publications left. Missing files are kept, not deleted, so a
