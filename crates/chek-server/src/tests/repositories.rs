@@ -25,6 +25,7 @@ async fn readers_add_repositories_only_when_the_admin_allows() {
     assert_eq!(official["url"], "https://chek.page/extensions/index.json");
     assert_eq!(official["allowListed"], true);
     assert_eq!(official["hasCredentials"], false);
+    let official_url = official["url"].clone();
     let official = official["id"].as_i64().unwrap();
 
     let add = |token: &str, request: serde_json::Value| {
@@ -76,6 +77,13 @@ async fn readers_add_repositories_only_when_the_admin_allows() {
     .await;
     assert_eq!(settings["extensionComments"], true);
     assert_eq!(settings["allowAnyRepository"], true);
+    // The allow list's repositories are already the reader's.
+    assert_error(
+        add(&reader, json!({ "url": official_url })).await.unwrap(),
+        StatusCode::CONFLICT,
+        "repository_exists",
+    )
+    .await;
     assert_error(
         server
             .put("/api/v1/settings")
