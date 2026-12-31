@@ -14,7 +14,7 @@ use std::time::UNIX_EPOCH;
 
 use chek_catalog::{
     Catalog, CatalogError, ContributorRecord, FileStamp, PageRecord, PublicationDetails,
-    ScannedFile,
+    ScanFailure, ScannedFile,
 };
 use chek_formats::Format;
 use tokio::sync::Semaphore;
@@ -125,12 +125,25 @@ impl From<KavitaError> for ScanError {
 }
 
 /// What a finished scan did.
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone)]
 pub struct ScanReport {
     pub files_seen: usize,
     pub files_recorded: usize,
     pub files_unchanged: usize,
     pub files_failed: usize,
+    /// Each file or source item that couldn't be read, and why. The scan
+    /// stores these with the library.
+    pub failures: Vec<ScanFailure>,
+}
+
+impl ScanReport {
+    fn fail(&mut self, path: impl Into<String>, reason: impl ToString) {
+        self.files_failed += 1;
+        self.failures.push(ScanFailure {
+            path: path.into(),
+            reason: reason.to_string(),
+        });
+    }
 }
 
 /// How many files a scan reads at once: one fewer than the cores, at least one.
@@ -162,9 +175,9 @@ pub fn file_stamp(path: &Path) -> io::Result<FileStamp> {
 }
 
 /// Scans a folder library, or syncs a source library, and records what it
-/// finds. Files or items that fail to read are logged and skipped; the scan
-/// only fails if the folder or source itself can't be read or the catalog
-/// can't be written.
+/// finds. Files or items that fail to read are logged, skipped and listed
+/// with the library as its scan failures; the scan only fails if the folder
+/// or source itself can't be read or the catalog can't be written.
 pub async fn scan(
     catalog: Arc<Catalog>,
     library_id: i64,
@@ -206,6 +219,19 @@ pub async fn scan(
             sync_source(catalog.clone(), library_id, target, options).await
         }
     };
+    // A scan that failed as a whole says nothing about single files, so the
+    // last list stands.
+    let result = match result {
+        Ok(report) => {
+            let catalog = catalog.clone();
+            let failures = report.failures.clone();
+            tokio::task::spawn_blocking(move || catalog.set_scan_failures(library_id, &failures))
+                .await?
+                .map(|()| report)
+                .map_err(ScanError::from)
+        }
+        Err(e) => Err(e),
+    };
     drop(guard);
     let error = result.as_ref().err().map(ToString::to_string);
     let finished = {
@@ -215,7 +241,14 @@ pub async fn scan(
     };
     let report = result?;
     finished?;
-    info!(library_id, ?report, "scan finished");
+    info!(
+        library_id,
+        seen = report.files_seen,
+        recorded = report.files_recorded,
+        unchanged = report.files_unchanged,
+        failed = report.files_failed,
+        "scan finished"
+    );
     Ok(report)
 }
 
@@ -309,7 +342,7 @@ pub async fn add_file(
             path: options.covers_dir.clone(),
             source,
         })?;
-        match scan_file(
+        match scan_file_guarded(
             &catalog,
             library_id,
             &root,
@@ -318,9 +351,12 @@ pub async fn add_file(
             relative_path.clone(),
             format,
         ) {
-            Ok(_) => {}
+            Ok(_) => catalog.set_scan_failure(library_id, &relative_path, None)?,
             Err(FileError::Catalog(e)) => return Err(e.into()),
             Err(source) => {
+                // The file stays in the folder, so it is listed with the
+                // files the library's scans couldn't read.
+                catalog.set_scan_failure(library_id, &relative_path, Some(&source.to_string()))?;
                 return Err(AddFileError::File {
                     path: relative_path,
                     source,
@@ -349,22 +385,27 @@ async fn run(
                 source,
             })?;
     }
-    let files = {
+    let (files, unreadable) = {
         let root = root.clone();
         tokio::task::spawn_blocking(move || list_candidates(&root)).await??
     };
 
     let mut report = ScanReport {
-        files_seen: files.len(),
+        files_seen: files.len() + unreadable.len(),
         ..ScanReport::default()
     };
+    for failure in unreadable {
+        report.fail(failure.path, failure.reason);
+    }
+    // Only files that read count as present. A recorded file that can no
+    // longer be read is marked unavailable, like a missing one, rather than
+    // served from a page index that no longer describes it.
     let mut seen = HashSet::with_capacity(files.len());
     let permits = Arc::new(Semaphore::new(options.workers.max(1)));
     let covers_dir = Arc::new(options.covers_dir);
     let mut tasks = JoinSet::new();
 
     for (path, relative_path, format) in files {
-        seen.insert(relative_path.clone());
         let permit = permits
             .clone()
             .acquire_owned()
@@ -375,24 +416,24 @@ async fn run(
         let covers_dir = covers_dir.clone();
         tasks.spawn_blocking(move || {
             let _permit = permit;
-            let outcome = scan_file(
+            let outcome = scan_file_guarded(
                 &catalog,
                 library_id,
                 &root,
                 &covers_dir,
                 &path,
-                relative_path,
+                relative_path.clone(),
                 format,
             );
-            (path, outcome)
+            (relative_path, outcome)
         });
         // Drain finished tasks as we go so results don't pile up.
         while let Some(done) = tasks.try_join_next() {
-            tally(&mut report, done?)?;
+            tally(&mut report, &mut seen, done?)?;
         }
     }
     while let Some(done) = tasks.join_next().await {
-        tally(&mut report, done?)?;
+        tally(&mut report, &mut seen, done?)?;
     }
 
     tokio::task::spawn_blocking(move || catalog.set_availability(library_id, &seen)).await??;
@@ -412,35 +453,85 @@ pub enum FileError {
     Format(#[from] chek_formats::FormatError),
     #[error(transparent)]
     Catalog(#[from] CatalogError),
+    #[error("reading the file crashed the reader ({0}); please report it with the file")]
+    Crashed(String),
 }
 
 fn tally(
     report: &mut ScanReport,
-    (path, outcome): (PathBuf, Result<FileOutcome, FileError>),
+    seen: &mut HashSet<String>,
+    (relative_path, outcome): (String, Result<FileOutcome, FileError>),
 ) -> Result<(), ScanError> {
     match outcome {
-        Ok(FileOutcome::Recorded) => report.files_recorded += 1,
-        Ok(FileOutcome::Unchanged) => report.files_unchanged += 1,
+        Ok(FileOutcome::Recorded) => {
+            report.files_recorded += 1;
+            seen.insert(relative_path);
+        }
+        Ok(FileOutcome::Unchanged) => {
+            report.files_unchanged += 1;
+            seen.insert(relative_path);
+        }
         // A catalog failure would fail every later file too, so stop the scan.
         Err(FileError::Catalog(e)) => return Err(e.into()),
         Err(e) => {
-            warn!(path = %path.display(), error = %e, "skipping file");
-            report.files_failed += 1;
+            warn!(path = %relative_path, error = %e, "skipping file");
+            report.fail(relative_path, e);
         }
     }
     Ok(())
 }
 
+/// [`scan_file`], with a panic while reading turned into that file's error.
+/// One file that trips a bug in a parser is then skipped like any damaged
+/// file instead of ending the scan for every file after it.
+fn scan_file_guarded(
+    catalog: &Catalog,
+    library_id: i64,
+    root: &Path,
+    covers_dir: &Path,
+    path: &Path,
+    relative_path: String,
+    format: Format,
+) -> Result<FileOutcome, FileError> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        scan_file(
+            catalog,
+            library_id,
+            root,
+            covers_dir,
+            path,
+            relative_path,
+            format,
+        )
+    }))
+    .unwrap_or_else(|panic| {
+        let message = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .unwrap_or("no message");
+        Err(FileError::Crashed(message.to_owned()))
+    })
+}
+
+type Candidates = (Vec<(PathBuf, String, Format)>, Vec<ScanFailure>);
+
 /// Walks the folder and returns each supported file with its path relative to
-/// the root. Hidden files and folders are skipped, and symlinks are not
+/// the root, and each path that couldn't be listed or isn't the kind of file
+/// its name says. Hidden files and folders are skipped, and symlinks are not
 /// followed so a library can't reach outside its folder.
-fn list_candidates(root: &Path) -> Result<Vec<(PathBuf, String, Format)>, ScanError> {
+fn list_candidates(root: &Path) -> Result<Candidates, ScanError> {
     fs::read_dir(root).map_err(|source| ScanError::Root {
         path: root.to_owned(),
         source,
     })?;
 
     let mut files = Vec::new();
+    let mut failures = Vec::new();
+    let mut fail = |path: String, reason: String| {
+        warn!(path = %path, error = %reason, "skipping file");
+        failures.push(ScanFailure { path, reason });
+    };
     let walker = walkdir::WalkDir::new(root)
         .follow_links(false)
         .into_iter()
@@ -449,7 +540,10 @@ fn list_candidates(root: &Path) -> Result<Vec<(PathBuf, String, Format)>, ScanEr
         let entry = match entry {
             Ok(entry) => entry,
             Err(e) => {
-                warn!(error = %e, "skipping unreadable path");
+                let path = e
+                    .path()
+                    .map_or_else(|| root.display().to_string(), |p| lossy_relative(root, p));
+                fail(path, format!("cannot be listed: {e}"));
                 continue;
             }
         };
@@ -457,17 +551,66 @@ fn list_candidates(root: &Path) -> Result<Vec<(PathBuf, String, Format)>, ScanEr
             continue;
         }
         let path = entry.into_path();
+        let claimed = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .and_then(Format::from_extension);
         let Some(relative_path) = relative(root, &path) else {
-            warn!(path = %path.display(), "skipping path that isn't valid UTF-8");
+            // Only worth a line when the file would have been read.
+            if claimed.is_some() {
+                fail(
+                    lossy_relative(root, &path),
+                    "its name isn't valid UTF-8; rename the file".to_owned(),
+                );
+            }
             continue;
         };
         match chek_formats::detect(&path) {
             Ok(Some(format)) => files.push((path, relative_path, format)),
-            Ok(None) => {}
-            Err(e) => warn!(path = %path.display(), error = %e, "skipping file"),
+            // A `.zip` is only read when it holds a FictionBook, so any
+            // other one is simply not a book.
+            Ok(None) => {
+                if let Some(claimed) = claimed
+                    && !is_plain_zip(&path)
+                {
+                    fail(relative_path, wrong_contents(claimed));
+                }
+            }
+            Err(e) => fail(relative_path, e.to_string()),
         }
     }
-    Ok(files)
+    Ok((files, failures))
+}
+
+fn is_plain_zip(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+}
+
+/// Why a file named like a book was left out: its bytes aren't that format.
+fn wrong_contents(claimed: Format) -> String {
+    let kind = match claimed {
+        Format::Txt | Format::Markdown => {
+            return "the file is not text; it holds binary data or an encoding other than UTF-8"
+                .to_owned();
+        }
+        Format::Fb2 => "a FictionBook, or a ZIP holding one",
+        Format::Epub => "an EPUB",
+        Format::Pdf => "a PDF",
+        Format::Mobi | Format::Azw3 => "a Kindle book",
+        Format::Cbz | Format::Cbt | Format::Cbr | Format::Cb7 => {
+            "a ZIP, RAR, 7-Zip or tar comic archive"
+        }
+    };
+    format!("the file's contents are not {kind}; it may be damaged, empty or cut short")
+}
+
+/// A path under `root` for a message, with bytes that aren't UTF-8 replaced.
+fn lossy_relative(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .replace(std::path::MAIN_SEPARATOR, "/")
 }
 
 fn relative(root: &Path, path: &Path) -> Option<String> {

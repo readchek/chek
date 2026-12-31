@@ -149,7 +149,7 @@ fn tally(
         Err(ChapterError::Task(e)) => return Err(e.into()),
         Err(e) => {
             warn!(chapter = id, error = %e, "skipping Kavita chapter");
-            report.files_failed += 1;
+            report.fail(format!("Kavita chapter {id}"), e);
         }
     }
     Ok(())

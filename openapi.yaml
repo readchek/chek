@@ -1152,6 +1152,48 @@ paths:
                 $ref: "#/components/schemas/Error"
         "500":
           $ref: "#/components/responses/Internal"
+  /api/v1/libraries/{libraryId}/scan/failures:
+    parameters:
+      - $ref: "#/components/parameters/LibraryId"
+    get:
+      tags: [Libraries]
+      operationId: listScanFailures
+      summary: List what a library's last scan couldn't read
+      description: >-
+        Each file, or item of a source library, that the last finished scan
+        left out, in path order, with the reason. A file that is damaged, cut
+        short, empty or not the format its name says is listed here and
+        skipped; the rest of the library is still scanned. A listed file that
+        was readable in an earlier scan is marked unavailable until a scan
+        reads it again. Fix or replace the file and rescan to clear its
+        entry. Admin only.
+      parameters:
+        - $ref: "#/components/parameters/Cursor"
+        - $ref: "#/components/parameters/Limit"
+      responses:
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "200":
+          description: One page of failures.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: "#/components/schemas/ScanFailure"
+                  nextCursor:
+                    type: string
+                    description: Pass as `cursor` to get the next page. Absent on the last page.
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/Internal"
   /api/v1/libraries/{libraryId}/publications:
     parameters:
       - $ref: "#/components/parameters/LibraryId"
@@ -4688,7 +4730,7 @@ components:
             cover to show the series.
     ScanState:
       type: object
-      required: [status, error, finishedAt]
+      required: [status, error, finishedAt, failures]
       properties:
         status:
           type: string
@@ -4700,6 +4742,26 @@ components:
           type: [string, "null"]
           format: date-time
           description: When the last scan finished, whether or not it succeeded.
+        failures:
+          type: integer
+          format: int64
+          description: >-
+            How many files or source items the last finished scan couldn't
+            read. The scan still succeeds; `listScanFailures` names each one.
+    ScanFailure:
+      type: object
+      required: [path, reason]
+      properties:
+        path:
+          type: string
+          description: >-
+            The file's path inside the library folder, with `/` between
+            folders. For a source library, the item's name at the source.
+          example: Comics/Saga/Saga 001.cbz
+        reason:
+          type: string
+          description: Why it couldn't be read, written for a person.
+          example: "invalid archive: Could not find EOCD"
     PublicationSummary:
       type: object
       required: [id, series, title, numberLabel, format, pageCount, available, hasCover]

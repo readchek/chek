@@ -111,7 +111,7 @@ fn tally(
         Err(BookError::Task(e)) => return Err(e.into()),
         Err(e) => {
             warn!(book = %id, error = %e, "skipping Komga book");
-            report.files_failed += 1;
+            report.fail(format!("Komga book {id}"), e);
         }
     }
     Ok(())
