@@ -13,7 +13,7 @@ use axum::routing::{get, patch, post, put};
 use axum::{Json, Router};
 use chek_catalog::{
     Catalog, CatalogError, Library, LibraryKind, PageRecord, PublicationFile, PublicationSummary,
-    ScanStatus, SeriesSummary,
+    ReadingCursor, ScanStatus, SeriesSummary,
 };
 use chek_formats::{Compression, PageEntry};
 use chek_library::{KavitaConfig, KomgaAuth, KomgaConfig, ScanOptions, SourceConfig};
@@ -734,7 +734,7 @@ async fn continue_reading(
     current: CurrentUser,
     Query(query): Query<PageQuery>,
 ) -> Result<Json<Page<ReadingDto>>, ApiError> {
-    let after = parse_cursor(query.cursor.as_deref())?;
+    let after = parse_reading_cursor(query.cursor.as_deref())?;
     let limit = query
         .limit
         .unwrap_or(DEFAULT_PAGE_SIZE)
@@ -747,9 +747,16 @@ async fn continue_reading(
         }));
     }
     let user = current.user.clone();
-    let items = blocking(&state, move |c| c.continue_reading(&user, after, limit)).await?;
+    let items = blocking(&state, move |c| {
+        c.continue_reading(&user, after.as_ref(), limit)
+    })
+    .await?;
     let next_cursor = (items.len() == limit as usize)
-        .then(|| items.last().map(|(p, _)| p.id.to_string()))
+        .then(|| {
+            items
+                .last()
+                .map(|item| ReadingCursor::after(item).to_string())
+        })
         .flatten();
     let items = items
         .into_iter()
@@ -834,8 +841,20 @@ impl From<SeriesSummary> for SeriesDto {
     }
 }
 
-/// Reads a cursor, which is always the id of the last item on the previous
-/// page.
+/// Reads a continue reading cursor.
+pub(crate) fn parse_reading_cursor(
+    cursor: Option<&str>,
+) -> Result<Option<ReadingCursor>, ApiError> {
+    cursor
+        .map(|c| {
+            c.parse()
+                .map_err(|_| ApiError::bad_request("cursor is not valid"))
+        })
+        .transpose()
+}
+
+/// Reads any other list's cursor, which is the id of the last item on the
+/// previous page.
 pub(crate) fn parse_cursor(cursor: Option<&str>) -> Result<Option<i64>, ApiError> {
     cursor
         .map(|c| {

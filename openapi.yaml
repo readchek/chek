@@ -1360,7 +1360,8 @@ paths:
         recently read first. A position whose `totalProgression` is 1 counts
         as finished; one without it counts as started. Unavailable
         publications and libraries the user can no longer read are left out.
-        Empty for a demo account, whose positions aren't kept.
+        Empty for a demo account, whose positions aren't kept. Reading a
+        publication while paging doesn't move where the next page starts.
       parameters:
         - $ref: "#/components/parameters/Cursor"
         - $ref: "#/components/parameters/Limit"

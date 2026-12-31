@@ -1,5 +1,8 @@
 //! Reading progress: where each user is in each publication.
 
+use std::fmt;
+use std::str::FromStr;
+
 use rusqlite::{OptionalExtension, params};
 
 use crate::{Catalog, PublicationSummary, Result, Role, User, summary_from_row};
@@ -23,6 +26,74 @@ impl Progress {
         device: None,
         updated_at: None,
     };
+}
+
+/// Where a page of [`Catalog::continue_reading`] ended: when the last
+/// publication on it was read, and its id. Written as `<time>_<id>`.
+///
+/// The time is the one the page showed, so reading that publication before
+/// the next page is asked for doesn't move where the next page starts.
+/// Servers up to 0.6 gave only the id, which is still read. Its place is then
+/// wherever the publication is now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadingCursor {
+    read_at: Option<String>,
+    publication_id: i64,
+}
+
+impl ReadingCursor {
+    /// The cursor for the page after the one that ends with `publication`.
+    pub fn after((publication, progress): &(PublicationSummary, Progress)) -> Self {
+        Self {
+            read_at: progress.updated_at.clone(),
+            publication_id: publication.id,
+        }
+    }
+}
+
+impl fmt::Display for ReadingCursor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(read_at) = &self.read_at {
+            write!(f, "{read_at}_")?;
+        }
+        write!(f, "{}", self.publication_id)
+    }
+}
+
+/// The text isn't a [`ReadingCursor`].
+#[derive(Debug)]
+pub struct InvalidReadingCursor;
+
+impl FromStr for ReadingCursor {
+    type Err = InvalidReadingCursor;
+
+    fn from_str(text: &str) -> std::result::Result<Self, Self::Err> {
+        let (read_at, id) = match text.split_once('_') {
+            Some((read_at, id)) => (Some(read_at), id),
+            None => (None, text),
+        };
+        // As SQLite writes them, such as 2026-12-31T18:30:00Z.
+        let is_time = |time: &str| {
+            time.len() == 20
+                && time
+                    .bytes()
+                    .zip(b"0000-00-00T00:00:00Z")
+                    .all(|(byte, shape)| {
+                        if *shape == b'0' {
+                            byte.is_ascii_digit()
+                        } else {
+                            byte == *shape
+                        }
+                    })
+        };
+        if !read_at.is_none_or(is_time) {
+            return Err(InvalidReadingCursor);
+        }
+        Ok(Self {
+            read_at: read_at.map(str::to_owned),
+            publication_id: id.parse().map_err(|_| InvalidReadingCursor)?,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,14 +170,13 @@ impl Catalog {
     }
 
     /// Publications `user` has started and not finished, most recently read
-    /// first, starting after the publication id `after`. A position at the
-    /// very end of a publication counts as finished; one without a total
+    /// first, starting after `after`. A position at the very end of a publication counts as finished; one without a total
     /// progression counts as started. Publications that are unavailable or
     /// in libraries the user can no longer read are left out.
     pub fn continue_reading(
         &self,
         user: &User,
-        after: Option<i64>,
+        after: Option<&ReadingCursor>,
         limit: u32,
     ) -> Result<Vec<(PublicationSummary, Progress)>> {
         let conn = self.conn();
@@ -121,12 +191,18 @@ impl Catalog {
                AND coalesce(json_extract(g.locator, '$.locations.totalProgression'), 0) < 1
                AND (?2 OR s.library_id IN (SELECT library_id FROM library_grant WHERE user_id = ?1))
                AND (?3 IS NULL OR (g.updated_at, g.publication_id) < (
-                   SELECT updated_at, publication_id FROM progress WHERE user_id = ?1 AND publication_id = ?3))
+                   coalesce(?5, (SELECT updated_at FROM progress WHERE user_id = ?1 AND publication_id = ?3)), ?3))
              ORDER BY g.updated_at DESC, g.publication_id DESC
              LIMIT ?4",
         )?;
         let rows = stmt.query_map(
-            params![user.id, user.role == Role::Admin, after, limit],
+            params![
+                user.id,
+                user.role == Role::Admin,
+                after.map(|cursor| cursor.publication_id),
+                limit,
+                after.and_then(|cursor| cursor.read_at.as_deref()),
+            ],
             |row| {
                 Ok((
                     summary_from_row(row)?,
