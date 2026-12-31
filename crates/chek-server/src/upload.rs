@@ -71,7 +71,9 @@ pub async fn upload(
     // Nothing is replaced through an upload. A file already at the path is
     // fine only when the body repeats it, which its length rules out early
     // for most other files, before the body is read.
-    let existing = match tokio::fs::metadata(&destination).await {
+    let existing = match tokio::fs::symlink_metadata(&destination).await {
+        // A folder or a link at the path is never what an upload repeats.
+        Ok(metadata) if !metadata.is_file() => return Err(file_exists(&relative_path)),
         Ok(metadata) => Some(metadata.len()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(ApiError::internal(e)),

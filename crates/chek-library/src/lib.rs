@@ -504,14 +504,16 @@ fn scan_file_guarded(
             format,
         )
     }))
-    .unwrap_or_else(|panic| {
-        let message = panic
-            .downcast_ref::<String>()
-            .map(String::as_str)
-            .or_else(|| panic.downcast_ref::<&str>().copied())
-            .unwrap_or("no message");
-        Err(FileError::Crashed(message.to_owned()))
-    })
+    .unwrap_or_else(|panic| Err(FileError::Crashed(panic_message(panic))))
+}
+
+fn panic_message(panic: Box<dyn std::any::Any + Send>) -> String {
+    panic
+        .downcast_ref::<String>()
+        .map(String::as_str)
+        .or_else(|| panic.downcast_ref::<&str>().copied())
+        .unwrap_or("no message")
+        .to_owned()
 }
 
 /// The start of the hidden name an upload is received under, next to its
@@ -521,6 +523,18 @@ pub const UPLOAD_PREFIX: &str = ".chek-upload-";
 /// Longer than any upload takes, so a file this old was left by a server
 /// that stopped mid-upload.
 const STALE_UPLOAD: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// Whether a file name is one an upload is received under: the prefix,
+/// sixteen hex digits and an extension. Nothing else is ever removed.
+fn is_upload_name(name: &str) -> bool {
+    name.strip_prefix(UPLOAD_PREFIX)
+        .and_then(|rest| rest.split_once('.'))
+        .is_some_and(|(id, extension)| {
+            id.len() == 16
+                && id.bytes().all(|b| b.is_ascii_hexdigit())
+                && Format::from_extension(extension).is_some()
+        })
+}
 
 /// Removes an upload's temporary file once it is a day old. An upload
 /// removes its own when it ends, unless the server is killed first.
@@ -564,7 +578,7 @@ fn list_candidates(root: &Path) -> Result<Candidates, ScanError> {
         .into_iter()
         .filter_entry(|e| {
             let name = e.file_name().to_string_lossy();
-            if e.depth() > 0 && name.starts_with(UPLOAD_PREFIX) {
+            if e.depth() > 0 && is_upload_name(&name) {
                 remove_stale_upload(e.path());
             }
             e.depth() == 0 || !name.starts_with('.')
@@ -598,14 +612,18 @@ fn list_candidates(root: &Path) -> Result<Candidates, ScanError> {
             }
             continue;
         };
-        match chek_formats::detect(&path) {
+        // Telling a Kindle or zipped book apart reads into the file, so a
+        // crash there is that file's failure too.
+        let detected = std::panic::catch_unwind(|| chek_formats::detect(&path))
+            .map(|found| found.map_err(FileError::from))
+            .unwrap_or_else(|panic| Err(FileError::Crashed(panic_message(panic))));
+        match detected {
             Ok(Some(format)) => files.push((path, relative_path, format)),
             // A `.zip` is only read when it holds a FictionBook, so any
-            // other one is simply not a book.
+            // other one, whole or damaged, is simply not a book.
+            Ok(None) | Err(_) if is_plain_zip(&path) => {}
             Ok(None) => {
-                if let Some(claimed) = claimed
-                    && !is_plain_zip(&path)
-                {
+                if let Some(claimed) = claimed {
                     fail(relative_path, wrong_contents(claimed));
                 }
             }

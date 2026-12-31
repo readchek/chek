@@ -1321,7 +1321,9 @@ async fn current_file(state: &AppState, id: i64) -> Result<(PublicationFile, Pat
         return Err(ApiError {
             status: StatusCode::NOT_FOUND,
             code: "unavailable",
-            message: format!("publication {id}'s file is missing from its library folder"),
+            message: format!(
+                "publication {id}'s file is missing from its library folder, or can no longer be read"
+            ),
         });
     }
     let path = PathBuf::from(&file.root_path).join(&file.relative_path);

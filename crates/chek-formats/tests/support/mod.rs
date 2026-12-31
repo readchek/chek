@@ -74,7 +74,7 @@ pub fn seeds() -> Vec<Seed> {
     ]
 }
 
-fn zip_of(entries: &[(&str, &[u8], bool)]) -> Vec<u8> {
+pub fn zip_of(entries: &[(&str, &[u8], bool)]) -> Vec<u8> {
     use zip::write::SimpleFileOptions;
     let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     for (name, bytes, deflate) in entries {

@@ -11,6 +11,8 @@ use crate::{Format, FormatError, PageEntry, epub, fb2, mobi, read_page};
 const COVER_WIDTH: i32 = 400;
 const COVER_HEIGHT: i32 = 600;
 const COVER_QUALITY: i32 = 82;
+/// The most pixels a cover's source image may declare.
+const MAX_COVER_PIXELS: f64 = 250_000_000.0;
 
 /// Makes a JPEG thumbnail of a publication's cover. Returns `None` when the
 /// publication has no cover to show, such as an EPUB that doesn't mark one.
@@ -53,12 +55,13 @@ pub fn cover_thumbnail(
     // `source` has to outlive the save below.
     let image = match &source {
         Source::Bytes(bytes) => {
+            require_raster(bytes)?;
             let header = VipsImage::new_from_buffer(bytes, "").map_err(vips_error)?;
-            ops::thumbnail_buffer(bytes, target_size(&header))
+            ops::thumbnail_buffer(bytes, target_size(&header)?)
         }
         Source::File(path) => {
             let header = VipsImage::new_from_file(path).map_err(vips_error)?;
-            ops::thumbnail(path, target_size(&header))
+            ops::thumbnail(path, target_size(&header)?)
         }
     }
     .map_err(vips_error)?;
@@ -74,8 +77,9 @@ pub fn cover_thumbnail(
 /// server made.
 pub fn cover_from_image(bytes: &[u8]) -> Result<Vec<u8>, FormatError> {
     vips()?;
+    require_raster(bytes)?;
     let header = VipsImage::new_from_buffer(bytes, "").map_err(vips_error)?;
-    let image = ops::thumbnail_buffer(bytes, target_size(&header)).map_err(vips_error)?;
+    let image = ops::thumbnail_buffer(bytes, target_size(&header)?).map_err(vips_error)?;
     image
         .image_write_to_buffer(&format!(".jpg[Q={COVER_QUALITY},strip,optimize-coding]"))
         .map_err(vips_error)
@@ -89,15 +93,47 @@ enum Source<'a> {
 /// The size to pass to libvips' thumbnail, which fits the image in a square of
 /// that size. Using the long side of the scaled image fits it in the cover box
 /// instead, without ever enlarging it.
-fn target_size(image: &VipsImage) -> i32 {
+fn target_size(image: &VipsImage) -> Result<i32, FormatError> {
     let (width, height) = (
         f64::from(image.get_width().max(1)),
         f64::from(image.get_height().max(1)),
     );
+    // A few bytes can declare an image of billions of pixels, which takes
+    // minutes to shrink. Real pages, long strips included, are far smaller.
+    if width * height > MAX_COVER_PIXELS {
+        return Err(FormatError::Image(format!(
+            "the cover image is {width}x{height}, too large to make a thumbnail of"
+        )));
+    }
     let scale = (f64::from(COVER_WIDTH) / width)
         .min(f64::from(COVER_HEIGHT) / height)
         .min(1.0);
-    ((width.max(height) * scale).round() as i32).max(1)
+    Ok(((width.max(height) * scale).round() as i32).max(1))
+}
+
+/// Checks that bytes taken from a publication are one of the image formats
+/// pages come in. libvips would also load SVG and, through ImageMagick, many
+/// formats that were never meant for files from strangers.
+fn require_raster(bytes: &[u8]) -> Result<(), FormatError> {
+    let brand = bytes.get(4..12).unwrap_or_default();
+    let known = bytes.starts_with(&[0xff, 0xd8, 0xff])
+        || bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || bytes.starts_with(b"GIF87a")
+        || bytes.starts_with(b"GIF89a")
+        || (bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"))
+        // AVIF, in an ISO media file.
+        || brand == b"ftypavif"
+        || brand == b"ftypavis"
+        // JPEG XL, bare or in its container.
+        || bytes.starts_with(&[0xff, 0x0a])
+        || bytes.starts_with(b"\0\0\0\x0cJXL \r\n\x87\n");
+    if known {
+        Ok(())
+    } else {
+        Err(FormatError::Image(
+            "the cover is not a JPEG, PNG, WebP, GIF, AVIF or JPEG XL image".to_owned(),
+        ))
+    }
 }
 
 /// Starts libvips once per process. Each call runs on a single libvips

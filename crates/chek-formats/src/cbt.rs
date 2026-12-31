@@ -68,7 +68,7 @@ pub(crate) fn inspect(path: &Path) -> Result<(Vec<PageEntry>, Metadata), FormatE
                 let name = name.trim_start_matches("./").to_owned();
                 if name.eq_ignore_ascii_case("ComicInfo.xml") {
                     comic_info = Some((data_offset, size));
-                } else if is_page(&name) {
+                } else if size > 0 && is_page(&name) {
                     pages.push(PageEntry {
                         name,
                         data_offset,

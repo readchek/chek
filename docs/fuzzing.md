@@ -24,10 +24,10 @@ CHEK_FUZZ_ITERATIONS=20000 CHEK_FUZZ_SEED=7 cargo test -p chek-formats --test fu
 ```
 
 A failure names the file it kept under `target/tmp/fuzz-failures`. To look at
-one file:
+one file, give its whole path, since the test runs from the crate's folder:
 
 ```sh
-CHEK_FUZZ_FILE=target/tmp/fuzz-failures/cbz-165.cbz \
+CHEK_FUZZ_FILE=$PWD/target/tmp/fuzz-failures/cbz-165.cbz \
   cargo test -p chek-formats --test fuzz one_file -- --nocapture
 ```
 
@@ -60,6 +60,12 @@ The Fuzz workflow runs both every week, the first with a new sequence, and
 keeps what fails as an artifact.
 
 ## What they don't cover
+
+Random damage rarely builds a file that is slow on purpose: tens of thousands
+of nested elements, or a tiny image that declares billions of pixels. Those
+were found by reading the parsers and are kept as tests
+(`tests/corpus/regressions` and `slow_files_stay_fast`). When a parser gains a
+loop over something the file counts, add a file that makes the count large.
 
 libvips, poppler and libarchive are C libraries. The tests run them on every
 damaged file, and a crash inside one would stop the test run, but the

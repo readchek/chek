@@ -43,6 +43,7 @@ async fn a_scan_lists_each_file_it_could_not_read_and_reads_the_rest() {
             ("no-pages.cbz", &no_pages),
             // Not a book, and not named like one.
             ("archive.zip", &no_pages),
+            ("cut.zip", cut),
             ("cover.jpg", b"not read at all"),
         ],
     );

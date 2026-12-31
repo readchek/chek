@@ -28,6 +28,7 @@ pub(crate) fn is_7z(magic: &[u8]) -> bool {
 
 /// Lists the archive's images in reading order and reads its `ComicInfo.xml`.
 pub(crate) fn inspect(path: &Path) -> Result<(Vec<PageEntry>, Metadata), FormatError> {
+    check_names(path)?;
     // libarchive reports each header to the filter, which keeps the names and
     // lets only `ComicInfo.xml` through to be decompressed.
     let listed = Rc::new(RefCell::new(Vec::new()));
@@ -70,7 +71,7 @@ pub(crate) fn inspect(path: &Path) -> Result<(Vec<PageEntry>, Metadata), FormatE
     }
     let mut pages: Vec<PageEntry> = listed
         .into_iter()
-        .filter(|(name, _)| is_page(name))
+        .filter(|(name, size)| *size > 0 && is_page(name))
         .map(|(name, size)| PageEntry {
             name,
             data_offset: 0,
@@ -114,6 +115,22 @@ pub(crate) fn read_entry(path: &Path, page: &PageEntry) -> Result<Vec<u8>, Forma
     match out {
         Some(bytes) if bytes.len() as u64 == page.size => Ok(bytes),
         _ => Err(FormatError::Truncated),
+    }
+}
+
+/// Walks the archive's headers once through the wrapper's checked path.
+/// libarchive converts entry names through the process's locale; in one that
+/// isn't UTF-8, such as the "C" locale of a bare container, it has no name to
+/// give for an entry with letters outside ASCII. The iterator used to read
+/// the archive would crash the process on that, so the name is caught here
+/// first and the file fails with what to set.
+fn check_names(path: &Path) -> Result<(), FormatError> {
+    match compress_tools::list_archive_files_with_encoding(File::open(path)?, lossy) {
+        Ok(_) => Ok(()),
+        Err(e) if e.to_string().contains("unreadable filename") => Err(FormatError::Invalid(
+            "an entry's name can't be read in the server's locale; start the server with LC_ALL=C.UTF-8",
+        )),
+        Err(e) => Err(e.into()),
     }
 }
 

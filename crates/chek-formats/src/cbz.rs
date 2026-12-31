@@ -36,7 +36,8 @@ pub(crate) fn inspect(path: &Path) -> Result<(Vec<PageEntry>, Metadata), FormatE
             comic_info = Some(name.into_owned());
             continue;
         }
-        if entry.is_dir() || entry.encrypted() || !is_page(&name) {
+        // An empty entry is no image, whatever its name.
+        if entry.is_dir() || entry.encrypted() || entry.size() == 0 || !is_page(&name) {
             continue;
         }
         let compression = match entry.compression() {

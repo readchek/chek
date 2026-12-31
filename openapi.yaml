@@ -1173,8 +1173,8 @@ paths:
       operationId: listScanFailures
       summary: List what a library's last scan couldn't read
       description: >-
-        Each file, or item of a source library, that the last finished scan
-        left out, in path order, with the reason. A file that is damaged, cut
+        Each file, or item of a source library, that the last scan to finish
+        without failing as a whole left out, in path order, with the reason. A file that is damaged, cut
         short, empty or not the format its name says is listed here and
         skipped; the rest of the library is still scanned. A listed file that
         was readable in an earlier scan is marked unavailable until a scan
@@ -4769,7 +4769,8 @@ components:
           type: string
           description: >-
             The file's path inside the library folder, with `/` between
-            folders. For a source library, the item's name at the source.
+            folders. For a source library, the kind of item and its id at the
+            source, such as `Komga book 0A1B2C`.
           example: Comics/Saga/Saga 001.cbz
         reason:
           type: string

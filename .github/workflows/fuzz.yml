@@ -68,9 +68,11 @@ jobs:
         run: CHEK_FUZZ_CORPUS="$PWD/fuzz/corpus/read_file" cargo test -p chek-formats --test fuzz write_corpus
       - name: Fuzz
         working-directory: fuzz
+        env:
+          MINUTES: ${{ inputs.minutes || 10 }}
         run: |
           cargo fuzz run read_file -- -max_len=8192 -timeout=30 -rss_limit_mb=4096 \
-            -max_total_time=$(( ${{ inputs.minutes || 10 }} * 60 )) 2> stderr.log \
+            -max_total_time=$(( MINUTES * 60 )) 2> stderr.log \
             || { grep -v 'VIPS\|GLib' stderr.log | tail -n 80; exit 1; }
       - uses: actions/upload-artifact@v7
         if: failure()
