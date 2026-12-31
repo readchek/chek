@@ -1940,8 +1940,8 @@ paths:
         conflict by keeping the position furthest along, or by a clock.
 
         Sending a save again is safe, for example when its answer was lost:
-        a save of the position already stored is answered with it and
-        changes nothing. A stale save of any other position is a conflict,
+        a save of the position already stored is answered with it, whatever
+        `expectedRevision` says, and keeps its revision and device. A stale save of any other position is a conflict,
         including one from the device that made the stored save, so an old
         save that arrives late never moves the position back.
 

@@ -450,7 +450,8 @@ their own repositories, and `chek ext build` builds them into a repository folde
 - A position records the device name of the session that saved it, so the
   app can say where the other position came from.
 - A save can be sent again when its answer was lost. A save of the position
-  already stored changes nothing and is answered with it. A stale save of
+  already stored keeps its revision and device and is answered with it, so
+  opening a book without reading on puts no other device in conflict. A stale save of
   any other position is refused, even from the device that made the stored
   save, so an old save that arrives late never moves the position back.
 - Order comes from revisions alone. A save can't carry a time, so a device

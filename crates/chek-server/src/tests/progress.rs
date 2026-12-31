@@ -197,8 +197,8 @@ async fn two_devices_saving_at_once_never_both_win() {
 
     for round in 0..10 {
         let (a, b) = tokio::join!(
-            save(&server, &admin, &progress, round, 1),
-            save(&server, &phone, &progress, round, 2),
+            save(&server, &admin, &progress, round, round as u64 * 2 + 1),
+            save(&server, &phone, &progress, round, round as u64 * 2 + 2),
         );
         let statuses = [a.status(), b.status()];
         assert!(statuses.contains(&StatusCode::OK), "{statuses:?}");
@@ -447,4 +447,38 @@ async fn a_file_that_goes_away_and_comes_back_keeps_its_place() {
     )
     .await;
     assert_eq!(kept["locator"], locator(2));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn saving_the_place_already_kept_moves_nothing() {
+    let server = Server::start().await;
+    let admin = server.admin().await;
+    let (_, _, progress) = one_book(&server, &admin).await;
+    let phone = second_device(&server).await;
+    assert_eq!(
+        body(save(&server, &admin, &progress, 0, 2).await).await["revision"],
+        1
+    );
+    let first = body(
+        server
+            .get(&progress)
+            .bearer_auth(&admin)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+
+    // The phone opens the book where it is and saves that place, as apps do.
+    let opened = save(&server, &phone, &progress, 1, 2).await;
+    assert_eq!(opened.status(), StatusCode::OK);
+    let opened = body(opened).await;
+    assert_eq!(opened["revision"], 1);
+    assert_eq!(opened["device"], first["device"]);
+
+    // So the first device, which never heard of the phone, isn't in conflict
+    // with it when it reads on.
+    let next = save(&server, &admin, &progress, 1, 1).await;
+    assert_eq!(next.status(), StatusCode::OK);
+    assert_eq!(body(next).await["revision"], 2);
 }
