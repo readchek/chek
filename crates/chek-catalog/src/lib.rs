@@ -557,11 +557,17 @@ impl Catalog {
         after: Option<i64>,
         limit: u32,
     ) -> Result<Vec<SeriesSummary>> {
+        // Without a cursor the comparison is left out rather than switched
+        // off inside the statement, so SQLite can seek the index with it.
+        let cursor = if after.is_some() {
+            "AND (s.sort_title, s.id) > (SELECT sort_title, id FROM series WHERE id = ?2)"
+        } else {
+            ""
+        };
         let conn = self.conn();
         let mut stmt = conn.prepare(&format!(
             "{SERIES_SELECT}
-             WHERE s.library_id = ?1
-               AND (?2 IS NULL OR (s.sort_title, s.id) > (SELECT sort_title, id FROM series WHERE id = ?2))
+             WHERE s.library_id = ?1 {cursor}
              ORDER BY s.sort_title, s.id
              LIMIT ?3"
         ))?;

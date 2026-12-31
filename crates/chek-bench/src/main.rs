@@ -112,7 +112,7 @@ fn main() {
         scan_with_probe(&runtime, &catalog, library, &options).0
     });
     eprintln!("second scan, nothing changed, warm disk cache");
-    let (second, during_second) = scan_with_probe(&runtime, &catalog, library, &options);
+    let second = scan_with_probe(&runtime, &catalog, library, &options).0;
     let peak_rss = peak_rss_bytes();
 
     let admin = user(&catalog, "admin", Role::Admin, &[]);
@@ -127,7 +127,6 @@ fn main() {
         "listDuringFirstScan": during_first,
         "secondScanColdCache": cold,
         "secondScan": second,
-        "listDuringSecondScan": during_second,
         "peakRssBytes": peak_rss,
         "databaseBytes": fs::metadata(&db).map(|m| m.len()).ok(),
         "queries": queries,
@@ -224,17 +223,18 @@ fn queries(catalog: &Catalog, library: i64, admin: &User, reader: &User, items: 
         .series_id;
 
     let started = Instant::now();
-    let mut series_seen = 0;
+    let mut series_ids = Vec::new();
     let mut after = None;
     loop {
         let page = catalog.series_list(library, after, PAGE).expect("a page");
-        series_seen += page.len();
+        series_ids.extend(page.iter().map(|s| s.id));
         after = page.last().map(|s| s.id);
         if page.len() < PAGE as usize {
             break;
         }
     }
     let walk_series = started.elapsed();
+    let middle_series = series_ids[series_ids.len() / 2];
 
     // A fifth of the library is in progress, each saved at a different time
     // would be ideal; saves within one second tie and fall back to the id.
@@ -277,6 +277,12 @@ fn queries(catalog: &Catalog, library: i64, admin: &User, reader: &User, items: 
     });
     time("series, first page", &|| {
         catalog.series_list(library, None, PAGE).unwrap().len()
+    });
+    time("series, middle page", &|| {
+        catalog
+            .series_list(library, Some(middle_series), PAGE)
+            .unwrap()
+            .len()
     });
     time("series publications", &|| {
         catalog
@@ -334,7 +340,7 @@ fn queries(catalog: &Catalog, library: i64, admin: &User, reader: &User, items: 
     );
     out.insert(
         "walk every series page".to_owned(),
-        json!({ "seconds": round(walk_series.as_secs_f64()), "rows": series_seen }),
+        json!({ "seconds": round(walk_series.as_secs_f64()), "rows": series_ids.len() }),
     );
     Value::Object(out)
 }
