@@ -351,11 +351,8 @@ async fn save_cover(state: &AppState, source: Arc<Source>, image: Image) -> Opti
         }
         let jpeg = chek_formats::cover_from_image(&fetched.bytes).map_err(|e| e.to_string())?;
         std::fs::create_dir_all(&covers_dir).map_err(|e| e.to_string())?;
-        // Write then rename, so a reader never sees half a cover.
-        let partial = covers_dir.join(format!("{name}.jpg.partial"));
-        std::fs::write(&partial, jpeg)
-            .and_then(|()| std::fs::rename(&partial, &target))
-            .map_err(|e| e.to_string())?;
+        chek_library::save_cover(&covers_dir, &name, &jpeg)
+            .ok_or_else(|| "the cover file couldn't be written".to_owned())?;
         Ok::<_, String>(name)
     })
     .await;

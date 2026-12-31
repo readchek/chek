@@ -235,24 +235,40 @@ fn checked_path(path: &str) -> Result<(String, Format), ApiError> {
     Ok((parts.join("/"), format))
 }
 
-/// Creates the destination's folders and checks they resolve inside the
-/// library's folder, so an existing symlink can't send the file elsewhere.
+/// Creates the destination's folders inside the library's folder. The part
+/// of the path that already exists is resolved first, so a link that leads
+/// out of the library is refused before any folder is made beyond it.
 async fn prepare_folder(root: &FsPath, parent: &FsPath) -> Result<(), ApiError> {
-    tokio::fs::create_dir_all(parent)
-        .await
-        .map_err(write_error)?;
+    let outside =
+        || ApiError::bad_request("the path leads outside the library folder through a link");
     let root = tokio::fs::canonicalize(root)
         .await
         .map_err(ApiError::internal)?;
+    let mut existing = parent;
+    let resolved = loop {
+        match tokio::fs::canonicalize(existing).await {
+            Ok(resolved) => break resolved,
+            // A link to nowhere is there but doesn't resolve.
+            Err(_) if tokio::fs::symlink_metadata(existing).await.is_ok() => {
+                return Err(outside());
+            }
+            Err(_) => existing = existing.parent().ok_or_else(outside)?,
+        }
+    };
+    if !resolved.starts_with(&root) {
+        return Err(outside());
+    }
+    tokio::fs::create_dir_all(parent)
+        .await
+        .map_err(write_error)?;
+    // Checked again in case a folder was swapped for a link meanwhile.
     let parent = tokio::fs::canonicalize(parent)
         .await
         .map_err(ApiError::internal)?;
     if parent.starts_with(&root) {
         Ok(())
     } else {
-        Err(ApiError::bad_request(
-            "the path leads outside the library folder through a link",
-        ))
+        Err(outside())
     }
 }
 

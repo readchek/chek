@@ -191,6 +191,44 @@ async fn uploads_land_inside_the_library_folder() {
         .or_else(|_| std::fs::remove_dir(folder.join("Series/link.cbz")))
         .unwrap();
 
+    // A link to a folder outside the library is refused before any folder
+    // is made beyond it.
+    #[cfg(unix)]
+    {
+        let elsewhere = server.data.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, folder.join("Series/out")).unwrap();
+        let response = file("Series/out/made/deeper/one.cbz")
+            .bearer_auth(&admin)
+            .body(book.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_error(response, StatusCode::BAD_REQUEST, "bad_request").await;
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+        std::fs::remove_file(folder.join("Series/out")).unwrap();
+    }
+
+    // A book that can't be opened is answered like a broken comic, not
+    // recorded as a book: a ZIP's first bytes and then noise, named .epub.
+    let mut broken = b"PK\x03\x04".to_vec();
+    broken.extend((0u32..4096).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8));
+    let response = file("Series/broken.epub")
+        .bearer_auth(&admin)
+        .body(broken)
+        .send()
+        .await
+        .unwrap();
+    assert_error(
+        response,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "unreadable_file",
+    )
+    .await;
+    assert_eq!(server.publications(&admin, library).await.len(), 1);
+    // The file itself is kept, as the answer says.
+    std::fs::remove_file(folder.join("Series/broken.epub")).unwrap();
+
     // An upload whose connection drops partway leaves nothing behind, and
     // the same path can be uploaded afterwards.
     {

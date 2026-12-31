@@ -9,6 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::UNIX_EPOCH;
 
@@ -869,12 +870,18 @@ fn make_cover(
 
 /// Writes a cover thumbnail as `name` and returns the name, or `None` when it
 /// can't be saved. Writes then renames, so a reader never sees half a cover.
-fn save_cover(covers_dir: &Path, name: &str, jpeg: &[u8]) -> Option<String> {
-    let partial = covers_dir.join(format!("{name}.jpg.partial"));
+/// Each writer has a partial file of its own: two files with the same bytes
+/// are often read at once, and sharing one left the slower with no cover.
+pub fn save_cover(covers_dir: &Path, name: &str, jpeg: &[u8]) -> Option<String> {
+    static WRITERS: AtomicU64 = AtomicU64::new(0);
+    let writer = WRITERS.fetch_add(1, Ordering::Relaxed);
+    let partial = covers_dir.join(format!("{name}.{}-{writer}.partial", std::process::id()));
     let target = covers_dir.join(format!("{name}.jpg"));
     match fs::write(&partial, jpeg).and_then(|()| fs::rename(&partial, &target)) {
         Ok(()) => Some(name.to_owned()),
         Err(e) => {
+            // Nothing else would ever clear it.
+            let _ = fs::remove_file(&partial);
             warn!(cover = %target.display(), error = %e, "could not save cover");
             None
         }
@@ -905,6 +912,30 @@ mod tests {
         assert!(report.failures[0].reason.contains("parser bug"));
         // A file that didn't read doesn't count as present.
         assert!(seen.is_empty());
+    }
+
+    /// Files with the same bytes share a cover, and a scan reads several at
+    /// once. Every writer must come away with the cover.
+    #[test]
+    fn the_same_cover_saved_at_once_is_saved_for_all() {
+        let dir = tempfile::tempdir().unwrap();
+        let jpeg = vec![7u8; 4 * 1024 * 1024];
+        for round in 0..20 {
+            let name = format!("cover{round}");
+            let saved: Vec<Option<String>> = std::thread::scope(|scope| {
+                let writers: Vec<_> = (0..8)
+                    .map(|_| scope.spawn(|| save_cover(dir.path(), &name, &jpeg)))
+                    .collect();
+                writers.into_iter().map(|w| w.join().unwrap()).collect()
+            });
+            assert!(saved.iter().all(|s| s.as_deref() == Some(name.as_str())));
+            assert_eq!(
+                fs::read(dir.path().join(format!("{name}.jpg"))).unwrap(),
+                jpeg
+            );
+        }
+        // No partial file is left behind.
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 20);
     }
 
     #[test]
