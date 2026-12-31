@@ -14,18 +14,19 @@ again, runs each query 200 times and prints a JSON report.
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `--items N` | 10000 | Files in the library |
+| `--series-size N` | 25 | Files in each series folder. 1 makes every file a series of its own |
 | `--file-kb N` | 96 | Kilobytes of filler in each comic and book |
 | `--dir PATH` | `target/chek-bench` | Where the library and catalog go |
 | `--json PATH` | none | Also write the report to this file |
 
 The default library takes 3.5 GB. It is kept between runs and written again
-only when `--items` or `--file-kb` changes; the catalog and covers start
+only when `--items`, `--series-size` or `--file-kb` changes; the catalog and covers start
 empty every run.
 
 ## The library
 
 Seven files in ten are CBZ comics with a `ComicInfo.xml`, a quarter are
-EPUBs and the rest are text files, 25 to a series folder. Every comic and
+EPUBs and the rest are text files, 25 to a series folder by default. Every comic and
 book has its own 800 by 1200 PNG cover, so the scan decodes, resizes and
 hashes a different image for each file. Titles share words, so a search for
 one word matches thousands of files and a full title matches one series.

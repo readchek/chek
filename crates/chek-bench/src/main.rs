@@ -20,6 +20,8 @@ const RUNS: usize = 200;
 
 struct Args {
     items: usize,
+    /// Files in each series folder.
+    series_size: usize,
     /// Kilobytes of filler in each comic and book.
     file_kb: usize,
     dir: PathBuf,
@@ -29,6 +31,7 @@ struct Args {
 fn args() -> Args {
     let mut parsed = Args {
         items: 10_000,
+        series_size: 25,
         file_kb: 96,
         dir: PathBuf::from("target/chek-bench"),
         json: None,
@@ -48,6 +51,16 @@ fn args() -> Args {
                     process::exit(2);
                 });
             }
+            "--series-size" => {
+                parsed.series_size = value()
+                    .parse()
+                    .ok()
+                    .filter(|size| *size > 0)
+                    .unwrap_or_else(|| {
+                        eprintln!("--series-size takes a number above zero");
+                        process::exit(2);
+                    });
+            }
             "--file-kb" => {
                 parsed.file_kb = value().parse().unwrap_or_else(|_| {
                     eprintln!("--file-kb takes a number");
@@ -57,7 +70,9 @@ fn args() -> Args {
             "--dir" => parsed.dir = value().into(),
             "--json" => parsed.json = Some(value().into()),
             _ => {
-                eprintln!("usage: chek-bench [--items N] [--file-kb N] [--dir PATH] [--json PATH]");
+                eprintln!(
+                    "usage: chek-bench [--items N] [--series-size N] [--file-kb N] [--dir PATH] [--json PATH]"
+                );
                 process::exit(2);
             }
         }
@@ -67,9 +82,10 @@ fn args() -> Args {
 
 fn main() {
     let args = args();
-    let library_dir = args
-        .dir
-        .join(format!("library-{}-{}kb", args.items, args.file_kb));
+    let library_dir = args.dir.join(format!(
+        "library-{}-{}-{}kb",
+        args.items, args.series_size, args.file_kb
+    ));
     // A marker written last tells a finished library from a partial one.
     let marker = library_dir.join(".complete");
     let library_bytes = match fs::read_to_string(&marker) {
@@ -78,8 +94,13 @@ fn main() {
             eprintln!("writing {} files to {}", args.items, library_dir.display());
             let _ = fs::remove_dir_all(&library_dir);
             fs::create_dir_all(&library_dir).expect("the library folder");
-            let bytes = generate::library(&library_dir, args.items, args.file_kb * 1024)
-                .expect("the library's files");
+            let bytes = generate::library(
+                &library_dir,
+                args.items,
+                args.series_size,
+                args.file_kb * 1024,
+            )
+            .expect("the library's files");
             fs::write(&marker, bytes.to_string()).expect("the marker");
             bytes
         }

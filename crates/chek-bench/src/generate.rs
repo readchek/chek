@@ -9,8 +9,6 @@ use std::path::Path;
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipWriter};
 
-/// Files per series folder.
-const SERIES_SIZE: usize = 25;
 const COVER_WIDTH: usize = 800;
 const COVER_HEIGHT: usize = 1200;
 
@@ -129,12 +127,18 @@ pub fn series_title(index: usize) -> String {
 
 /// Writes `items` files under `root` and returns how many bytes they take.
 /// Each comic and book carries `filler_bytes` of filler, standing in for the
-/// pages a scan hashes but never decodes.
-pub fn library(root: &Path, items: usize, filler_bytes: usize) -> io::Result<u64> {
+/// pages a scan hashes but never decodes. Each series folder holds
+/// `series_size` files.
+pub fn library(
+    root: &Path,
+    items: usize,
+    series_size: usize,
+    filler_bytes: usize,
+) -> io::Result<u64> {
     let mut bytes = 0;
     for index in 0..items {
-        let series = index / SERIES_SIZE;
-        let number = index % SERIES_SIZE + 1;
+        let series = index / series_size;
+        let number = index % series_size + 1;
         let title = series_title(series);
         let folder = root.join(&title);
         if number == 1 {
