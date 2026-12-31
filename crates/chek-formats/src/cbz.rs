@@ -15,7 +15,9 @@ const IMAGE_EXTENSIONS: [&str; 7] = ["jpg", "jpeg", "png", "webp", "gif", "avif"
 /// anything but deflate) are left out so every indexed page can be served
 /// from its offset.
 pub(crate) fn inspect(path: &Path) -> Result<(Vec<PageEntry>, Metadata), FormatError> {
-    let mut archive = zip::ZipArchive::new(BufReader::new(File::open(path)?))?;
+    let file = File::open(path)?;
+    let length = file.metadata()?.len();
+    let mut archive = zip::ZipArchive::new(BufReader::new(file))?;
     if archive.len() > MAX_ARCHIVE_ENTRIES {
         return Err(FormatError::TooManyEntries {
             limit: MAX_ARCHIVE_ENTRIES,
@@ -34,7 +36,8 @@ pub(crate) fn inspect(path: &Path) -> Result<(Vec<PageEntry>, Metadata), FormatE
             comic_info = Some(name.into_owned());
             continue;
         }
-        if entry.is_dir() || entry.encrypted() || !is_page(&name) {
+        // An empty entry is no image, whatever its name.
+        if entry.is_dir() || entry.encrypted() || entry.size() == 0 || !is_page(&name) {
             continue;
         }
         let compression = match entry.compression() {
@@ -45,6 +48,14 @@ pub(crate) fn inspect(path: &Path) -> Result<(Vec<PageEntry>, Metadata), FormatE
         let Some(data_offset) = entry.data_start() else {
             continue;
         };
+        // A damaged directory can point past the end of the file. Such a
+        // page could never be served, so it is left out like the others.
+        if data_offset
+            .checked_add(entry.compressed_size())
+            .is_none_or(|end| end > length)
+        {
+            continue;
+        }
         pages.push(PageEntry {
             name: name.into_owned(),
             data_offset,

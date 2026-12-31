@@ -372,6 +372,7 @@ dependencies = [
  "flate2",
  "libvips",
  "quick-xml",
+ "tempfile",
  "thiserror 2.0.27",
  "zip",
 ]
@@ -407,6 +408,7 @@ dependencies = [
  "chek-komga",
  "serde",
  "serde_json",
+ "tempfile",
  "thiserror 2.0.27",
  "tokio",
  "tracing",

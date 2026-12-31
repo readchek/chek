@@ -108,10 +108,12 @@ fn tally(
         Ok(()) => report.files_recorded += 1,
         // A catalog failure would fail every later book too.
         Err(BookError::Catalog(e)) => return Err(e.into()),
-        Err(BookError::Task(e)) => return Err(e.into()),
+        // A crash while handling one book, such as in an image decoder, is
+        // that book's failure. Anything else that ends a task ends the sync.
+        Err(BookError::Task(e)) if !e.is_panic() => return Err(e.into()),
         Err(e) => {
             warn!(book = %id, error = %e, "skipping Komga book");
-            report.files_failed += 1;
+            report.fail(format!("Komga book {id}"), e);
         }
     }
     Ok(())
@@ -329,6 +331,23 @@ fn is_date(s: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+
+    #[tokio::test]
+    async fn a_crash_on_one_book_is_that_books_failure() {
+        let crashed = tokio::task::spawn_blocking(|| panic!("decoder bug"))
+            .await
+            .unwrap_err();
+        let mut report = ScanReport::default();
+        super::tally(
+            &mut report,
+            (String::from("b1"), Err(super::BookError::Task(crashed))),
+        )
+        .expect("the sync goes on");
+        assert_eq!(report.files_recorded, 0);
+        assert_eq!(report.failures.len(), 1);
+        assert!(report.failures[0].path.starts_with("Komga book"));
+    }
+
     use super::*;
 
     #[test]

@@ -28,6 +28,7 @@ pub(crate) fn is_7z(magic: &[u8]) -> bool {
 
 /// Lists the archive's images in reading order and reads its `ComicInfo.xml`.
 pub(crate) fn inspect(path: &Path) -> Result<(Vec<PageEntry>, Metadata), FormatError> {
+    check_names(path)?;
     // libarchive reports each header to the filter, which keeps the names and
     // lets only `ComicInfo.xml` through to be decompressed.
     let listed = Rc::new(RefCell::new(Vec::new()));
@@ -44,13 +45,19 @@ pub(crate) fn inspect(path: &Path) -> Result<(Vec<PageEntry>, Metadata), FormatE
         })
         .build()?;
 
+    // Only the first ComicInfo.xml counts. A second one's bytes must not run
+    // on from the first's.
     let mut comic_info: Option<Vec<u8>> = None;
+    let mut matches = 0usize;
     for content in entries {
         match content {
-            ArchiveContents::StartOfEntry(..) if comic_info.is_none() => {
-                comic_info = Some(Vec::new());
+            ArchiveContents::StartOfEntry(..) => {
+                matches += 1;
+                if matches == 1 {
+                    comic_info = Some(Vec::new());
+                }
             }
-            ArchiveContents::DataChunk(chunk) => {
+            ArchiveContents::DataChunk(chunk) if matches == 1 => {
                 if let Some(xml) = &mut comic_info
                     && xml.len() + chunk.len() <= MAX_XML_BYTES as usize
                 {
@@ -70,7 +77,7 @@ pub(crate) fn inspect(path: &Path) -> Result<(Vec<PageEntry>, Metadata), FormatE
     }
     let mut pages: Vec<PageEntry> = listed
         .into_iter()
-        .filter(|(name, _)| is_page(name))
+        .filter(|(name, size)| *size > 0 && is_page(name))
         .map(|(name, size)| PageEntry {
             name,
             data_offset: 0,
@@ -88,6 +95,9 @@ pub(crate) fn inspect(path: &Path) -> Result<(Vec<PageEntry>, Metadata), FormatE
 
 /// Reads one entry by name, walking the archive up to it.
 pub(crate) fn read_entry(path: &Path, page: &PageEntry) -> Result<Vec<u8>, FormatError> {
+    // The server may have been restarted in another locale since the file
+    // was indexed, so the names are checked on every read.
+    check_names(path)?;
     let wanted = page.name.clone();
     let entries = ArchiveIteratorBuilder::new(File::open(path)?)
         .decoder(lossy)
@@ -115,6 +125,39 @@ pub(crate) fn read_entry(path: &Path, page: &PageEntry) -> Result<Vec<u8>, Forma
         Some(bytes) if bytes.len() as u64 == page.size => Ok(bytes),
         _ => Err(FormatError::Truncated),
     }
+}
+
+/// Walks the archive's headers once through the wrapper's checked path.
+/// libarchive converts entry names through the process's locale; in one that
+/// isn't UTF-8, such as the "C" locale of a bare container, it has no name to
+/// give for an entry with letters outside ASCII. In any locale it has none
+/// for a name that isn't Unicode at all. The iterator used to read the
+/// archive would crash the process on that, so the name is caught here first
+/// and the file fails with what to do.
+fn check_names(path: &Path) -> Result<(), FormatError> {
+    match compress_tools::list_archive_files_with_encoding(File::open(path)?, lossy) {
+        Ok(_) => Ok(()),
+        Err(e) if e.to_string().contains("unreadable filename") => {
+            Err(FormatError::Invalid(if locale_is_utf8() {
+                "an entry's name isn't valid Unicode, so the archive can't be read; pack it again"
+            } else {
+                "an entry's name can't be read in the server's locale; start the server with LC_ALL=C.UTF-8"
+            }))
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Whether the environment asks for a UTF-8 locale, read the way the C
+/// library does: the first of these variables that is set decides.
+fn locale_is_utf8() -> bool {
+    ["LC_ALL", "LC_CTYPE", "LANG"]
+        .into_iter()
+        .find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()))
+        .is_some_and(|value| {
+            let value = value.to_ascii_lowercase();
+            value.contains("utf-8") || value.contains("utf8")
+        })
 }
 
 /// Entry names that aren't UTF-8 are kept readable rather than failing the

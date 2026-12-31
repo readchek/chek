@@ -146,10 +146,12 @@ fn tally(
         Ok(()) => report.files_recorded += 1,
         // A catalog failure would fail every later chapter too.
         Err(ChapterError::Catalog(e)) => return Err(e.into()),
-        Err(ChapterError::Task(e)) => return Err(e.into()),
+        // A crash while handling one chapter, such as in an image decoder, is
+        // that chapter's failure. Anything else that ends a task ends the sync.
+        Err(ChapterError::Task(e)) if !e.is_panic() => return Err(e.into()),
         Err(e) => {
             warn!(chapter = id, error = %e, "skipping Kavita chapter");
-            report.files_failed += 1;
+            report.fail(format!("Kavita chapter {id}"), e);
         }
     }
     Ok(())
@@ -390,6 +392,20 @@ fn text(value: &str, max: usize) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+
+    #[tokio::test]
+    async fn a_crash_on_one_chapter_is_that_chapters_failure() {
+        let crashed = tokio::task::spawn_blocking(|| panic!("decoder bug"))
+            .await
+            .unwrap_err();
+        let mut report = ScanReport::default();
+        super::tally(&mut report, (7, Err(super::ChapterError::Task(crashed))))
+            .expect("the sync goes on");
+        assert_eq!(report.files_recorded, 0);
+        assert_eq!(report.failures.len(), 1);
+        assert!(report.failures[0].path.starts_with("Kavita chapter"));
+    }
+
     use super::*;
 
     fn chapter(number: &str, range: &str) -> Chapter {

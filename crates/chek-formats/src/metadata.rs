@@ -209,7 +209,10 @@ pub(crate) fn epub_package(package: &[u8]) -> Metadata {
     let mut creators: Vec<Creator> = Vec::new();
     // `<meta refines="#id" property="...">` values, which EPUB 3 uses for
     // roles and series positions.
-    let mut refinements: Vec<(String, String, String)> = Vec::new();
+    // Keyed, since a package can hold tens of thousands of each and every
+    // creator looks its role up here.
+    let mut refinements: std::collections::HashMap<(String, String), String> =
+        std::collections::HashMap::new();
     let mut collections: Vec<(Option<String>, String)> = Vec::new();
     let mut calibre_index = None;
     let mut calibre_series = None;
@@ -281,11 +284,12 @@ pub(crate) fn epub_package(package: &[u8]) -> Metadata {
             (false, "meta") => {
                 let property = attribute(&e, "property").unwrap_or_default();
                 match attribute(&e, "refines") {
-                    Some(target) => refinements.push((
-                        target.trim_start_matches('#').to_owned(),
-                        property,
-                        text.trim().to_owned(),
-                    )),
+                    Some(target) => {
+                        // The first value for a target and property wins.
+                        refinements
+                            .entry((target.trim_start_matches('#').to_owned(), property))
+                            .or_insert_with(|| text.trim().to_owned());
+                    }
                     None if property == "belongs-to-collection" => {
                         collections.push((attribute(&e, "id"), text));
                     }
@@ -298,9 +302,8 @@ pub(crate) fn epub_package(package: &[u8]) -> Metadata {
 
     let refined = |id: &str, property: &str| {
         refinements
-            .iter()
-            .find(|(target, p, _)| target == id && p == property)
-            .map(|(_, _, value)| value.clone())
+            .get(&(id.to_owned(), property.to_owned()))
+            .cloned()
     };
     for creator in creators {
         let code = creator

@@ -120,14 +120,149 @@ async fn uploads_land_inside_the_library_folder() {
         .unwrap();
     assert_eq!(response.bytes().await.unwrap().as_ref(), RED_PNG);
 
-    // Nothing is ever replaced through an upload.
+    // Sending the same file again, as a client retrying does, is answered
+    // with the publication it already made.
     let response = file("Series/one.cbz")
         .bearer_auth(&admin)
         .body(book.clone())
         .send()
         .await
         .unwrap();
-    assert_error(response, StatusCode::CONFLICT, "file_exists").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body(response).await["id"], id);
+
+    // Nothing is ever replaced through an upload: not by a file of another
+    // size, refused before its body is read, nor by one of the same size.
+    let other = cbz(&[("01.png", &RED_PNG), ("02.png", &BLUE_PNG)]);
+    let mut same_size = book.clone();
+    let middle = same_size.len() / 2;
+    same_size[middle] ^= 1;
+    for replacement in [other, same_size] {
+        let response = file("Series/one.cbz")
+            .bearer_auth(&admin)
+            .body(replacement)
+            .send()
+            .await
+            .unwrap();
+        assert_error(response, StatusCode::CONFLICT, "file_exists").await;
+    }
+    assert_eq!(std::fs::read(folder.join("Series/one.cbz")).unwrap(), book);
+
+    // A folder or a link at the path is never replaced or written through,
+    // whether or not the request says how long its body is.
+    std::fs::create_dir(folder.join("Series/folder.cbz")).unwrap();
+    let outside = server.data.path().join("outside.cbz");
+    std::fs::write(&outside, &book).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, folder.join("Series/link.cbz")).unwrap();
+    #[cfg(not(unix))]
+    std::fs::create_dir(folder.join("Series/link.cbz")).unwrap();
+    for path in ["Series/folder.cbz", "Series/link.cbz"] {
+        let response = file(path)
+            .bearer_auth(&admin)
+            .body(book.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_error(response, StatusCode::CONFLICT, "file_exists").await;
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let address = server.url("").trim_start_matches("http://").to_owned();
+        let mut socket = tokio::net::TcpStream::connect(&address).await.unwrap();
+        let head = format!(
+            "PUT /api/v1/libraries/{library}/files/{path} HTTP/1.1\r\n\
+             Host: {address}\r\nAuthorization: Bearer {admin}\r\n\
+             Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+             {:x}\r\n",
+            book.len()
+        );
+        socket.write_all(head.as_bytes()).await.unwrap();
+        socket.write_all(&book).await.unwrap();
+        socket.write_all(b"\r\n0\r\n\r\n").await.unwrap();
+        let mut answer = Vec::new();
+        socket.read_to_end(&mut answer).await.unwrap();
+        let answer = String::from_utf8_lossy(&answer);
+        assert!(answer.starts_with("HTTP/1.1 409"), "{path}: {answer}");
+        assert!(answer.contains("file_exists"), "{path}: {answer}");
+    }
+    assert_eq!(std::fs::read(&outside).unwrap(), book);
+    std::fs::remove_dir(folder.join("Series/folder.cbz")).unwrap();
+    std::fs::remove_file(folder.join("Series/link.cbz"))
+        .or_else(|_| std::fs::remove_dir(folder.join("Series/link.cbz")))
+        .unwrap();
+
+    // A link to a folder outside the library is refused before any folder
+    // is made beyond it.
+    #[cfg(unix)]
+    {
+        let elsewhere = server.data.path().join("elsewhere");
+        std::fs::create_dir(&elsewhere).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, folder.join("Series/out")).unwrap();
+        let response = file("Series/out/made/deeper/one.cbz")
+            .bearer_auth(&admin)
+            .body(book.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_error(response, StatusCode::BAD_REQUEST, "bad_request").await;
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 0);
+        std::fs::remove_file(folder.join("Series/out")).unwrap();
+    }
+
+    // A book that can't be opened is answered like a broken comic, not
+    // recorded as a book: a ZIP's first bytes and then noise, named .epub.
+    let mut broken = b"PK\x03\x04".to_vec();
+    broken.extend((0u32..4096).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8));
+    let response = file("Series/broken.epub")
+        .bearer_auth(&admin)
+        .body(broken)
+        .send()
+        .await
+        .unwrap();
+    assert_error(
+        response,
+        StatusCode::UNPROCESSABLE_ENTITY,
+        "unreadable_file",
+    )
+    .await;
+    assert_eq!(server.publications(&admin, library).await.len(), 1);
+    // The file itself is kept, as the answer says.
+    std::fs::remove_file(folder.join("Series/broken.epub")).unwrap();
+
+    // An upload whose connection drops partway leaves nothing behind, and
+    // the same path can be uploaded afterwards.
+    {
+        use tokio::io::AsyncWriteExt;
+        let address = server.url("").trim_start_matches("http://").to_owned();
+        let mut socket = tokio::net::TcpStream::connect(&address).await.unwrap();
+        let head = format!(
+            "PUT /api/v1/libraries/{library}/files/Series/cut.cbz HTTP/1.1\r\n\
+             Host: {address}\r\nAuthorization: Bearer {admin}\r\n\
+             Content-Length: {}\r\n\r\n",
+            book.len()
+        );
+        socket.write_all(head.as_bytes()).await.unwrap();
+        socket.write_all(&book[..book.len() / 2]).await.unwrap();
+        socket.flush().await.unwrap();
+        drop(socket);
+    }
+    let names = || {
+        let mut names: Vec<_> = std::fs::read_dir(folder.join("Series"))
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    };
+    server.wait_until(|| async { names() == ["one.cbz"] }).await;
+    let response = file("Series/cut.cbz")
+        .bearer_auth(&admin)
+        .body(book.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::CREATED);
+    std::fs::remove_file(folder.join("Series/cut.cbz")).unwrap();
 
     // A body that isn't the format its name claims leaves nothing behind.
     let response = file("Series/two.cbz")
