@@ -1,0 +1,58 @@
+name: End to end
+
+# Runs e2e/: the real server with the web app the image bundles, in the
+# runner's own Chrome. It has a workflow of its own so that changing it doesn't
+# rebuild the images, which any change to ci.yml does.
+on:
+  pull_request:
+    paths-ignore: ["docs/**", "extensions/**", "mcp/**", "**.md"]
+  push:
+    branches: [main]
+    paths-ignore: ["docs/**", "extensions/**", "mcp/**", "**.md"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: 0
+
+jobs:
+  e2e:
+    name: End to end
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.97
+      # Only main saves, since every pull request can read main's cache and
+      # GitHub drops the oldest ones past its limit for a repository.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: awalsh128/cache-apt-pkgs-action@v2
+        with:
+          packages: libvips-dev libarchive-dev
+          version: 1
+      - uses: oven-sh/setup-bun@v2
+      - run: cargo build --locked -p chek-server
+      # Built once for each commit the Dockerfile names.
+      - name: Find the web app's commit
+        id: web
+        run: sed -n 's/^ARG CHEK_WEB_REF=/ref=/p' Dockerfile >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v6
+        with:
+          path: e2e/.web/*/web/dist-server
+          key: e2e-web-${{ steps.web.outputs.ref }}
+      - run: bun install --frozen-lockfile
+        working-directory: e2e
+      - run: bun run web
+        working-directory: e2e
+      - run: bun run typecheck
+        working-directory: e2e
+      - run: bun run test
+        working-directory: e2e

@@ -70,7 +70,11 @@ impl Jar {
             }
             let url = Url::parse(&format!("https://{host}/")).map_err(|e| e.to_string())?;
             let header = cookie.header()?;
-            self.set(&url, [header.as_str()])?;
+            // One refused cookie is dropped, as a browser would, rather than
+            // losing the rest of what the browser did.
+            if let Err(error) = self.set(&url, [header.as_str()]) {
+                warn!(extension = self.extension_id, %error, "dropped a cookie from the browser");
+            }
         }
         let mut cookies = self.lock();
         let current = Self::snapshot(&cookies);

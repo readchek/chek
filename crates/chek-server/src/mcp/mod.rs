@@ -33,6 +33,8 @@ use crate::auth::CurrentUser;
 const MODERN_VERSIONS: &[&str] = &["2026-07-28"];
 /// Versions that open with `initialize`, newest first.
 const LEGACY_VERSIONS: &[&str] = &["2025-11-25", "2025-06-18", "2025-03-26"];
+/// The most messages one request may carry.
+const MAX_BATCH: usize = 50;
 
 const UNSUPPORTED_VERSION: i64 = -32022;
 const METHOD_NOT_FOUND: i64 = -32601;
@@ -83,11 +85,8 @@ async fn download(State(mcp): State<Arc<Mcp>>, Path(key): Path<String>) -> Respo
                 ),
                 (
                     header::CONTENT_DISPOSITION,
-                    HeaderValue::from_str(&format!(
-                        "attachment; filename=\"{}\"",
-                        file.name.replace('"', "")
-                    ))
-                    .unwrap_or(HeaderValue::from_static("attachment")),
+                    HeaderValue::from_str(&crate::api::content_disposition(&file.name))
+                        .unwrap_or(HeaderValue::from_static("attachment")),
                 ),
                 (
                     header::CACHE_CONTROL,
@@ -191,21 +190,47 @@ async fn handle(State(mcp): State<Arc<Mcp>>, request: Request) -> Response {
             );
         }
     };
-    // Notifications and the client's answers need no reply.
-    let Some(id) = message.get("id").cloned() else {
-        return StatusCode::ACCEPTED.into_response();
-    };
-    let Some(method) = message.get("method").and_then(Value::as_str) else {
-        return StatusCode::ACCEPTED.into_response();
-    };
-    let params = message.get("params").cloned().unwrap_or_else(|| json!({}));
     // The token was checked above; tool calls pass it on to the API.
     drop(user);
     let call = Call {
         mcp: &mcp,
         headers: &parts.headers,
     };
-    json_response(StatusCode::OK, &answer(&call, &id, method, &params).await)
+    let reply = match message {
+        // Version 2025-03-26 lets a client send several messages at once.
+        Value::Array(messages) => {
+            if messages.is_empty() || messages.len() > MAX_BATCH {
+                return json_response(
+                    StatusCode::BAD_REQUEST,
+                    &rpc_error(
+                        &Value::Null,
+                        INVALID_REQUEST,
+                        &format!("a batch holds 1 to {MAX_BATCH} messages"),
+                        None,
+                    ),
+                );
+            }
+            let mut replies = Vec::new();
+            for message in &messages {
+                replies.extend(reply(&call, message).await);
+            }
+            (!replies.is_empty()).then_some(Value::Array(replies))
+        }
+        message => reply(&call, &message).await,
+    };
+    match reply {
+        Some(reply) => json_response(StatusCode::OK, &reply),
+        None => StatusCode::ACCEPTED.into_response(),
+    }
+}
+
+/// The answer to one message, or `None` for notifications and the client's
+/// own answers, which need no reply.
+async fn reply(call: &Call<'_>, message: &Value) -> Option<Value> {
+    let id = message.get("id")?;
+    let method = message.get("method")?.as_str()?;
+    let params = message.get("params").cloned().unwrap_or_else(|| json!({}));
+    Some(answer(call, id, method, &params).await)
 }
 
 /// What a tool call needs from the request it came in on.
