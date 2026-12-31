@@ -78,7 +78,12 @@ impl CurrentUser {
 }
 
 fn is_demo(state: &AppState, user: &User) -> bool {
-    state.demo_users.contains(&user.name)
+    // Names are compared the way the catalog compares them, so a demo name
+    // set in another case still counts.
+    state
+        .demo_users
+        .iter()
+        .any(|name| name.eq_ignore_ascii_case(&user.name))
 }
 
 impl FromRequestParts<AppState> for CurrentUser {
@@ -716,10 +721,19 @@ async fn hash_password(password: String) -> Result<String, ApiError> {
 }
 
 async fn verify_password(password: String, hash: String) -> Result<bool, ApiError> {
+    // An account made by a sign-in provider has no password. Checking a
+    // hash that can't match costs the same as a real check, so the answer's
+    // timing doesn't tell those accounts apart.
+    let (hash, has_password) = if hash.is_empty() {
+        (dummy_hash().to_owned(), false)
+    } else {
+        (hash, true)
+    };
     tokio::task::spawn_blocking(move || {
         Argon2::default()
             .verify_password(password.as_bytes(), hash.as_str())
             .is_ok()
+            && has_password
     })
     .await
     .map_err(ApiError::internal)
