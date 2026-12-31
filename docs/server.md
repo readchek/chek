@@ -30,6 +30,7 @@ are in the planning doc; this page keeps the decisions next to the code.
 
 | Crate | Responsibility |
 | --- | --- |
+| `chek-bench` | Benchmark of scans and catalog queries on a synthetic library; see its [README](../crates/chek-bench/README.md) |
 | `chek-catalog` | Data model, SQLite migrations and queries |
 | `chek-cli` | The `chek` command, whose `chek ext` extension authors use to start a source, build a repository and deploy it |
 | `chek-formats` | Format detection, metadata, page indexes and covers for each format, and chapter export to PDF and CBZ |
@@ -637,10 +638,8 @@ their own repositories, and `chek ext build` builds them into a repository folde
   its SHA-256 digest, sites, languages and capabilities. Indexes are capped at 1 MiB and
   1,000 extensions.
 - Repositories without an owner are the admin's allow list, which everyone
-  sees. It starts with the official public catalog,
-  `https://extensions.chek.page/index.json`, which an admin can remove. The
-  server reads it when it first starts, so a new server has sites to add
-  straight away.
+  sees. It starts with the official repository,
+  `https://chek.page/extensions/index.json`, which an admin can remove.
 - The `allowAnyRepository` setting, off by default, lets other users add
   repositories of their own, which only they see. Turning it off again keeps
   those repositories but marks them unusable, so nothing is installed or run

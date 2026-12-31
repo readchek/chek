@@ -349,22 +349,27 @@ async fn run(
                 source,
             })?;
     }
-    let files = {
+    let (unchanged, changed) = {
         let root = root.clone();
-        tokio::task::spawn_blocking(move || list_candidates(&root)).await??
+        let catalog = catalog.clone();
+        tokio::task::spawn_blocking(move || {
+            let stamps = catalog.file_stamps(library_id)?;
+            list_candidates(&root, &stamps)
+        })
+        .await??
     };
 
     let mut report = ScanReport {
-        files_seen: files.len(),
+        files_seen: unchanged.len(),
+        files_unchanged: unchanged.len(),
         ..ScanReport::default()
     };
-    let mut seen = HashSet::with_capacity(files.len());
+    let mut seen: HashSet<String> = unchanged.into_iter().collect();
     let permits = Arc::new(Semaphore::new(options.workers.max(1)));
     let covers_dir = Arc::new(options.covers_dir);
     let mut tasks = JoinSet::new();
 
-    for (path, relative_path, format) in files {
-        seen.insert(relative_path.clone());
+    for (path, relative_path) in changed {
         let permit = permits
             .clone()
             .acquire_owned()
@@ -375,24 +380,33 @@ async fn run(
         let covers_dir = covers_dir.clone();
         tasks.spawn_blocking(move || {
             let _permit = permit;
+            // The file's bytes have to match what its extension claims.
+            let format = match chek_formats::detect(&path) {
+                Ok(Some(format)) => format,
+                Ok(None) => return None,
+                Err(e) => {
+                    warn!(path = %path.display(), error = %e, "skipping file");
+                    return None;
+                }
+            };
             let outcome = scan_file(
                 &catalog,
                 library_id,
                 &root,
                 &covers_dir,
                 &path,
-                relative_path,
+                relative_path.clone(),
                 format,
             );
-            (path, outcome)
+            Some((path, relative_path, outcome))
         });
         // Drain finished tasks as we go so results don't pile up.
         while let Some(done) = tasks.try_join_next() {
-            tally(&mut report, done?)?;
+            tally(&mut report, &mut seen, done?)?;
         }
     }
     while let Some(done) = tasks.join_next().await {
-        tally(&mut report, done?)?;
+        tally(&mut report, &mut seen, done?)?;
     }
 
     tokio::task::spawn_blocking(move || catalog.set_availability(library_id, &seen)).await??;
@@ -414,10 +428,18 @@ pub enum FileError {
     Catalog(#[from] CatalogError),
 }
 
+/// Counts a file a worker finished. `None` is a file that turned out not to
+/// be a publication, which the scan doesn't count as seen.
 fn tally(
     report: &mut ScanReport,
-    (path, outcome): (PathBuf, Result<FileOutcome, FileError>),
+    seen: &mut HashSet<String>,
+    done: Option<(PathBuf, String, Result<FileOutcome, FileError>)>,
 ) -> Result<(), ScanError> {
+    let Some((path, relative_path, outcome)) = done else {
+        return Ok(());
+    };
+    report.files_seen += 1;
+    seen.insert(relative_path);
     match outcome {
         Ok(FileOutcome::Recorded) => report.files_recorded += 1,
         Ok(FileOutcome::Unchanged) => report.files_unchanged += 1,
@@ -431,16 +453,28 @@ fn tally(
     Ok(())
 }
 
-/// Walks the folder and returns each supported file with its path relative to
-/// the root. Hidden files and folders are skipped, and symlinks are not
-/// followed so a library can't reach outside its folder.
-fn list_candidates(root: &Path) -> Result<Vec<(PathBuf, String, Format)>, ScanError> {
+/// The relative paths of files that are unchanged since they were recorded.
+type Unchanged = Vec<String>;
+/// Files to read, with their paths relative to the root.
+type Changed = Vec<(PathBuf, String)>;
+
+/// Walks the folder and sorts each file with a supported extension into
+/// unchanged, when its size and modification time are the ones in `stamps`,
+/// or changed. An unchanged file is never opened, so rescanning a library
+/// where nothing changed only lists its folders. Hidden files and folders
+/// are skipped, and symlinks are not followed so a library can't reach
+/// outside its folder.
+fn list_candidates(
+    root: &Path,
+    stamps: &HashMap<String, FileStamp>,
+) -> Result<(Unchanged, Changed), ScanError> {
     fs::read_dir(root).map_err(|source| ScanError::Root {
         path: root.to_owned(),
         source,
     })?;
 
-    let mut files = Vec::new();
+    let mut unchanged = Vec::new();
+    let mut changed = Vec::new();
     let walker = walkdir::WalkDir::new(root)
         .follow_links(false)
         .into_iter()
@@ -457,17 +491,25 @@ fn list_candidates(root: &Path) -> Result<Vec<(PathBuf, String, Format)>, ScanEr
             continue;
         }
         let path = entry.into_path();
+        let supported = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| Format::from_extension(e).is_some());
+        if !supported {
+            continue;
+        }
         let Some(relative_path) = relative(root, &path) else {
             warn!(path = %path.display(), "skipping path that isn't valid UTF-8");
             continue;
         };
-        match chek_formats::detect(&path) {
-            Ok(Some(format)) => files.push((path, relative_path, format)),
-            Ok(None) => {}
-            Err(e) => warn!(path = %path.display(), error = %e, "skipping file"),
+        match stamps.get(&relative_path) {
+            Some(recorded) if file_stamp(&path).is_ok_and(|stamp| stamp == *recorded) => {
+                unchanged.push(relative_path);
+            }
+            _ => changed.push((path, relative_path)),
         }
     }
-    Ok(files)
+    Ok((unchanged, changed))
 }
 
 fn relative(root: &Path, path: &Path) -> Option<String> {

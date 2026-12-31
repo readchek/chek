@@ -105,7 +105,7 @@ the server:
 apt install libvips-dev libarchive-dev   # Debian or Ubuntu
 brew install vips libarchive             # macOS
 
-CHEK_DATA_DIR="$PWD/data" cargo run --bin chek-server
+cargo run --bin chek-server
 ```
 
 ### First steps
