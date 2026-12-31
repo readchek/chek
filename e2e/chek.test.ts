@@ -10,7 +10,7 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type Browser, type Page, chromium } from "playwright-core";
-import { READABLE, writeLibrary } from "./files.ts";
+import { GRAYS, READABLE, writeLibrary } from "./files.ts";
 import {
 	type Server,
 	type Session,
@@ -67,20 +67,27 @@ async function signIn(page: Page, { name, password }: { name: string; password: 
 	await page.getByRole("heading", { name: "Reading Now" }).waitFor();
 }
 
-/** Waits until the comic reader shows `number`, with its picture drawn. */
+/** Waits until the comic reader is on `number`, with that page's own picture drawn. */
 async function comicPage(page: Page, number: number) {
 	await page.getByText(`Page ${number} of 5`, { exact: true }).first().waitFor({ state: "attached" });
-	await page.waitForFunction(() =>
-		[...document.querySelectorAll("img")].some(
-			(image) => image.naturalWidth === 200 && image.getBoundingClientRect().width > 100,
-		),
+	await page.waitForFunction(
+		(gray) =>
+			[...document.querySelectorAll("img")].some((image) => {
+				const box = image.getBoundingClientRect();
+				const middle = box.x + box.width / 2;
+				if (!image.naturalWidth || box.width < 100 || middle < 0 || middle > innerWidth) return false;
+				const canvas = new OffscreenCanvas(1, 1).getContext("2d")!;
+				canvas.drawImage(image, 0, 0, 1, 1);
+				return Math.abs(canvas.getImageData(0, 0, 1, 1).data[0]! - gray) < 5;
+			}),
+		GRAYS[number - 1]!,
 	);
 }
 
-/** Waits until the book reader is on `place`, such as "Crossing 2 · Page 2", with its text drawn. */
-async function bookPage(page: Page, chapter: string, number: number) {
+/** Waits until the book reader is in `chapter`, on its page `number` if given, with its text drawn. */
+async function bookPage(page: Page, chapter: string, number?: number) {
 	await page
-		.getByText(new RegExp(`^${chapter} · Page ${number} of \\d+$`))
+		.getByText(new RegExp(`^${chapter} · Page ${number ?? "\\d+"} of \\d+$`))
 		.first()
 		.waitFor({ state: "attached" });
 	await until(`the text of ${chapter}`, async () => {
@@ -197,6 +204,11 @@ test("a server upgraded from 0.6.0 keeps its accounts, books and places", async 
 		{ token: theo.token },
 	);
 	expect(annotations.items.map((item) => item.note)).toEqual([kept.note]);
+
+	const reading = await device();
+	await signIn(reading, kept.reader);
+	await reading.getByRole("link", { name: /The Long Ferry/ }).first().click();
+	await bookPage(reading, "Crossing 2");
 
 	const page = await device();
 	await signIn(page, kept.admin);

@@ -9,10 +9,13 @@ import { strToU8, zipSync } from "fflate";
 /** How many books and comics `writeLibrary` makes that Chek can read. */
 export const READABLE = 2;
 
+/** The shade of each of the comic's pages, so a check can tell which one is drawn. */
+export const GRAYS = [40, 80, 120, 160, 200];
+
 /** Writes the library into `folder`. */
 export async function writeLibrary(folder: string) {
 	const comic = zipSync(
-		Object.fromEntries([40, 80, 120, 160, 200].map((gray, i) => [`${i + 1}.png`, png(gray)])),
+		Object.fromEntries(GRAYS.map((gray, i) => [`${i + 1}.png`, png(gray)])),
 	);
 	const files: Record<string, Uint8Array | string> = {
 		"Harbor Lights/Harbor Lights 01.cbz": comic,
