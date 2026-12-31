@@ -42,7 +42,21 @@ export async function readConfig(env: Record<string, string | undefined> = proce
 
 /** A name that's safe to save a file as, with no folders in it. */
 export function safeName(name: string): string {
-	return name.replace(/[/\\?%*:|"<>\x00-\x1f]+/g, " ").trim().slice(0, 120) || "chek-export";
+	const plain = name.replace(/[/\\?%*:|"<>\x00-\x1f]+/g, " ").trim();
+	return plain === "" || plain === "." || plain === ".." ? "chek-export" : shortened(plain);
+}
+
+/** File systems refuse names over 255 bytes, so a long one loses its end but keeps its extension. */
+function shortened(name: string): string {
+	const extension = /\.[A-Za-z0-9]{1,8}$/.exec(name)?.[0] ?? "";
+	let stem = "";
+	let bytes = extension.length;
+	for (const letter of name.slice(0, name.length - extension.length)) {
+		bytes += Buffer.byteLength(letter);
+		if (bytes > 200) break;
+		stem += letter;
+	}
+	return stem.trimEnd() + extension;
 }
 
 /**

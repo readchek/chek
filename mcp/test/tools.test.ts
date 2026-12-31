@@ -6,7 +6,7 @@ import { mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { unzipSync } from "fflate";
-import { ChekClient } from "../src/client.ts";
+import { ChekClient, safeName } from "../src/client.ts";
 import { getPrompt, listPrompts } from "../src/prompts.ts";
 import { callTool, listTools, type ToolResult } from "../src/tools.ts";
 
@@ -194,6 +194,13 @@ test("getOverview fails once, not in every part, when nobody is signed in", asyn
 test("a downloaded file keeps the letters outside ASCII in its name", async () => {
 	const result = await call("getPublicationFile", { publicationId: 3 });
 	expect(textOf(result)).toContain("Café.epub");
+});
+
+test("safeName leaves a name any folder can hold", () => {
+	expect(safeName("\x01..")).toBe("chek-export");
+	const long = safeName(`${"転".repeat(100)}.epub`);
+	expect(long).toEndWith("転.epub");
+	expect(Buffer.byteLength(long)).toBeLessThanOrEqual(255);
 });
 
 test("exportChapter writes every page into one CBZ", async () => {
