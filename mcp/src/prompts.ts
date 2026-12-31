@@ -31,7 +31,9 @@ export function getPrompt(
 	for (const argument of prompt.arguments) {
 		const value = args[argument.name]?.trim() || defaults[argument.name];
 		if (!value) throw invalid(`The ${name} prompt needs ${argument.name}: ${argument.description}`);
-		text = text.replaceAll(`{{${argument.name}}}`, value);
+		if (argument.name === "format" && value !== "pdf" && value !== "cbz") throw invalid("format must be pdf or cbz.");
+		// A function, so "$" in a title isn't read as a replacement pattern.
+		text = text.replaceAll(`{{${argument.name}}}`, () => value);
 	}
 	return { description: prompt.description, messages: [{ role: "user", content: { type: "text", text } }] };
 }

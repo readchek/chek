@@ -465,6 +465,8 @@ async fn mistaken_arguments_are_refused_before_the_api_is_called() {
         json!({ "publicationId": "1", "format": "docx" }),
         json!({ "publicationId": "../1" }),
         json!({ "publicationID": "1" }),
+        json!({ "publicationId": 1, "title": 5 }),
+        json!({ "extensionId": { "a": 1 }, "chapterId": ["x"] }),
         json!({}),
     ] {
         let export = tool(&server, &admin, "exportChapter", arguments.clone()).await;

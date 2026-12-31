@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { checkArguments } from "./arguments.ts";
 import type { Answer, ChekClient } from "./client.ts";
-import { closest, invalid, ToolFailure, type ToolError } from "./errors.ts";
+import { closest, hintFor, invalid, ToolFailure, type ToolError } from "./errors.ts";
 import { exportChapter, type ExportRequest } from "./export.ts";
 import { overview } from "./overview.ts";
 import { extensionFor, sniffImage } from "./images.ts";
@@ -370,7 +370,10 @@ export async function callTool(
 				});
 		}
 	} catch (error) {
-		if (error instanceof ToolFailure) return failure(error.detail);
+		if (error instanceof ToolFailure) {
+			// Calls a tool makes on its own, such as an export's, carry no operation to hint from.
+			return failure({ ...error.detail, hint: error.detail.hint ?? hintFor(error.detail.code) });
+		}
 		return failure({ code: "failed", message: error instanceof Error ? error.message : String(error) });
 	}
 }

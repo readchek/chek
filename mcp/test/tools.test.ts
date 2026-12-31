@@ -182,7 +182,7 @@ test("exportChapter writes every page into one CBZ", async () => {
 });
 
 test("exportChapter refuses arguments it would otherwise guess at", async () => {
-	for (const args of [{ publicationId: 3, format: "docx" }, {}, { publicationId: "../3" }, { publicationId: 3, chapterId: "c1" }, { publicationID: 3 }]) {
+	for (const args of [{ publicationId: 3, format: "docx" }, {}, { publicationId: "../3" }, { publicationId: 3, chapterId: "c1" }, { publicationID: 3 }, { publicationId: ["3"] }, { extensionId: "..", chapterId: "c1" }, { publicationId: 3, title: 5 }]) {
 		const result = await callTool(client, "exportChapter", args);
 		expect(result.structuredContent?.error.code).toBe("invalid_arguments");
 	}
@@ -204,6 +204,8 @@ test("prompts fill in their arguments and refuse without them", () => {
 	expect(listPrompts().map((prompt) => prompt.name)).toEqual(["reading-now", "find", "export-chapter", "server-checkup"]);
 	const text = getPrompt("export-chapter", { title: "Dune 1" }).messages[0]?.content.text;
 	expect(text).toContain('"Dune 1" as one pdf file');
+	expect(getPrompt("find", { title: "Ca$$h $& $' off" }).messages[0]?.content.text).toContain("\"Ca$$h $& $' off\"");
+	expect(() => getPrompt("export-chapter", { title: "Dune", format: "exe" })).toThrow("pdf or cbz");
 	expect(() => getPrompt("find", {})).toThrow("needs title");
 	expect(() => getPrompt("nope")).toThrow("no prompt named nope");
 });

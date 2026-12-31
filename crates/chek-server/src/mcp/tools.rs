@@ -272,7 +272,9 @@ impl Client {
             .get(header::CONTENT_DISPOSITION)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.split("filename=").nth(1))
-            .map(|name| name.trim_matches('"').to_owned());
+            // A `filename*=` for other alphabets may follow the plain name.
+            .and_then(|name| name.split(';').next())
+            .map(|name| name.trim().trim_matches('"').to_owned());
         Ok(Answer {
             status,
             media_type,
@@ -688,6 +690,12 @@ async fn export(call: &Call<'_>, arguments: &Value) -> Result<Value, Failure> {
     }
     if format != "pdf" && format != "cbz" {
         problems.push("format must be pdf or cbz".to_owned());
+    }
+    for key in ["extensionId", "chapterId", "title"] {
+        let text = arguments.get(key).filter(|v| !v.is_null());
+        if text.is_some_and(|v| v.as_str().is_none_or(str::is_empty)) {
+            problems.push(format!("{key} must be text"));
+        }
     }
     let source = get("extensionId").is_some() || get("chapterId").is_some();
     match get("publicationId") {

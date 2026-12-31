@@ -52,6 +52,9 @@ pub fn get(name: &str, arguments: Option<&Value>) -> Result<Value, String> {
                 argument["description"].as_str().unwrap_or_default()
             ));
         };
+        if key == "format" && value != "pdf" && value != "cbz" {
+            return Err("format must be pdf or cbz".to_owned());
+        }
         text = text.replace(&format!("{{{{{key}}}}}"), value);
     }
     Ok(json!({

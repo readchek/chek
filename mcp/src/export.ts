@@ -79,8 +79,10 @@ function checkRequest(request: ExportRequest): void {
 	for (const name of ["extensionId", "chapterId", "title", "outputPath"] as const) {
 		if (!text(name)) problems.push(`${name} must be text`);
 	}
+	// "." and ".." would be folded into the address and reach another route.
+	if (request.extensionId === "." || request.extensionId === "..") problems.push('extensionId can\'t be "." or ".."');
 	const id = request.publicationId;
-	if (id !== undefined && !/^\d+$/.test(String(id))) problems.push("publicationId must be a publication's number");
+	if (id !== undefined && !((typeof id === "string" || typeof id === "number") && /^\d+$/.test(String(id)))) problems.push("publicationId must be a publication's number");
 	if (id === undefined && !(request.extensionId && request.chapterId)) {
 		problems.push("give publicationId, or extensionId and chapterId");
 	}
