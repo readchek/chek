@@ -32,8 +32,8 @@ chek ext deploy cloudflare    # a Worker that serves dist/ to whoever has the to
 ```
 
 The first deploy signs in to Cloudflare if needed, sets a random token and
-prints it once with the address. Add both in Chek under Sources, Add
-Repository. Deploying again publishes an update and keeps the token;
+prints it once with the address. Add both in the admin panel under Extensions,
+or in the app under Sites. Deploying again publishes an update and keeps the token;
 `--rotate-token` replaces it and `--public` serves without one. The Worker's
 files are in `.chek/cloudflare`.
 
