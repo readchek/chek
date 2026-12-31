@@ -57,6 +57,9 @@ async fn built_files_are_kept_and_the_frame_has_its_own_policy() {
         script.headers()["cache-control"],
         "public, max-age=31536000, immutable"
     );
+    let missing = server.get("/assets/index-old.js").send().await.unwrap();
+    assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    assert_eq!(missing.headers()["cache-control"], "no-cache");
 
     let frame = server.get("/reader-frame/frame.html").send().await.unwrap();
     let headers = frame.headers();

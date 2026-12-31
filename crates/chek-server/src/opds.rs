@@ -23,7 +23,7 @@ const AUTH_TYPE: &str = "application/opds-authentication+json";
 const AUTH_PATH: &str = "/opds/v2/auth";
 const PAGE_SIZE: u32 = 50;
 
-pub fn router() -> Router<AppState> {
+pub fn router(state: AppState) -> Router<AppState> {
     Router::new()
         .route("/opds/v2/catalog", get(catalog))
         .route("/opds/v2/libraries/{id}", get(library))
@@ -46,14 +46,14 @@ pub fn router() -> Router<AppState> {
         .route("/opds/v2/publications/{id}/file", get(api::get_file))
         .route("/opds/v2/publications/{id}/cover", get(api::get_cover))
         .route(AUTH_PATH, get(authentication))
-        .layer(middleware::from_fn(challenge))
+        .layer(middleware::from_fn_with_state(state, challenge))
 }
 
 /// Asks for credentials on a 401 in both ways reader apps understand: a
 /// Basic challenge, which KOReader follows, and an Authentication for OPDS
 /// document, without which Thorium rejects the catalog as unsupported.
-async fn challenge(request: Request, next: Next) -> Response {
-    let auth_url = auth_document_url(request.headers());
+async fn challenge(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    let auth_url = auth_document_url(&state, request.headers());
     let response = next.run(request).await;
     if response.status() != StatusCode::UNAUTHORIZED {
         return response;
@@ -79,8 +79,8 @@ async fn challenge(request: Request, next: Next) -> Response {
 
 /// The Authentication for OPDS document, served without credentials as the
 /// spec requires. Spec: <https://drafts.opds.io/authentication-for-opds-1.0>.
-async fn authentication(headers: HeaderMap) -> Response {
-    let url = auth_document_url(&headers);
+async fn authentication(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let url = auth_document_url(&state, &headers);
     document(AUTH_TYPE, auth_document(&url))
 }
 
@@ -95,24 +95,10 @@ fn auth_document(url: &str) -> Value {
     })
 }
 
-/// The document's absolute URL, which apps use as its id. Behind a proxy
-/// that terminates HTTPS, the scheme comes from `X-Forwarded-Proto`; it only
-/// names the document, so a client setting it gains nothing.
-fn auth_document_url(headers: &HeaderMap) -> String {
-    let host = headers.get(header::HOST).and_then(|h| h.to_str().ok());
-    let Some(host) = host else {
-        return AUTH_PATH.to_owned();
-    };
-    let scheme = match headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.split(',').next())
-        .map(str::trim)
-    {
-        Some("https") => "https",
-        _ => "http",
-    };
-    format!("{scheme}://{host}{AUTH_PATH}")
+/// The document's absolute URL, which apps use as its id and follow from
+/// the `Link` header.
+fn auth_document_url(state: &AppState, headers: &HeaderMap) -> String {
+    format!("{}{AUTH_PATH}", crate::oauth::base_url(state, headers))
 }
 
 async fn catalog(

@@ -2,8 +2,8 @@
 //! at its build, so a server on plain http, such as one at home, has a
 //! reading app and an admin panel at `/admin` without app.chek.page. Every
 //! address that isn't a file is one of the app's screens, so it gets the
-//! app's page. Addresses under `/api` and `/opds` never do: a missing
-//! endpoint is a 404, not the app.
+//! app's page. Addresses under `/api`, `/opds` and `/assets` never do: a
+//! missing endpoint or built file is a 404, not the app.
 
 use std::path::Path;
 
@@ -30,18 +30,19 @@ const FRAME_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'un
 pub fn router(dir: &Path) -> Router<AppState> {
     // The image keeps a brotli and a gzip copy beside each built file (see
     // the Dockerfile), so browsers download a fraction of the app's bytes.
-    let files = ServeDir::new(dir)
-        .precompressed_br()
-        .precompressed_gzip()
-        .fallback(
-            ServeFile::new(dir.join("index.html"))
-                .precompressed_br()
-                .precompressed_gzip(),
-        );
+    let files = |dir: &Path| ServeDir::new(dir).precompressed_br().precompressed_gzip();
+    let screens = files(dir).fallback(
+        ServeFile::new(dir.join("index.html"))
+            .precompressed_br()
+            .precompressed_gzip(),
+    );
     Router::new()
         .route("/api/{*rest}", axum::routing::any(missing))
         .route("/opds/{*rest}", axum::routing::any(missing))
-        .fallback_service(files)
+        // A tab from before an update can ask for a built file that's gone.
+        // Given the app's page instead, the browser could keep it as the file.
+        .nest_service("/assets", files(&dir.join("assets")))
+        .fallback_service(screens)
         .layer(axum::middleware::from_fn(headers))
 }
 
@@ -52,6 +53,7 @@ async fn missing(request: Request) -> ApiError {
 async fn headers(request: Request, next: Next) -> Response {
     let path = request.uri().path().to_owned();
     let mut response = next.run(request).await;
+    let found = !response.status().is_client_error();
     if path.starts_with("/api/") || path.starts_with("/opds/") {
         return response;
     }
@@ -63,7 +65,7 @@ async fn headers(request: Request, next: Next) -> Response {
     // change; everything else is fetched fresh to pick up a new build.
     headers.insert(
         header::CACHE_CONTROL,
-        HeaderValue::from_static(if path.starts_with("/assets/") && !html {
+        HeaderValue::from_static(if path.starts_with("/assets/") && found && !html {
             "public, max-age=31536000, immutable"
         } else {
             "no-cache"

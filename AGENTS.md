@@ -37,6 +37,11 @@ A server started this way has no web app. Build it in readchek/app's
 For `mcp/` (the `@readchek/mcp` package), run there:
 `bun install --frozen-lockfile && bun run typecheck && bun run build`.
 
+For `e2e/`, which opens the real server and its bundled web app in a browser,
+build `chek-server`, then run there:
+`bun install --frozen-lockfile && bun run web && bun run test`. It uses your
+Chrome, or the browser `CHROME_PATH` names.
+
 For extensions, `rustup target add wasm32-wasip2`, then see
 [extensions/README.md](extensions/README.md). `extensions/` is its own Cargo
 workspace, so root `cargo` commands skip it.
@@ -54,6 +59,7 @@ workspace, so root `cargo` commands skip it.
 | `crates/chek-cli` | The `chek` binary, whose `chek ext` extension authors use |
 | `extensions/` | The `chek-extension` SDK |
 | `mcp/` | MCP server and CLI, published to npm |
+| `e2e/` | The browser checks of a new user's first hour and of an upgrade from an older release |
 | `deploy/` | Docker Compose files for a normal server and the demo |
 
 [docs/server.md](docs/server.md) has the settled design and behaviour of every
