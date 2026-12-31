@@ -12,7 +12,9 @@
 //! token, so every rule the API enforces applies unchanged.
 
 mod downloads;
+mod failure;
 mod operations;
+mod prompts;
 mod tools;
 
 use std::sync::Arc;
@@ -38,10 +40,12 @@ const INVALID_PARAMS: i64 = -32602;
 const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
 
-const INSTRUCTIONS: &str = "Chek is a self-hosted server for books and comics. Find an API operation with \
-findOperations, read its arguments with describeOperation, and run it with callOperation. Good starting points: \
-searchPublications, listContinueReading, listInstalledExtensions, searchSource and listRemoteChapters. \
-Use exportChapter to make a PDF or CBZ of a whole chapter; it returns a download link.";
+const INSTRUCTIONS: &str = "Chek is a self-hosted server for books and comics. Start with getOverview, which \
+returns the libraries, what the person is reading and the installed extensions in one call. For anything else, \
+find an API operation with findOperations, read its arguments with describeOperation, and run it with \
+callOperation. Useful operations: searchPublications, listContinueReading, listInstalledExtensions, searchSource \
+and listRemoteChapters. Use exportChapter to make a PDF or CBZ of a whole chapter; it returns a download link. \
+A failed call has a code and a hint in structuredContent.error; follow the hint.";
 
 pub struct Mcp {
     app: AppState,
@@ -215,7 +219,7 @@ fn server_info() -> Value {
 }
 
 fn capabilities() -> Value {
-    json!({ "tools": { "listChanged": false } })
+    json!({ "tools": { "listChanged": false }, "prompts": { "listChanged": false } })
 }
 
 async fn answer(call: &Call<'_>, id: &Value, method: &str, params: &Value) -> Value {
@@ -274,6 +278,24 @@ async fn answer(call: &Call<'_>, id: &Value, method: &str, params: &Value) -> Va
                 result["cacheScope"] = json!("public");
             }
             result
+        }
+        "prompts/list" => {
+            let mut result = json!({ "prompts": prompts::list() });
+            if modern.is_some() {
+                result["ttlMs"] = json!(3_600_000);
+                result["cacheScope"] = json!("public");
+            }
+            result
+        }
+        "prompts/get" => {
+            let name = params
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            match prompts::get(name, params.get("arguments")) {
+                Ok(prompt) => prompt,
+                Err(message) => return rpc_error(id, INVALID_PARAMS, &message, None),
+            }
         }
         "tools/call" => {
             let Some(name) = params.get("name").and_then(Value::as_str) else {
