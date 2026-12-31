@@ -14,20 +14,27 @@ It ships as a Docker image (`ghcr.io/readchek/chek`) with the web app from
 
 ## Build, test, run
 
-Rust 1.97, plus `libvips-dev` and `libarchive-dev` (Debian or Ubuntu names).
+Use exactly Rust 1.97 (`rustup override set 1.97`): newer Clippy fails
+`-D warnings`. Also install `libvips-dev` and `libarchive-dev` (Debian or Ubuntu
+names).
 
 ```sh
 cargo fmt --all --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 bunx @redocly/cli@2.64.1 lint openapi.yaml
-cargo run --bin chek        # serves :8080, data in ./data, logs the setup token
+# Serves 127.0.0.1:8080 and logs the setup token.
+CHEK_DATA_DIR="$PWD/data" cargo run --bin chek-server
 ```
 
-Run the first four before pushing; CI runs the same. To run one test, pass its
-name: `cargo test --locked -p chek-server <name>`.
+Run the first four before pushing; CI runs them too. CI doesn't build or test
+`extensions/`. To run one test, pass its name:
+`cargo test --locked -p chek-server <name>`.
 
-A server started with `cargo run` has no web app. Build it in readchek/app's
+`CHEK_DATA_DIR` must be absolute: with the default `./data` the server exits
+while compiling extensions.
+
+A server started this way has no web app. Build it in readchek/app's
 `web/` with `bun run build:server` and set `CHEK_WEB_DIR` to its `dist-server/`.
 
 For `mcp/` (the `@readchek/mcp` package), run there:
@@ -46,8 +53,8 @@ workspace, so root `cargo` commands skip it.
 | `crates/chek-library` | Folder scanning, source syncing and scan jobs |
 | `crates/chek-komga`, `crates/chek-kavita` | Clients for those servers' APIs |
 | `crates/chek-sources` | WebAssembly extension host; contract in `wit/source.wit` |
-| `crates/chek-server` | The `chek` binary: HTTP, auth, OPDS, MCP, config |
-| `crates/chek-cli` | The `chek ext` command for extension authors |
+| `crates/chek-server` | The server, binary `chek-server` (`chek` in the image): HTTP, auth, OPDS, MCP, config |
+| `crates/chek-cli` | The `chek` binary, whose `chek ext` extension authors use |
 | `extensions/` | The `chek-extension` SDK |
 | `mcp/` | MCP server and CLI, published to npm |
 | `deploy/` | Docker Compose files for a normal server and the demo |
@@ -59,8 +66,8 @@ records why the main decisions were made.
 ## Invariants
 
 - `openapi.yaml` is the API contract. Change it in the same pull request as the
-  handlers in `crates/chek-server/src/api.rs`. Apps, the docs site and the MCP
-  tools are built from it.
+  handlers in `crates/chek-server/src/api.rs`. The docs site and MCP tools are
+  generated from it, and the apps' clients are written against it.
 - Ids are server-made and never derived from paths or titles. Missing files are
   marked unavailable, not deleted.
 - Migrations in `crates/chek-catalog/migrations` are applied by position and
@@ -83,7 +90,8 @@ records why the main decisions were made.
   `Dockerfile`. Web changes reach a server only when that commit is moved.
 - Debug builds keep line tables only for our crates. Run `cargo sweep` now and
   then rather than deleting `target/` wholesale.
-- Publishing: every push to `main` builds and pushes the `edge` image.
+- Publishing: every push to `main` builds and pushes the `edge` image. Never
+  push a tag: `x.y.z` publishes release images and `mcp-v*` publishes to npm.
   Releases go through the Release workflow only.
 
 ## Scope and conduct
@@ -92,12 +100,16 @@ records why the main decisions were made.
   repeated approval; ask when a missing decision changes scope, risk or
   correctness.
 - Research, planning and documentation requests don't authorize implementation.
+  Stop when asked and resume only when authorized.
+- Research proposals are starting points to validate, not implemented
+  capabilities. Check date-sensitive claims against current primary sources.
+- Delegate only when asked, or when applicable instructions call for it.
 - Stay in this repository unless the task spans others. Don't touch the old Chibi
   Manga checkout without explicit authorization.
-- Inspect the working tree before editing. Preserve unrelated changes and
-  untracked files. Never reset or clean the checkout to make your task easier.
-- Don't push to `main`, deploy, publish or send external messages unless asked.
-  Use conventional commit messages.
+- Inspect the working tree before editing. Preserve unrelated changes,
+  untracked files and exported `.agents/` skills. Never reset or clean the checkout to make your task easier.
+- Don't commit, push, deploy, publish or send external messages unless asked or
+  already authorized. Use conventional commit messages.
 - Write concise, plain English. Separate facts, inference and unperformed checks.
 - Keep the README short and project-facing. Put durable decisions in `docs/`.
 
@@ -107,18 +119,25 @@ records why the main decisions were made.
 2. Make focused edits. Don't rewrite source with ad hoc scripts; use
    established formatters, generators or codemods.
 3. Prefer concrete types and simple code. Avoid speculative abstractions,
-   unrelated refactors and dependencies without a clear benefit.
+   unrelated refactors and dependencies without a clear benefit. Add a crate
+   only for a new responsibility.
+4. Inspect the diff. Format only files in scope, and report what you couldn't
+   check.
 
 **Add a test only when it pins down behaviour clients rely on.** The tests in
 `crates/chek-server/src/tests` drive a real server over HTTP and check what
 `openapi.yaml` promises; add to them when a change alters that contract. Don't
 add unit tests for what the compiler, an existing test or a quick manual check
-already covers. Never skip or loosen a test to get CI green.
+already covers. Don't disguise tests as temporary verification scripts. Never
+skip or loosen a test to get CI green.
 
 ## JavaScript
 
 Use Bun, not Node, npm, pnpm or npx, for everything in this repository. The
-`mcp/` package runs on Node once published, so its source uses Node's APIs.
+`mcp/` package runs on Node once published, so its source uses Node's APIs and
+CI starts the built bundle with Node. Bun loads `.env`, so don't add dotenv. In
+new code prefer Bun's built-ins (`Bun.serve`, `bun:sqlite`, `Bun.file`), and
+don't add Vite or webpack.
 
 ## Skills
 

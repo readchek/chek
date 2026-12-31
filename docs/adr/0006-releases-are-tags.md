@@ -1,6 +1,6 @@
 # 0006: A release is a tag made by the Release workflow
 
-Accepted 2026-10.
+Accepted 2026-10. Draft release pages and CLI binaries added 2026-12.
 
 **Context.** A release has to publish images and CLI binaries that match.
 
