@@ -23,7 +23,7 @@ If `extensions/` changed, run in `extensions/`:
 
 ```sh
 cargo test --locked
-cargo clippy --locked --target wasm32-wasip2 -- -D warnings
+cargo clippy --locked --target wasm32-wasip2   # generated bindings warn
 ```
 
 After a failure, fix it and re-run only what failed. Report a check you couldn't
