@@ -1,89 +1,126 @@
-# Chek development rules
+# AGENTS.md
 
-These instructions apply throughout this repository. Follow the user's current
-scope and explicit decisions first. Guidance and skills do not authorize extra work.
+Guidance for anyone changing this repository, human or agent. Follow the user's
+current scope and explicit decisions first. Guidance and skills don't authorize
+extra work.
 
-## Required references
+## What this is
 
-- [Product direction](docs/product.md): product scope and planned features.
-- [Server design](docs/server.md): the server's settled decisions and code layout.
+Chek server, a self-hosted library server for books and comics, written in Rust.
+It ships as a Docker image (`ghcr.io/readchek/chek`) with the web app from
+[readchek/app](https://github.com/readchek/app) built in. The apps live there,
+[Chek Reader](https://github.com/readchek/chek-reader) reads publications, and
+[chek.page](https://github.com/readchek/chek.page) is the website.
 
-This repository is the Chek server, written in Rust. The landing page lives in
-[readchek/chek.page](https://github.com/readchek/chek.page), and the reader and
-native Apple apps are developed separately.
-Research proposals are starting points to validate, not implemented capabilities
-or final choices. Keep approved decisions, proposals, and verified behavior distinct.
-Check date-sensitive claims against current primary sources or installed dependencies.
+## Build, test, run
+
+Rust 1.97, plus `libvips-dev` and `libarchive-dev` (Debian or Ubuntu names).
+
+```sh
+cargo fmt --all --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+bunx @redocly/cli@2.64.1 lint openapi.yaml
+cargo run --bin chek        # serves :8080, data in ./data, logs the setup token
+```
+
+Run the first four before pushing; CI runs the same. To run one test, pass its
+name: `cargo test --locked -p chek-server <name>`.
+
+A server started with `cargo run` has no web app. Build it in readchek/app's
+`web/` with `bun run build:server` and set `CHEK_WEB_DIR` to its `dist-server/`.
+
+For `mcp/` (the `@readchek/mcp` package), run there:
+`bun install --frozen-lockfile && bun run typecheck && bun run build`.
+
+For extensions, `rustup target add wasm32-wasip2`, then see
+[extensions/README.md](extensions/README.md). `extensions/` is its own Cargo
+workspace, so root `cargo` commands skip it.
+
+## Architecture
+
+| Path | Contents |
+| --- | --- |
+| `crates/chek-catalog` | Data model, SQLite migrations and queries |
+| `crates/chek-formats` | Format detection, metadata, page indexes, covers, PDF and CBZ export |
+| `crates/chek-library` | Folder scanning, source syncing and scan jobs |
+| `crates/chek-komga`, `crates/chek-kavita` | Clients for those servers' APIs |
+| `crates/chek-sources` | WebAssembly extension host; contract in `wit/source.wit` |
+| `crates/chek-server` | The `chek` binary: HTTP, auth, OPDS, MCP, config |
+| `crates/chek-cli` | The `chek ext` command for extension authors |
+| `extensions/` | The `chek-extension` SDK |
+| `mcp/` | MCP server and CLI, published to npm |
+| `deploy/` | Docker Compose files for a normal server and the demo |
+
+[docs/server.md](docs/server.md) has the settled design and behaviour of every
+feature. Read the section for what you're changing. [docs/adr](docs/adr/README.md)
+records why the main decisions were made.
+
+## Invariants
+
+- `openapi.yaml` is the API contract. Change it in the same pull request as the
+  handlers in `crates/chek-server/src/api.rs`. Apps, the docs site and the MCP
+  tools are built from it.
+- Ids are server-made and never derived from paths or titles. Missing files are
+  marked unavailable, not deleted.
+- Migrations in `crates/chek-catalog/migrations` are applied by position and
+  counted in `PRAGMA user_version`. Add a new file at the end of `MIGRATIONS`;
+  never edit, reorder or remove a shipped one.
+- A change to `source.wit` that older servers can't run bumps its package
+  version and adds a `CONTRACTS` row in both `chek-sources` and `chek-cli`.
+- Library grants hide: anything outside a reader's grants answers as not found.
+- `unsafe` code is forbidden across the workspace.
+- Every listener sets `TCP_NODELAY`.
+- Catalog and scan code blocks; call it from async code through `spawn_blocking`.
+- Keep scan work capped below the core count so requests stay fast during scans.
+
+## Gotchas
+
+- Bump `wasmtime` and `wasmtime-wasi` together. Separate updates don't build.
+- Call libvips operations without `_with_opts`: those set every option of the
+  newest libvips and fail on older versions.
+- The Docker image builds readchek/app's `web/` at `CHEK_WEB_REF` in the
+  `Dockerfile`. Web changes reach a server only when that commit is moved.
+- Debug builds keep line tables only for our crates. Run `cargo sweep` now and
+  then rather than deleting `target/` wholesale.
+- Publishing: every push to `main` builds and pushes the `edge` image.
+  Releases go through the Release workflow only.
 
 ## Scope and conduct
 
 - Complete authorized work end to end. Continue routine, reversible steps without
-  repeated approval; ask when a missing decision changes scope, risk, or correctness.
-- Research, planning, and documentation requests do not authorize implementation.
-  Stop when asked and resume only when the user authorizes it.
-- Stay in this repository. Do not inspect or modify the old Chibi checkout without
-  explicit authorization.
-- Inspect the working tree before editing. Preserve unrelated changes, untracked
-  files and exported `.agents/` skills. Never reset or clean the
-  checkout to make your task easier.
-- Do not commit, push, deploy, publish, or send external messages unless requested
-  or already authorized. Use conventional commit messages when commits are requested.
-- Delegate only when requested or explicitly called for by applicable instructions.
-  Give agents independent scopes and synthesize their findings.
-- Write concise, candid English. Separate facts, inference, and unperformed checks.
-  Link primary sources for research claims. Use the Visualize skill when helpful.
-- Keep README concise and project-facing. Put durable decisions in `docs/`, not
-  session journals or speculative architecture documents.
+  repeated approval; ask when a missing decision changes scope, risk or
+  correctness.
+- Research, planning and documentation requests don't authorize implementation.
+- Stay in this repository unless the task spans others. Don't touch the old Chibi
+  Manga checkout without explicit authorization.
+- Inspect the working tree before editing. Preserve unrelated changes and
+  untracked files. Never reset or clean the checkout to make your task easier.
+- Don't push to `main`, deploy, publish or send external messages unless asked.
+  Use conventional commit messages.
+- Write concise, plain English. Separate facts, inference and unperformed checks.
+- Keep the README short and project-facing. Put durable decisions in `docs/`.
 
-## Editing and checks
+## Editing and tests
 
-1. Read affected code and applicable instructions before changing it.
-2. Use `apply_patch` for focused source edits. Do not rewrite source with Python,
-   Perl, sed, or ad hoc JavaScript replacements for convenience.
-3. Before structural or repeated transformations, check for suitable available
-   language-aware codemods. Use them when they fit; otherwise use explicit patches.
-   Do not install tooling merely to satisfy this rule.
-4. Keep changes focused. Prefer concrete types and simple code; avoid speculative
-   abstractions, unrelated refactors, and dependencies without a clear benefit.
-5. Inspect the diff. Run the relevant existing formatter and focused checks.
-   Format only files within scope and report material validation limits.
+1. Read the affected code and docs before changing it.
+2. Make focused edits. Don't rewrite source with ad hoc scripts; use
+   established formatters, generators or codemods.
+3. Prefer concrete types and simple code. Avoid speculative abstractions,
+   unrelated refactors and dependencies without a clear benefit.
 
-Established generators and formatters are allowed. Scripted source rewriting needs
-an explicit user request or an established generator/codemod. Data processing and
-artifact generation are separate from source rewriting.
+**Add a test only when it pins down behaviour clients rely on.** The tests in
+`crates/chek-server/src/tests` drive a real server over HTTP and check what
+`openapi.yaml` promises; add to them when a change alters that contract. Don't
+add unit tests for what the compiler, an existing test or a quick manual check
+already covers. Never skip or loosen a test to get CI green.
 
-**Add a test only when it pins down behaviour clients rely on.** The server's
-tests in `crates/chek-server/src/tests` drive a real server over HTTP and check
-what `openapi.yaml` promises; add to them when a change alters that contract.
-Don't add unit tests for code the compiler, an existing test or a quick manual
-check already covers: a low-signal test costs more to keep than it catches. Do
-not disguise tests as temporary verification scripts.
+## JavaScript
 
-## Rust
+Use Bun, not Node, npm, pnpm or npx, for everything in this repository. The
+`mcp/` package runs on Node once published, so its source uses Node's APIs.
 
-- One Cargo workspace; crates live in `crates/` and are split by responsibility,
-  as [Server design](docs/server.md) lists. Add a crate only for a new responsibility.
-- `openapi.yaml` is the API contract. Change it in the same pull request as the
-  handlers in `crates/chek-server/src/api.rs`.
-- Run before pushing: `cargo fmt --all`, `cargo clippy --all-targets -- -D warnings`,
-  `cargo test`, and `bunx @redocly/cli lint openapi.yaml`.
-- Catalog and scan code blocks; call it from async code through `spawn_blocking`.
-- Keep scan work capped below the core count so requests stay fast during scans.
-- Every listener sets `TCP_NODELAY`.
-- Image work goes through libvips (`libvips-dev` to build). Call its
-  operations without `_with_opts`: those set every option of the newest
-  libvips and fail on older versions.
-- Debug builds keep line tables only for our crates. Run `cargo sweep` now and
-  then to clear stale build output rather than deleting `target/` wholesale.
+## Skills
 
-## Bun
-
-- Use Bun instead of Node.js, npm, pnpm, yarn, ts-node, or npx: `bun <file>`,
-  `bun run <script>`, `bun install`, and `bunx <package> <command>`.
-- Use `bun test` for JavaScript/TypeScript tests, to the same bar as above.
-- Prefer Bun builds and HTML imports with Bun.serve for applicable new frontends.
-  Do not introduce Vite or webpack; preserve established project tooling.
-- Bun loads `.env`; do not add dotenv.
-- Prefer Bun.serve over Express, bun:sqlite over better-sqlite3, Bun.redis over
-  ioredis, Bun.sql over pg/postgres.js, and built-in WebSocket over ws.
-- Prefer Bun.file for reads/writes and Bun's shell API over execa.
+`.claude/skills` has the repeated workflows: `verify`, `release-server` and
+`change-extension-contract`.
