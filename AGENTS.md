@@ -24,15 +24,12 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 bunx @redocly/cli@2.64.1 lint openapi.yaml
 # Serves 127.0.0.1:8080 and logs the setup token.
-CHEK_DATA_DIR="$PWD/data" cargo run --bin chek-server
+cargo run --bin chek-server   # data in ./data
 ```
 
 Run the first four before pushing; CI runs them too. CI doesn't build or test
 `extensions/`. To run one test, pass its name:
 `cargo test --locked -p chek-server <name>`.
-
-`CHEK_DATA_DIR` must be absolute: with the default `./data` the server exits
-while compiling extensions.
 
 A server started this way has no web app. Build it in readchek/app's
 `web/` with `bun run build:server` and set `CHEK_WEB_DIR` to its `dist-server/`.
