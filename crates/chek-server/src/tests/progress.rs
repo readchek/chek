@@ -496,3 +496,82 @@ async fn saving_the_place_already_kept_moves_nothing() {
     assert_eq!(next.status(), StatusCode::OK);
     assert_eq!(body(next).await["revision"], 2);
 }
+
+/// Reading the last book on a page before asking for the next one must not
+/// move where the next page starts, or it repeats the first page's books.
+#[tokio::test(flavor = "multi_thread")]
+async fn continue_reading_pages_hold_still_while_a_book_is_read() {
+    let server = Server::start().await;
+    let admin = server.admin().await;
+    let book = cbz(&[("01.png", &RED_PNG), ("02.png", &RED_PNG)]);
+    // Two more than an OPDS page holds.
+    let names: Vec<_> = (0..52).map(|n| format!("Series/{n:02}.cbz")).collect();
+    let files: Vec<_> = names.iter().map(|n| (n.as_str(), &book[..])).collect();
+    let folder = server.folder("library", &files);
+    let library = server.folder_library(&admin, "Library", &folder).await;
+    let get = async |path: &str| {
+        let response = server.get(path).bearer_auth(&admin).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        body(response).await
+    };
+    let all = get(&format!(
+        "/api/v1/libraries/{library}/publications?limit=100"
+    ))
+    .await;
+    let all = all["items"].as_array().unwrap();
+    assert_eq!(all.len(), 52);
+    let progress = |id: &Value| format!("/api/v1/publications/{id}/progress");
+    for publication in all {
+        let saved = save(&server, &admin, &progress(&publication["id"]), 0, 1).await;
+        assert_eq!(saved.status(), StatusCode::OK);
+    }
+
+    let ids = |page: &Value| -> Vec<Value> {
+        let items = page["items"].as_array().unwrap();
+        items
+            .iter()
+            .map(|i| i["publication"]["id"].clone())
+            .collect()
+    };
+    let path = "/api/v1/me/continue-reading";
+    let whole = ids(&get(&format!("{path}?limit=100")).await);
+    let first = get(&format!("{path}?limit=50")).await;
+    assert_eq!(ids(&first), whole[..50]);
+    let feed = get("/opds/v2/continue-reading").await;
+    let next = |feed: &Value| {
+        let links = feed["links"].as_array().unwrap();
+        links
+            .iter()
+            .find(|l| l["rel"] == "next")
+            .map(|l| l["href"].as_str().unwrap().to_owned())
+    };
+    let next_feed = next(&feed).unwrap();
+
+    // Times are kept to the second, so this moves the book to the front.
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let last = &whole[49];
+    save(&server, &admin, &progress(last), 1, 2).await;
+    assert_eq!(&ids(&get(&format!("{path}?limit=1")).await)[0], last);
+
+    let cursor = first["nextCursor"].as_str().unwrap();
+    let rest = get(&format!("{path}?limit=50&cursor={cursor}")).await;
+    assert_eq!(ids(&rest), whole[50..]);
+    assert_eq!(rest["nextCursor"], Value::Null);
+    let rest = get(&next_feed).await;
+    assert_eq!(rest["publications"].as_array().unwrap().len(), 2);
+    assert_eq!(next(&rest), None);
+
+    // A cursor from an older server is only the id. It goes on from where
+    // that book is now.
+    let old = get(&format!("{path}?limit=100&cursor={last}")).await;
+    assert_eq!(ids(&old).len(), 51);
+    for wrong in ["soon", "soon_1", "2026-12-31T18:30:00Z_", "_1"] {
+        let response = server
+            .get(&format!("{path}?cursor={wrong}"))
+            .bearer_auth(&admin)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{wrong}");
+    }
+}

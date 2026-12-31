@@ -4,13 +4,15 @@
 //!
 //! Spec: <https://drafts.opds.io/opds-2.0>.
 
+use std::fmt::Display;
+
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Json, Router};
-use chek_catalog::{PublicationDetails, PublicationSummary};
+use chek_catalog::{PublicationDetails, PublicationSummary, ReadingCursor};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -146,18 +148,23 @@ async fn continue_reading(
     current: CurrentUser,
     Query(query): Query<FeedQuery>,
 ) -> Result<Response, ApiError> {
-    let after = api::parse_cursor(query.cursor.as_deref())?;
+    let after = api::parse_reading_cursor(query.cursor.as_deref())?;
     let user = current.user.clone();
-    let entries = blocking(&state, move |c| {
-        let reading = c.continue_reading(&user, after, PAGE_SIZE)?;
-        with_details(c, reading.into_iter().map(|(p, _)| p).collect())
+    let from = after.clone();
+    let (next, entries) = blocking(&state, move |c| {
+        let reading = c.continue_reading(&user, from.as_ref(), PAGE_SIZE)?;
+        let next = (reading.len() == PAGE_SIZE as usize)
+            .then(|| reading.last().map(ReadingCursor::after))
+            .flatten();
+        let entries = with_details(c, reading.into_iter().map(|(p, _)| p).collect())?;
+        Ok((next, entries))
     })
     .await?;
     Ok(publications_feed(
         "Continue reading",
         "/opds/v2/continue-reading",
         "/opds/v2/catalog",
-        (after, next_after_last(&entries)),
+        (after, next),
         entries,
     ))
 }
@@ -408,7 +415,7 @@ fn publications_feed(
     title: &str,
     base: &str,
     up: &str,
-    (after, next): (Option<i64>, Option<i64>),
+    (after, next): (Option<impl Display>, Option<impl Display>),
     entries: Vec<(PublicationSummary, PublicationDetails)>,
 ) -> Response {
     let publications: Vec<Value> = entries
@@ -427,7 +434,12 @@ fn publications_feed(
 
 /// A feed page's self, start, up and next links. `base` may already carry
 /// a query string.
-fn feed_links(base: &str, after: Option<i64>, next: Option<i64>, up: &str) -> Vec<Value> {
+fn feed_links(
+    base: &str,
+    after: Option<impl Display>,
+    next: Option<impl Display>,
+    up: &str,
+) -> Vec<Value> {
     let separator = if base.contains('?') { '&' } else { '?' };
     let self_href = match after {
         Some(after) => format!("{base}{separator}cursor={after}"),
