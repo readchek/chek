@@ -81,7 +81,7 @@ struct AuthRequest {
 struct Grant {
     client_id: String,
     client_name: String,
-    redirect_uri: String,
+    redirect_uri: Url,
     code_challenge: String,
     who: Who,
 }
@@ -644,7 +644,7 @@ fn grant(state: &AppState, issuer: &str, request: AuthRequest, who: Who) -> Resp
         Grant {
             client_id: request.client.id.clone(),
             client_name: request.client.name.clone(),
-            redirect_uri: request.redirect_uri.to_string(),
+            redirect_uri: request.redirect_uri.clone(),
             code_challenge: request.code_challenge.clone(),
             who,
         },
@@ -815,10 +815,12 @@ async fn token(
             "the code was issued to another client",
         );
     }
+    // Compared as parsed addresses, as when the sign-in began: parsing adds
+    // the `/` that a client may leave off a bare host.
     if form
         .redirect_uri
         .as_deref()
-        .is_some_and(|uri| uri != grant.redirect_uri)
+        .is_some_and(|uri| Url::parse(uri).ok().as_ref() != Some(&grant.redirect_uri))
     {
         return oauth_error(
             StatusCode::BAD_REQUEST,

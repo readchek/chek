@@ -99,16 +99,24 @@ pub async fn follow_series(
 pub(crate) async fn sync(state: &AppState, library_id: i64) {
     match blocking(state, move |c| c.begin_scan(library_id)).await {
         Ok(true) => {}
-        Ok(false) | Err(_) => return,
+        Ok(false) => return,
+        Err(e) => {
+            error!(library_id, error = %e.message, "couldn't start a source sync");
+            return;
+        }
     }
     let failure = sync_series(state, library_id).await.err();
     if let Some(message) = &failure {
         error!(library_id, error = %message, "source sync failed");
     }
-    let _ = blocking(state, move |c| {
+    // The library shows as scanning, and won't sync again, until a restart.
+    if let Err(e) = blocking(state, move |c| {
         c.finish_scan(library_id, failure.as_deref())
     })
-    .await;
+    .await
+    {
+        error!(library_id, error = %e.message, "couldn't record that a source sync ended");
+    }
 }
 
 /// Fails with what to show as the library's scan error.

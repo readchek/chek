@@ -9,7 +9,7 @@ use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
-use chek_catalog::{ExtensionRepository, Role};
+use chek_catalog::{CatalogError, ExtensionRepository, Role};
 use chek_sources::repository::{self, Challenge, Credentials, Index, Reach, RepositoryError};
 use serde::{Deserialize, Serialize};
 
@@ -160,6 +160,21 @@ pub async fn add_repository(
                 .to_owned(),
         });
     }
+    // The allow list's repositories are already everyone's, so a reader
+    // adding one again would only see it twice.
+    let wanted = url.clone();
+    let user_id = current.user.id;
+    blocking(&state, move |c| {
+        let taken = c
+            .extension_repositories(user_id)?
+            .into_iter()
+            .any(|r| r.url == wanted && (r.owner_id.is_none() || r.owner_id == owner_id));
+        if taken {
+            return Err(CatalogError::RepositoryExists(wanted));
+        }
+        Ok(())
+    })
+    .await?;
     let credentials = checked(body.credentials)?;
     let index = fetch(url.clone(), credentials.clone(), reach(owner_id)).await?;
     let stored = serde_json::to_string(&index).map_err(ApiError::internal)?;
