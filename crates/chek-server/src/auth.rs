@@ -343,23 +343,7 @@ pub async fn sign_in(
     body: Result<Json<SignInRequest>, JsonRejection>,
 ) -> Result<Json<SessionDto>, ApiError> {
     let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
-    state.password_limiter.check(ip)?;
-    let name = body.name.trim().to_owned();
-    let found = blocking(&state, move |c| c.user_by_name(&name)).await?;
-    // Verify against a dummy hash when the name is unknown, so the response
-    // time doesn't reveal which names exist.
-    let (user, hash) = match found {
-        Some(found) => (Some(found.user), found.password_hash),
-        None => (None, dummy_hash().to_owned()),
-    };
-    let verified = verify_password(body.password, hash).await?;
-    let user = match (user, verified) {
-        (Some(user), true) => user,
-        _ => {
-            state.password_limiter.record_failure(ip);
-            return Err(unauthorized("the name or password is wrong"));
-        }
-    };
+    let user = check_password(&state, ip, &body.name, body.password).await?;
     let device = body
         .device
         .map(|d| d.chars().take(MAX_NAME_CHARS).collect::<String>());
@@ -368,6 +352,33 @@ pub async fn sign_in(
         token,
         user: user.into(),
     }))
+}
+
+/// Finds the user with this name and password, counting failures against
+/// the client's address.
+pub(crate) async fn check_password(
+    state: &AppState,
+    ip: Option<std::net::IpAddr>,
+    name: &str,
+    password: String,
+) -> Result<User, ApiError> {
+    state.password_limiter.check(ip)?;
+    let name = name.trim().to_owned();
+    let found = blocking(state, move |c| c.user_by_name(&name)).await?;
+    // Verify against a dummy hash when the name is unknown, so the response
+    // time doesn't reveal which names exist.
+    let (user, hash) = match found {
+        Some(found) => (Some(found.user), found.password_hash),
+        None => (None, dummy_hash().to_owned()),
+    };
+    let verified = verify_password(password, hash).await?;
+    match (user, verified) {
+        (Some(user), true) => Ok(user),
+        _ => {
+            state.password_limiter.record_failure(ip);
+            Err(unauthorized("the name or password is wrong"))
+        }
+    }
 }
 
 pub async fn sign_out(

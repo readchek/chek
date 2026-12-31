@@ -8,6 +8,7 @@ mod admin;
 mod app;
 mod files;
 mod kavita;
+mod mcp;
 mod progress;
 mod repositories;
 mod series;
@@ -117,6 +118,8 @@ impl Server {
             web_origins: Arc::new(vec![WEB_ORIGIN.to_owned()]),
             web_links: Arc::default(),
             web_dir,
+            public_url: None,
+            oauth: Arc::default(),
         };
         auth::prepare_setup(&state, Some(SETUP_TOKEN.to_owned()))
             .await
@@ -142,6 +145,10 @@ impl Server {
                 .expect("a test client"),
             data,
         }
+    }
+
+    pub(crate) fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.base)
     }
 
     pub(crate) fn get(&self, path: &str) -> RequestBuilder {

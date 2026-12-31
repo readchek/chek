@@ -1,7 +1,8 @@
 //! Name resolution for extension requests. A declared site is a name, and
 //! whoever controls the name can point it anywhere, including at the
 //! server's own network, so the host resolves names itself and refuses
-//! addresses that aren't public.
+//! addresses that aren't public. The server uses the same check for the
+//! other URLs strangers can make it fetch.
 
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 
@@ -10,7 +11,7 @@ use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 /// The resolver for every client that reaches an extension's sites. The
 /// addresses it returns are the ones reqwest connects to, so a record can't
 /// change between the check and the connection.
-pub(crate) struct PublicResolver;
+pub struct PublicResolver;
 
 impl Resolve for PublicResolver {
     fn resolve(&self, name: Name) -> Resolving {
@@ -47,9 +48,19 @@ pub(crate) fn lookup(host: &str) -> Result<Vec<SocketAddr>, String> {
     Ok(addresses)
 }
 
+/// Whether `url` names its host by an address that isn't public. Clients
+/// connect to such an address without asking [`PublicResolver`], so callers
+/// check it themselves.
+pub fn private_literal(url: &reqwest::Url) -> bool {
+    url.host_str()
+        .map(|host| host.trim_start_matches('[').trim_end_matches(']'))
+        .and_then(|host| host.parse::<IpAddr>().ok())
+        .is_some_and(|ip| !public(ip))
+}
+
 /// Whether an address is routable on the internet rather than loopback,
 /// private, link-local, reserved or otherwise local to the server.
-pub(crate) fn public(ip: IpAddr) -> bool {
+pub fn public(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => {
             let [a, b, _, _] = ip.octets();
