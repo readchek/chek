@@ -350,6 +350,11 @@ async fn find_client(state: &AppState, client_id: &str) -> Result<Client, String
         .unwrap_or_else(|e| e.into_inner());
     if documents.len() > 1_000 {
         documents.retain(|_, (fetched, _)| fetched.elapsed() < METADATA_TTL);
+        // Anyone can name documents without signing in, so when even the
+        // fresh ones fill it, start over rather than grow.
+        if documents.len() > 1_000 {
+            documents.clear();
+        }
     }
     documents.insert(client_id.to_owned(), (Instant::now(), client.clone()));
     Ok(client)
