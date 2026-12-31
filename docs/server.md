@@ -30,6 +30,7 @@ are in the planning doc; this page keeps the decisions next to the code.
 
 | Crate | Responsibility |
 | --- | --- |
+| `chek-bench` | Benchmark of scans and catalog queries on a synthetic library; see its [README](../crates/chek-bench/README.md) |
 | `chek-catalog` | Data model, SQLite migrations and queries |
 | `chek-cli` | The `chek` command, whose `chek ext` extension authors use to start a source, build a repository and deploy it |
 | `chek-formats` | Format detection, metadata, page indexes and covers for each format, and chapter export to PDF and CBZ |
@@ -294,8 +295,8 @@ their own repositories, and `chek ext build` builds them into a repository folde
   security policy allows scripts only from the server and connections to
   https servers the reader also signs in to.
 - Any address that isn't a file gets the app's page, so its screens work
-  when opened directly. Addresses under `/api` and `/opds` never do: a
-  missing endpoint answers 404.
+  when opened directly. Addresses under `/api`, `/opds` and `/assets` never
+  do: a missing endpoint or built file answers 404.
 - The book reader shows each part of a book in a sandboxed frame from
   `/reader-frame/`, which gets its own policy: no network, only the
   reader's scripts, and only the app may frame it.
