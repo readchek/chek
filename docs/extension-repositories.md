@@ -142,8 +142,8 @@ updates to 0.7.0, which links only the new contract, it offers 2.0.0, and
 ## Who sees a repository
 
 - An admin's repositories are on the server's allow list, and everyone on
-  the server can install from them. The official one,
-  `https://chek.page/extensions/index.json`, is there to start.
+  the server can install from them. The official public catalog,
+  `https://extensions.chek.page/index.json`, is there to start.
 - Other users can add their own once the admin turns on
   `allowAnyRepository`, and only they see those. Turning it off again keeps
   them but stops their extensions running.
