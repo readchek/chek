@@ -40,6 +40,11 @@ impl Catalog {
 
     /// Saves a position if the stored revision is still `expected_revision`,
     /// so a device that missed another device's save can't overwrite it.
+    ///
+    /// A save that names the place already stored keeps the revision and
+    /// the device that saved it, and is answered with it whatever revision
+    /// it expected. So a device whose answer was lost can send the save
+    /// again, and opening a book without reading on disturbs no one.
     pub fn save_progress(
         &self,
         user_id: i64,
@@ -51,6 +56,24 @@ impl Catalog {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         let current = progress(&tx, user_id, publication_id)?;
+        // Callers store the locator as the server writes it out, so the same
+        // place is the same text.
+        if current.locator.as_deref() == Some(locator) {
+            // Nothing moved, so the revision stays and no other device is
+            // made to catch up. Opening a book and saving where it already
+            // was still counts as reading it, for Continue reading's order.
+            if current.revision == expected_revision {
+                tx.execute(
+                    "UPDATE progress SET updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+                     WHERE user_id = ?1 AND publication_id = ?2",
+                    params![user_id, publication_id],
+                )?;
+                let touched = progress(&tx, user_id, publication_id)?;
+                tx.commit()?;
+                return Ok(ProgressSave::Saved(touched));
+            }
+            return Ok(ProgressSave::Saved(current));
+        }
         if current.revision != expected_revision {
             return Ok(ProgressSave::Conflict(current));
         }

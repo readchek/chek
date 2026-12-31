@@ -535,6 +535,12 @@ fn scan_file(
     debug!(path = %relative_path, "reading file");
     let inspection = chek_formats::inspect(path, format)?;
     let hash = hash_file(path)?;
+    // A file with these bytes that has left the library was moved or
+    // renamed to here: it stays the same publication, so places in it are
+    // kept. A copy whose original is still there is a book of its own.
+    catalog.adopt_moved_file(library_id, &hash, &relative_path, |known| {
+        !root.join(known).exists()
+    })?;
     let cover = make_cover(covers_dir, path, format, &inspection.pages, &hash);
     let metadata = inspection.metadata;
     let (series_key, series_title) = match &metadata.series {
