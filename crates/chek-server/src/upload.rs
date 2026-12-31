@@ -91,18 +91,12 @@ pub async fn upload(
             format.as_str().to_uppercase()
         )));
     }
-    // Checked again right before the move, which replaces an existing file,
-    // so two uploads to one path can't both land.
-    if tokio::fs::try_exists(&destination)
-        .await
-        .map_err(ApiError::internal)?
-    {
+    if let Err(e) = place(&temp, &destination).await {
         remove(&temp).await;
-        return Err(file_exists(&relative_path));
-    }
-    if let Err(e) = tokio::fs::rename(&temp, &destination).await {
-        remove(&temp).await;
-        return Err(ApiError::internal(e));
+        return Err(match e.kind() {
+            std::io::ErrorKind::AlreadyExists => file_exists(&relative_path),
+            _ => ApiError::internal(e),
+        });
     }
     info!(library_id = id, path = %relative_path, "file uploaded");
 
@@ -234,6 +228,26 @@ fn temp_name(format: Format) -> String {
     getrandom::fill(&mut bytes).expect("the operating system provides randomness");
     let suffix: String = bytes.iter().map(|b| format!("{b:02x}")).collect();
     format!(".chek-upload-{suffix}.{}", format.as_str())
+}
+
+/// Moves `temp` to `destination` unless something is already there. A hard
+/// link fails when the destination exists, where a rename would replace it,
+/// so two uploads to one path can't both land. File systems without hard
+/// links fall back to checking and renaming, which leaves a short window.
+async fn place(temp: &FsPath, destination: &FsPath) -> std::io::Result<()> {
+    match tokio::fs::hard_link(temp, destination).await {
+        Ok(()) => {
+            remove(temp).await;
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Err(e),
+        Err(_) => {
+            if tokio::fs::try_exists(destination).await? {
+                return Err(std::io::ErrorKind::AlreadyExists.into());
+            }
+            tokio::fs::rename(temp, destination).await
+        }
+    }
 }
 
 async fn remove(path: &FsPath) {

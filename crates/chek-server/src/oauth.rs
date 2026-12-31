@@ -17,7 +17,8 @@
 //! trusts no more than open registration does, since anyone may register.
 
 use std::collections::HashMap;
-use std::sync::Mutex;
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use axum::extract::{Form, Path, Query, State};
@@ -52,6 +53,9 @@ pub struct OAuth {
     codes: Expiring<Grant>,
     /// Client ID Metadata Documents fetched lately, by URL.
     documents: Mutex<HashMap<String, (Instant, Client)>>,
+    /// Fetches those documents. Anyone can name one before signing in, so
+    /// it reaches only public addresses.
+    metadata_http: OnceLock<reqwest::Client>,
 }
 
 /// A client asking to act for someone.
@@ -318,6 +322,14 @@ async fn find_client(state: &AppState, client_id: &str) -> Result<Client, String
     if url.scheme() != "https" || url.path() == "/" || url.fragment().is_some() {
         return Err("a client id URL must be https with a path".to_owned());
     }
+    // The resolver checks names; an address in the URL is never resolved.
+    let literal = url
+        .host_str()
+        .map(|host| host.trim_start_matches('[').trim_end_matches(']'))
+        .and_then(|host| host.parse::<IpAddr>().ok());
+    if literal.is_some_and(|ip| !chek_sources::resolve::public(ip)) {
+        return Err("a client id URL must name a public address".to_owned());
+    }
     {
         let documents = state
             .oauth
@@ -344,27 +356,39 @@ async fn find_client(state: &AppState, client_id: &str) -> Result<Client, String
 }
 
 async fn fetch_client_document(state: &AppState, url: &str) -> Result<Client, String> {
-    let response = state
-        .scan
-        .http
+    // Errors stay generic: the client id is anyone's to choose, so the page
+    // mustn't describe what answered at an address they picked.
+    const UNREACHABLE: &str = "couldn't fetch the client's metadata";
+    let http = match state.oauth.metadata_http.get() {
+        Some(http) => http,
+        None => {
+            let http = reqwest::Client::builder()
+                .user_agent(concat!("Chek/", env!("CARGO_PKG_VERSION")))
+                .dns_resolver(Arc::new(chek_sources::resolve::PublicResolver))
+                .no_proxy()
+                .https_only(true)
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(Duration::from_secs(10))
+                .build()
+                .map_err(|_| UNREACHABLE.to_owned())?;
+            state.oauth.metadata_http.get_or_init(|| http)
+        }
+    };
+    let mut response = http
         .get(url)
         .header("accept", "application/json")
-        .timeout(Duration::from_secs(10))
         .send()
         .await
-        .map_err(|e| format!("couldn't fetch the client's metadata: {}", e.without_url()))?;
+        .map_err(|_| UNREACHABLE.to_owned())?;
     if !response.status().is_success() {
-        return Err(format!(
-            "the client's metadata answered {}",
-            response.status().as_u16()
-        ));
+        return Err(UNREACHABLE.to_owned());
     }
-    let bytes = response
-        .bytes()
-        .await
-        .map_err(|e| format!("couldn't read the client's metadata: {}", e.without_url()))?;
-    if bytes.len() > MAX_METADATA_BYTES {
-        return Err("the client's metadata is too large".to_owned());
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| UNREACHABLE.to_owned())? {
+        if bytes.len() + chunk.len() > MAX_METADATA_BYTES {
+            return Err("the client's metadata is too large".to_owned());
+        }
+        bytes.extend_from_slice(&chunk);
     }
     let document: Value = serde_json::from_slice(&bytes)
         .map_err(|_| "the client's metadata isn't JSON".to_owned())?;

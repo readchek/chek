@@ -1349,8 +1349,13 @@ pub(crate) fn matches_etag(headers: &HeaderMap, etag: &str) -> bool {
 }
 
 /// `attachment` with the file's name, encoded per RFC 6266 so names outside
-/// ASCII survive.
+/// ASCII survive. An extension may choose the name, and clients save the
+/// file under it, so only its last path segment is sent.
 pub(crate) fn content_disposition(name: &str) -> String {
+    let name = match name.rsplit(['/', '\\']).next().unwrap_or_default().trim() {
+        "" | "." | ".." => "download",
+        name => name,
+    };
     let mut encoded = String::with_capacity(name.len());
     for byte in name.bytes() {
         if byte.is_ascii_alphanumeric() || b"!#$&+-.^_`|~".contains(&byte) {

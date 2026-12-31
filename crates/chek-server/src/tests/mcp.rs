@@ -288,3 +288,32 @@ async fn a_client_signs_in_with_oauth_and_calls_the_api() {
     .await;
     assert_eq!(initialized["result"]["protocolVersion"], "2025-06-18");
 }
+
+/// Anyone can name a client id URL before signing in, so the server won't
+/// fetch one on its own network.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_id_url_on_the_servers_network_is_refused() {
+    let server = Server::start().await;
+    for client_id in [
+        "https://127.0.0.1/client.json",
+        "https://[::1]/client.json",
+        "https://169.254.169.254/latest/meta-data",
+    ] {
+        let page = server
+            .get("/oauth/authorize")
+            .query(&[
+                ("response_type", "code"),
+                ("client_id", client_id),
+                ("redirect_uri", REDIRECT),
+                ("code_challenge", "challenge"),
+                ("code_challenge_method", "S256"),
+            ])
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert!(page.contains("public address"), "{client_id}: {page}");
+    }
+}
