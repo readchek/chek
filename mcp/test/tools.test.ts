@@ -128,7 +128,7 @@ test("a refusal keeps what else the server said", async () => {
 	const result = await call("saveProgress", { publicationId: 3, body: { expectedRevision: 0, locator: { href: "1", type: "image/png" } } });
 	expect(result.structuredContent?.error).toMatchObject({ code: "progress_conflict", status: 409, details: { current: { revision: 4 } } });
 	expect(textOf(result)).toContain('{"current":{"revision":4}}');
-	expect(textOf(result)).toContain("getProgress");
+	expect(textOf(result)).toContain("expectedRevision");
 });
 
 test("an ended session says how to sign in again", async () => {

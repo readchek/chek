@@ -126,7 +126,7 @@ fn hint_for(code: &str, operation_id: Option<&str>) -> Option<String> {
             "The library is being scanned. Wait, then read its scan status with getLibrary."
         }
         "progress_conflict" => {
-            "A newer position is saved. Read it with getProgress before saving again."
+            "A newer position is saved, in details.current. To replace it, save again with its revision as expectedRevision."
         }
         "too_many_attempts" | "too_many_sign_ins" => {
             "The server is limiting attempts. Wait a minute before trying again."

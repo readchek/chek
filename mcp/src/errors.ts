@@ -54,7 +54,7 @@ export function hintFor(code: string, operationId?: string): string | undefined 
 		case "scan_in_progress":
 			return "The library is being scanned. Wait, then read its scan status with getLibrary.";
 		case "progress_conflict":
-			return "A newer position is saved. Read it with getProgress before saving again.";
+			return "A newer position is saved, in details.current. To replace it, save again with its revision as expectedRevision.";
 		case "too_many_attempts":
 		case "too_many_sign_ins":
 			return "The server is limiting attempts. Wait a minute before trying again.";
