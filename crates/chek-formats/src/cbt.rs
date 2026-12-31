@@ -45,12 +45,12 @@ pub(crate) fn inspect(path: &Path) -> Result<(Vec<PageEntry>, Metadata), FormatE
         }
         let size = entry_size(&header).ok_or_else(|| invalid("an entry's size is unreadable"))?;
         let data_offset = position + BLOCK;
-        let next = data_offset
-            .checked_add(size.div_ceil(BLOCK) * BLOCK)
-            .ok_or_else(|| invalid("an entry's size is too large"))?;
-        if data_offset + size > length {
+        // Checked before the size is rounded up, so a size near the largest
+        // number can't wrap around to look as if it fits.
+        if size > length - data_offset {
             return Err(invalid("an entry runs past the end of the file"));
         }
+        let next = data_offset + size.div_ceil(BLOCK) * BLOCK;
 
         match header[156] {
             // GNU long name: the data is the next entry's name.

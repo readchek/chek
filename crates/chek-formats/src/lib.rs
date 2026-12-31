@@ -243,6 +243,13 @@ pub fn inspect(path: &Path, format: Format) -> Result<Inspection, FormatError> {
             text::markdown_metadata(path).unwrap_or_default(),
         ),
     };
+    // An archive with nothing to show would otherwise be listed as a comic
+    // that opens to no pages.
+    if format.is_comic() && pages.is_empty() {
+        return Err(FormatError::Invalid(
+            "the archive holds no page images the server can show",
+        ));
+    }
     Ok(Inspection {
         format,
         pages,
