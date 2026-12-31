@@ -38,7 +38,7 @@ Commands:
 Environment (optional; they override the saved session):
   CHEK_URL, CHEK_TOKEN, CHEK_NAME, CHEK_PASSWORD
   CHEK_DOWNLOADS        Where files are saved (default ~/Downloads)
-  CHEK_MCP_TOOLS=all    One tool per operation instead of the 4 on-demand tools
+  CHEK_MCP_TOOLS=all    One tool per operation instead of find, describe and call
   CHEK_MCP_READ_ONLY=1  Offer only operations that read
   CHEK_MCP_TAGS         Offer only these groups, such as Catalog,Reading,Extensions
 `;
