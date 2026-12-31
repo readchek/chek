@@ -45,13 +45,19 @@ pub(crate) fn inspect(path: &Path) -> Result<(Vec<PageEntry>, Metadata), FormatE
         })
         .build()?;
 
+    // Only the first ComicInfo.xml counts. A second one's bytes must not run
+    // on from the first's.
     let mut comic_info: Option<Vec<u8>> = None;
+    let mut matches = 0usize;
     for content in entries {
         match content {
-            ArchiveContents::StartOfEntry(..) if comic_info.is_none() => {
-                comic_info = Some(Vec::new());
+            ArchiveContents::StartOfEntry(..) => {
+                matches += 1;
+                if matches == 1 {
+                    comic_info = Some(Vec::new());
+                }
             }
-            ArchiveContents::DataChunk(chunk) => {
+            ArchiveContents::DataChunk(chunk) if matches == 1 => {
                 if let Some(xml) = &mut comic_info
                     && xml.len() + chunk.len() <= MAX_XML_BYTES as usize
                 {

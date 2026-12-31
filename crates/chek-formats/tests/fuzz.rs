@@ -16,7 +16,7 @@ mod support;
 
 use std::path::Path;
 
-use chek_formats::Format;
+use chek_formats::{Format, FormatError};
 use support::{Rng, exercise, mutate, run_cases, seeds};
 
 fn iterations() -> u64 {
@@ -426,4 +426,82 @@ fn empty_entries_are_not_pages() {
     // Holds an empty 001.png and a 002.png that is an image.
     let one = include_bytes!("corpus/regressions/cb7-page-with-nothing-in-it.cb7");
     assert_eq!(pages_of("one.cb7", Format::Cb7, one).unwrap(), 1);
+}
+
+/// A book whose container can't be opened is a failure, not a book without
+/// metadata: no reader could open it either. A scan lists it and an upload
+/// of it is refused.
+#[test]
+fn books_that_cannot_be_opened_fail() {
+    let dir = tempfile::tempdir().unwrap();
+    let read = |name: &str, bytes: &[u8]| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let format = chek_formats::detect(&path)?.ok_or(FormatError::Invalid("not detected"))?;
+        chek_formats::inspect(&path, format)
+    };
+    let seed = |name: &str| {
+        let seeds = support::seeds();
+        seeds.into_iter().find(|s| s.name == name).unwrap().bytes
+    };
+    let garbage = |magic: &[u8]| {
+        let mut rng = Rng::new(7);
+        let mut bytes = magic.to_vec();
+        bytes.extend((0..4096).map(|_| rng.next() as u8));
+        bytes
+    };
+    let cut = |bytes: &[u8]| bytes[..bytes.len() * 2 / 3].to_vec();
+
+    assert!(read("garbage.epub", &garbage(b"PK\x03\x04")).is_err());
+    assert!(read("cut.epub", &cut(&seed("epub3"))).is_err());
+    // A ZIP that is whole but isn't an EPUB inside.
+    let plain = support::zip_of(&[("notes.txt", b"hello", false)]);
+    assert!(read("plain.epub", &plain).is_err());
+    assert!(read("garbage.fbz", &garbage(b"PK\x03\x04")).is_err());
+    assert!(read("cut.fbz", &cut(&seed("fbz"))).is_err());
+    assert!(read("garbage.pdf", &garbage(b"%PDF-1.4\n")).is_err());
+    let mut magic = seed("mobi")[..68].to_vec();
+    magic.extend([0u8; 10]);
+    assert!(read("garbage.mobi", &garbage(&magic)).is_err());
+
+    // Books a reader can still open stay listed: a PDF whose table of
+    // objects points nowhere is rebuilt from its objects, and a locked one
+    // asks for its password.
+    let whole = seed("pdf");
+    let text = String::from_utf8(whole.clone()).unwrap();
+    let table = text.rfind("startxref\n").unwrap();
+    let lost = format!("{}startxref\n7\n%%EOF\n", &text[..table]);
+    let lost = read("lost-table.pdf", lost.as_bytes()).unwrap();
+    assert_eq!(lost.metadata.title.as_deref(), Some("Seed Document"));
+    // Without its last lines there is nothing to rebuild from.
+    let end = whole.windows(4).position(|w| w == b"xref").unwrap();
+    assert!(read("cut.pdf", &whole[..end]).is_err());
+    let locked = String::from_utf8(whole).unwrap().replace(
+        "/Info 5 0 R >>",
+        &format!(
+            "/Info 5 0 R /Encrypt << /Filter /Standard /V 1 /R 2 /O <{0}> /U <{1}> /P -44 >> \
+             /ID [<00> <00>] >>",
+            "ab".repeat(32),
+            "cd".repeat(32)
+        ),
+    );
+    let locked = read("locked.pdf", locked.as_bytes()).unwrap();
+    assert_eq!(locked.metadata.title, None);
+}
+
+/// Only the first ComicInfo.xml of a RAR or 7-Zip archive is read; a second
+/// one, here under another case, used to run on from the first and spoil it.
+#[test]
+fn a_second_comic_info_is_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("two.cb7");
+    // Holds COMICINFO.XML (series "Second"), then ComicInfo.xml (series
+    // "First", with a summary and a number the other lacks).
+    let bytes = include_bytes!("corpus/regressions/cb7-two-comicinfo-files.cb7");
+    std::fs::write(&path, bytes).unwrap();
+    let inspection = chek_formats::inspect(&path, Format::Cb7).unwrap();
+    assert_eq!(inspection.metadata.series.as_deref(), Some("Second"));
+    assert_eq!(inspection.metadata.title.as_deref(), Some("Two"));
+    assert_eq!(inspection.metadata.summary, None);
+    assert_eq!(inspection.metadata.number, None);
 }

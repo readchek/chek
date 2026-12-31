@@ -231,12 +231,13 @@ pub fn inspect(path: &Path, format: Format) -> Result<Inspection, FormatError> {
         Format::Cbz => cbz::inspect(path)?,
         Format::Cbt => cbt::inspect(path)?,
         Format::Cbr | Format::Cb7 => libarchive::inspect(path)?,
-        // A book whose package can't be read is still served as a file, as
-        // before metadata existed, just without metadata.
-        Format::Epub => (Vec::new(), epub::metadata(path).unwrap_or_default()),
-        Format::Pdf => (Vec::new(), pdf::metadata(path).unwrap_or_default()),
-        Format::Mobi | Format::Azw3 => (Vec::new(), mobi::metadata(path).unwrap_or_default()),
-        Format::Fb2 => (Vec::new(), fb2::metadata(path).unwrap_or_default()),
+        // A book whose container can't be opened fails, since no reader
+        // could open it either. One that opens but describes itself badly is
+        // still listed, just without metadata.
+        Format::Epub => (Vec::new(), described(epub::metadata(path))?),
+        Format::Pdf => (Vec::new(), described(pdf::metadata(path))?),
+        Format::Mobi | Format::Azw3 => (Vec::new(), described(mobi::metadata(path))?),
+        Format::Fb2 => (Vec::new(), described(fb2::metadata(path))?),
         Format::Txt => (Vec::new(), text::plain_metadata(path).unwrap_or_default()),
         Format::Markdown => (
             Vec::new(),
@@ -255,6 +256,15 @@ pub fn inspect(path: &Path, format: Format) -> Result<Inspection, FormatError> {
         pages,
         metadata,
     })
+}
+
+/// A book's metadata, or none when only its description is too large to
+/// read. Any other failure means the book itself can't be opened.
+fn described(metadata: Result<Metadata, FormatError>) -> Result<Metadata, FormatError> {
+    match metadata {
+        Err(FormatError::EntryTooLarge { .. }) => Ok(Metadata::default()),
+        other => other,
+    }
 }
 
 /// Reads one page's image bytes straight from its offset in the archive,
