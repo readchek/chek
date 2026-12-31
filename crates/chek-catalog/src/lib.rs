@@ -54,6 +54,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0020_content_ratings.sql"),
     include_str!("../migrations/0021_extension_formats.sql"),
     include_str!("../migrations/0022_extension_comments.sql"),
+    include_str!("../migrations/0023_public_extension_catalog.sql"),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -1014,4 +1015,64 @@ pub(crate) fn record_details(
         ])?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod public_catalog_migration_tests {
+    use super::*;
+
+    const OLD: &str = "https://chek.page/extensions/index.json";
+    const NEW: &str = "https://extensions.chek.page/index.json";
+
+    /// A database as a server before the public catalog left it, changed by
+    /// `before`, then brought up to date.
+    fn upgraded(before: &str) -> Vec<(String, Option<String>)> {
+        let conn = Connection::open_in_memory().expect("a database");
+        let moved = MIGRATIONS
+            .iter()
+            .position(|sql| sql.contains(NEW))
+            .expect("the migration that lists the public catalog");
+        for sql in &MIGRATIONS[..moved] {
+            conn.execute_batch(sql).expect("an earlier migration");
+        }
+        conn.execute_batch(before)
+            .expect("the server's own changes");
+        conn.execute_batch(MIGRATIONS[moved])
+            .expect("the migration");
+        let mut rows = conn
+            .prepare("SELECT url, fetched_at FROM extension_repository WHERE owner_id IS NULL ORDER BY id")
+            .expect("a query");
+        rows.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("rows")
+            .collect::<std::result::Result<_, _>>()
+            .expect("repositories")
+    }
+
+    /// The old address lists nothing, so a server still on it would offer
+    /// no sites. It moves to the public catalog, unread, so the server
+    /// reads the new address at its next start.
+    #[test]
+    fn a_server_on_the_old_address_lists_the_public_catalog() {
+        let read = r#"UPDATE extension_repository SET "index" = '{}', fetched_at = '2026-01-01T00:00:00Z'"#;
+        assert_eq!(upgraded(read), [(NEW.to_owned(), None)]);
+    }
+
+    #[test]
+    fn a_server_whose_admin_removed_the_repository_stays_without_one() {
+        assert_eq!(upgraded("DELETE FROM extension_repository"), []);
+    }
+
+    #[test]
+    fn a_server_that_already_lists_the_public_catalog_is_left_alone() {
+        let added = format!(
+            "INSERT INTO extension_repository (url, fetched_at) VALUES ('{NEW}', '2026-01-01T00:00:00Z')"
+        );
+        assert_eq!(
+            upgraded(&added),
+            [
+                (OLD.to_owned(), None),
+                (NEW.to_owned(), Some("2026-01-01T00:00:00Z".to_owned())),
+            ]
+        );
+    }
 }
