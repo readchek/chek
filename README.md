@@ -132,12 +132,13 @@ To set up without a browser, use the API:
    ```
 
 3. **Add a library.** Send the token as `Authorization: Bearer <token>` on
-   every other request.
+   every other request. The path is the folder as the server sees it, which in
+   the Docker command above is `/library`.
 
    ```sh
    curl -X POST localhost:8080/api/v1/libraries -H "Authorization: Bearer $TOKEN" \
      -H 'content-type: application/json' \
-     -d '{"name": "Comics", "path": "/path/to/comics"}'
+     -d '{"name": "Comics", "path": "/library"}'
    curl localhost:8080/api/v1/libraries/1/publications -H "Authorization: Bearer $TOKEN"
    ```
 
