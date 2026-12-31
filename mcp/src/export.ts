@@ -4,6 +4,7 @@ import { dirname, join } from "node:path";
 import { zipSync } from "fflate";
 import { PDFDocument } from "pdf-lib";
 import { type ChekClient, safeName } from "./client.ts";
+import { invalid, ToolFailure } from "./errors.ts";
 import { extensionFor, sniffImage, toJpeg } from "./images.ts";
 
 export interface ExportRequest {
@@ -61,7 +62,41 @@ async function mapLimited<T, R>(items: T[], limit: number, task: (item: T) => Pr
  * Saves a whole chapter or publication as one file. Pages become a PDF or CBZ;
  * a chapter that is already a file, such as an EPUB, is saved as it is.
  */
+/** The most pages one export holds, as on the server's own exportChapter. */
+const maxPages = 2000;
+
+const exportArguments = ["publicationId", "extensionId", "chapterId", "format", "title", "outputPath"];
+
+function checkRequest(request: ExportRequest): void {
+	const problems: string[] = [];
+	const unknown = Object.keys(request).filter((name) => !exportArguments.includes(name));
+	if (unknown.length > 0) problems.push(`there's no argument ${unknown.join(" or ")}`);
+	if (request.format !== undefined && request.format !== "pdf" && request.format !== "cbz") {
+		problems.push("format must be pdf or cbz");
+	}
+	const text = (name: "extensionId" | "chapterId" | "title" | "outputPath") =>
+		request[name] === undefined || (typeof request[name] === "string" && request[name] !== "");
+	for (const name of ["extensionId", "chapterId", "title", "outputPath"] as const) {
+		if (!text(name)) problems.push(`${name} must be text`);
+	}
+	const id = request.publicationId;
+	if (id !== undefined && !/^\d+$/.test(String(id))) problems.push("publicationId must be a publication's number");
+	if (id === undefined && !(request.extensionId && request.chapterId)) {
+		problems.push("give publicationId, or extensionId and chapterId");
+	}
+	if (id !== undefined && (request.extensionId || request.chapterId)) {
+		problems.push("give publicationId or extensionId and chapterId, not both");
+	}
+	if (problems.length > 0) {
+		throw invalid(
+			`exportChapter: ${problems.join("; ")}.`,
+			"Publication ids come from searchPublications. Chapter ids come from listRemoteChapters.",
+		);
+	}
+}
+
 export async function exportChapter(client: ChekClient, request: ExportRequest): Promise<ExportResult> {
+	checkRequest(request);
 	const format = request.format ?? "pdf";
 	const publicationId = request.publicationId === undefined ? undefined : String(request.publicationId);
 	let title = request.title;
@@ -101,12 +136,12 @@ export async function exportChapter(client: ChekClient, request: ExportRequest):
 		pageUrls = (content.pages ?? []).toSorted((a, b) => a.index - b.index).map((page) => page.url);
 		fileUrl = content.file?.url;
 	} else {
-		throw new Error("Give publicationId, or extensionId and chapterId");
+		throw invalid("exportChapter: give publicationId, or extensionId and chapterId.");
 	}
 
 	// Books without pages, such as EPUB, are already one file: save it unchanged.
 	if (pageUrls.length === 0) {
-		if (!fileUrl) throw new Error("The chapter has no pages and no file");
+		if (!fileUrl) throw new ToolFailure({ code: "export_failed", message: "The chapter has no pages and no file." });
 		const file = await client.fetch(fileUrl);
 		const extension = fileExtensions[file.mediaType] ?? file.fileName?.split(".").pop() ?? "bin";
 		const path = request.outputPath ?? join(downloadsFolder(), file.fileName ?? `${baseName}.${extension}`);
@@ -120,6 +155,9 @@ export async function exportChapter(client: ChekClient, request: ExportRequest):
 		};
 	}
 
+	if (pageUrls.length > maxPages) {
+		throw new ToolFailure({ code: "export_failed", message: `The chapter has more than ${maxPages} pages.` });
+	}
 	const pages = await mapLimited(pageUrls, 4, async (url) => (await client.fetch(url)).bytes);
 
 	if (format === "cbz") {
@@ -148,7 +186,11 @@ export async function exportChapter(client: ChekClient, request: ExportRequest):
 			converted++;
 		}
 		if (type !== "jpeg" && type !== "png") {
-			throw new Error(`Page ${index + 1} is ${type}, which a PDF can't hold. Export as cbz instead.`);
+			throw new ToolFailure({
+				code: "export_failed",
+				message: `Page ${index + 1} is ${type === "unknown" ? "not an image Chek knows" : `a ${type.toUpperCase()}`}, which a PDF can't hold.`,
+				hint: "Call exportChapter again with format cbz, which keeps the original images.",
+			});
 		}
 		const image = type === "jpeg" ? await pdf.embedJpg(bytes) : await pdf.embedPng(bytes);
 		// One page per image at its own size, so nothing is cropped or scaled.

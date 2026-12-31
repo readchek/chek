@@ -13,6 +13,7 @@
 	"scripts": {
 		"dev": "bun src/main.ts",
 		"typecheck": "tsc --noEmit",
+		"test": "bun test",
 		"build": "bun scripts/build.ts",
 		"prepublishOnly": "bun run typecheck && bun run build"
 	},
