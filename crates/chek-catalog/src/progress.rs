@@ -170,9 +170,10 @@ impl Catalog {
     }
 
     /// Publications `user` has started and not finished, most recently read
-    /// first, starting after `after`. A position at the very end of a publication counts as finished; one without a total
-    /// progression counts as started. Publications that are unavailable or
-    /// in libraries the user can no longer read are left out.
+    /// first, starting after `after`. A position at the very end of a
+    /// publication counts as finished; one without a total progression counts
+    /// as started. Publications that are unavailable or in libraries the user
+    /// can no longer read are left out.
     pub fn continue_reading(
         &self,
         user: &User,
