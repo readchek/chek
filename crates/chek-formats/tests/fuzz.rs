@@ -476,17 +476,81 @@ fn books_that_cannot_be_opened_fail() {
     // Without its last lines there is nothing to rebuild from.
     let end = whole.windows(4).position(|w| w == b"xref").unwrap();
     assert!(read("cut.pdf", &whole[..end]).is_err());
-    let locked = String::from_utf8(whole).unwrap().replace(
-        "/Info 5 0 R >>",
-        &format!(
-            "/Info 5 0 R /Encrypt << /Filter /Standard /V 1 /R 2 /O <{0}> /U <{1}> /P -44 >> \
-             /ID [<00> <00>] >>",
-            "ab".repeat(32),
-            "cd".repeat(32)
-        ),
-    );
-    let locked = read("locked.pdf", locked.as_bytes()).unwrap();
+    let locked = read("locked.pdf", &locked_pdf()).unwrap();
     assert_eq!(locked.metadata.title, None);
+}
+
+/// EPUBs that readers open though their container points at the package
+/// loosely, or not at all. They stay listed, with or without metadata.
+#[test]
+fn loosely_written_epubs_stay_listed() {
+    let dir = tempfile::tempdir().unwrap();
+    let container = |path: &str| {
+        format!("<container><rootfiles><rootfile full-path=\"{path}\"/></rootfiles></container>")
+            .into_bytes()
+    };
+    let utf16: Vec<u8> = "\u{feff}<container><rootfiles><rootfile full-path=\"My Book/a.opf\"/></rootfiles></container>"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let containers = [
+        ("encoded", container("My%20Book/a.opf")),
+        ("case", container("my book/A.OPF")),
+        ("dot", container("./My Book/a.opf")),
+        ("missing-target", container("other.opf")),
+        ("utf16", utf16),
+        ("cut", b"<container><rootfiles><rootfile".to_vec()),
+    ];
+    let package: &[u8] = b"<package><metadata><title>Loose</title></metadata></package>";
+    for (name, container) in containers {
+        let bytes = support::zip_of(&[
+            ("mimetype", b"application/epub+zip", false),
+            ("META-INF/container.xml", &container, true),
+            ("My Book/a.opf", package, true),
+        ]);
+        let path = dir.path().join(format!("{name}.epub"));
+        std::fs::write(&path, bytes).unwrap();
+        chek_formats::inspect(&path, Format::Epub).unwrap_or_else(|e| panic!("{name}: {e}"));
+    }
+}
+
+/// libvips keeps one error text for the whole process, so what one file's
+/// failure says can't decide how another is read at the same time.
+#[test]
+fn locked_pdfs_read_while_other_files_fail() {
+    let dir = tempfile::tempdir().unwrap();
+    let locked = dir.path().join("locked.pdf");
+    std::fs::write(&locked, locked_pdf()).unwrap();
+    let broken = dir.path().join("broken.pdf");
+    std::fs::write(&broken, b"%PDF-1.4\nthe rest never came").unwrap();
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                for _ in 0..300 {
+                    assert!(chek_formats::inspect(&locked, Format::Pdf).is_ok());
+                    assert!(chek_formats::inspect(&broken, Format::Pdf).is_err());
+                }
+            });
+        }
+    });
+}
+
+/// A PDF that asks for a password.
+fn locked_pdf() -> Vec<u8> {
+    let seeds = support::seeds();
+    let whole = seeds.into_iter().find(|s| s.name == "pdf").unwrap().bytes;
+    String::from_utf8(whole)
+        .unwrap()
+        .replace(
+            "/Info 5 0 R >>",
+            &format!(
+                "/Info 5 0 R /Encrypt << /Filter /Standard /V 1 /R 2 /O <{0}> /U <{1}> /P -44 >> \
+                 /ID [<00> <00>] >>",
+                "ab".repeat(32),
+                "cd".repeat(32)
+            ),
+        )
+        .into_bytes()
 }
 
 /// Only the first ComicInfo.xml of a RAR or 7-Zip archive is read; a second

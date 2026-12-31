@@ -31,16 +31,29 @@ pub(crate) fn cover_image(path: &Path) -> Result<Option<Vec<u8>>, FormatError> {
     read_entry(&mut archive, &entry, MAX_ENTRY_BYTES)
 }
 
-/// Reads the book's metadata from its package document. A book with no
-/// package document can't be opened by any reader, so it fails.
+/// Reads the book's metadata from its package document. A book fails only
+/// when its archive can't be opened or holds no package document at all.
+/// Readers find a package document that the container names loosely (percent
+/// encoding, another letter case, UTF-16) or not at all, so a book whose
+/// package can't be reached from here is kept, without metadata.
 pub(crate) fn metadata(path: &Path) -> Result<Metadata, FormatError> {
     let mut archive = ZipArchive::new(BufReader::new(File::open(path)?))?;
-    let Some((_, package)) = package(&mut archive)? else {
-        return Err(FormatError::Invalid(
+    match package(&mut archive) {
+        Ok(Some((_, package))) => Ok(metadata::epub_package(&package)),
+        Ok(None) | Err(_) if has_package(&archive) => Ok(Metadata::default()),
+        Ok(None) => Err(FormatError::Invalid(
             "the EPUB has no package document, so it can't be opened; the file may be cut short",
-        ));
-    };
-    Ok(metadata::epub_package(&package))
+        )),
+        Err(e) => Err(e),
+    }
+}
+
+/// Whether the archive holds a file named like a package document.
+fn has_package<R: Read + std::io::Seek>(archive: &ZipArchive<R>) -> bool {
+    archive
+        .file_names()
+        .flatten()
+        .any(|name| name.trim_end().to_ascii_lowercase().ends_with(".opf"))
 }
 
 /// The package document's path and bytes, found through the container file.
