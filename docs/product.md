@@ -1,6 +1,6 @@
 # Chek product direction
 
-Clarified on 2026-10-08. This document records product intent and the predecessor's
+Clarified on 2026-10-08, and brought up to date on 2026-12-31. This document records product intent and the predecessor's
 behavior as described by the project owner. It is not a feature inventory of the
 code in this repository.
 
@@ -15,26 +15,26 @@ own library and provider; they do not need to adopt Chek's server to use its cli
 
 ## Clients
 
-The new clients are planned to support both:
+The clients are the iOS and iPadOS app, the Android app and the web app, in
+[readchek/app](https://github.com/readchek/app). They read:
 
 - Local files in a wide range of reading formats.
-- Libraries served by Komga, Kavita, Chek's own server, and potentially other providers.
+- Libraries on a Chek server, which can also read Komga and Kavita libraries.
 
-The first new app is iOS. More platforms are planned. The exact file-format list,
-provider support at launch, and delivery sequence are not finalized.
+The apps don't connect to Komga, Kavita or other providers directly. Whether
+they should is open.
 
-Keep the reading experience clear and familiar across sources. Where a provider
-has extra features, clients should expose them only when supported. The capability
-contract for the new system remains a design decision.
+Keep the reading experience clear and familiar across sources. Where a source
+has extra features, clients expose them only when supported.
 
 ## Chek server
 
-Chek's backend is planned to be open-source and serve as a library server in its
-own right, in the same category as Komga and Kavita. It is not just a translation
-layer for another service.
+Chek's server is open source and is a library server in its own right, in the
+same category as Komga and Kavita. It is not just a translation layer for
+another service.
 
-An extension or import mechanism is planned, but its contracts, supported sources,
-and packaging are not decided. Personal integrations can remain in separate private
+Sources are added as WebAssembly extensions from extension repositories; see
+[server design](server.md). Personal integrations can remain in separate private
 repositories; they are not part of the public product promise or required to use
 Chek.
 
@@ -55,14 +55,14 @@ Lead with the reader and the freedom to choose a source:
 
 > Your books and comics. Your choice of source.
 
-Explain local files and server libraries early. Name Komga, Kavita, and Chek's own
-server as planned choices. Manga and manhwa can provide the visual personality,
+Explain local files and server libraries early. Name Chek's own server, with
+Komga and Kavita read through it. Manga and manhwa can provide the visual personality,
 but the copy should also make e-book reading clear.
 
 Introduce the project plainly, rather than selling a service. Keep the tone
 personal, useful, and inviting. Explain what the reader does and what is being
 built. Avoid sales funnels, inflated benefit claims, and SaaS-style pitches.
 
-Call the new clients and server work in development. Avoid presenting concept
-screens as app screenshots or claiming an undecided file-format list. Historical
+Avoid presenting concept screens as app screenshots or claiming formats that
+haven't shipped. Historical
 translator details and personal integration plans are not landing-page messaging.
