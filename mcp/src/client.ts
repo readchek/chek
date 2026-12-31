@@ -51,10 +51,21 @@ export function safeName(name: string): string {
  * folder or `..` in it must not reach the path.
  */
 function suggestedName(disposition: string): string | undefined {
-	const raw = /filename\*?=(?:UTF-8'')?"?([^";]+)"?/i.exec(disposition)?.[1];
+	// `filename*` holds the full name, and `filename` one with letters outside ASCII replaced.
+	const encoded = /filename\*=UTF-8''([^";\s]+)/i.exec(disposition)?.[1];
+	const plain = /filename="?([^";]+)"?/i.exec(disposition)?.[1];
+	const raw = (encoded && decoded(encoded)) || plain;
 	if (!raw) return undefined;
 	const name = basename(raw.replaceAll("\\", "/"));
 	return name === "" || name === "." || name === ".." ? undefined : safeName(name);
+}
+
+function decoded(encoded: string): string | undefined {
+	try {
+		return decodeURIComponent(encoded);
+	} catch {
+		return undefined;
+	}
 }
 
 /** A response from the server, with its body read as bytes. */

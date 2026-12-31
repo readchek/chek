@@ -46,6 +46,14 @@ const server = Bun.serve({
 		if (path === "/api/v1/recently-added") return json({ items: [] });
 		if (path === "/api/v1/me/extensions") return json({ code: "unavailable", message: "extensions are off" }, 503);
 		if (path === "/api/v1/publications/3") return json({ id: 3, title: "Test Comic 1", series: { title: "Test Comic" } });
+		if (path === "/api/v1/publications/3/file") {
+			return new Response("book", {
+				headers: {
+					"content-type": "application/epub+zip",
+					"content-disposition": `attachment; filename="Caf_.epub"; filename*=UTF-8''Caf%C3%A9.epub`,
+				},
+			});
+		}
 		if (path === "/api/v1/publications/3/pages") return json({ items: [{ index: 0 }, { index: 1 }] });
 		if (path.startsWith("/api/v1/publications/3/pages/")) return new Response(png, { headers: { "content-type": "image/png" } });
 		if (path === "/api/v1/publications/3/progress" && request.method === "PUT") {
@@ -181,6 +189,11 @@ test("getOverview fails once, not in every part, when nobody is signed in", asyn
 	const signedOut = new ChekClient(async () => ({ baseUrl: base, token: "old" }));
 	const result = await callTool(signedOut, "getOverview", {});
 	expect(result.structuredContent?.error.code).toBe("unauthorized");
+});
+
+test("a downloaded file keeps the letters outside ASCII in its name", async () => {
+	const result = await call("getPublicationFile", { publicationId: 3 });
+	expect(textOf(result)).toContain("Café.epub");
 });
 
 test("exportChapter writes every page into one CBZ", async () => {
