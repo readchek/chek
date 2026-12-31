@@ -24,8 +24,8 @@ const APP_POLICY: &str = "default-src 'self'; connect-src 'self' https:; img-src
 /// The book reader's frame shows a publication's own pages. It runs in a
 /// sandbox of its own origin, takes the book's styles, images and fonts as
 /// blob URLs, runs only the reader's scripts, and reaches nothing on the
-/// network. Only the app may frame it. [`frame_policy`] names the server's
-/// address beside `'self'`.
+/// network. Only the app may frame it. [`frame_policy`] adds the server's
+/// address to it.
 const FRAME_POLICY: &str = "default-src 'none'; script-src 'self'; style-src 'unsafe-inline' blob:; img-src blob: data:; font-src blob: data:; media-src blob:; base-uri 'none'; form-action 'none'; frame-ancestors 'self'";
 
 /// Serves the app's build from `dir`. `public_url` is `CHEK_PUBLIC_URL`.
@@ -38,7 +38,9 @@ pub fn router(dir: &Path, public_url: Option<&Url>) -> Router<AppState> {
             .precompressed_br()
             .precompressed_gzip(),
     );
-    let public = public_url.map(|url| url.origin().ascii_serialization());
+    let public = public_url
+        .filter(|url| url.scheme() == "http")
+        .map(|url| url.origin().ascii_serialization());
     Router::new()
         .route("/api/{*rest}", axum::routing::any(missing))
         .route("/opds/{*rest}", axum::routing::any(missing))
@@ -54,10 +56,11 @@ async fn missing(request: Request) -> ApiError {
 }
 
 /// `FRAME_POLICY` with the server's own address beside `'self'` in
-/// `script-src`. In a sandboxed frame `'self'` matches nothing before Safari
-/// 26.5, so without the address the reader's scripts don't load and books
-/// are blank. The address is `CHEK_PUBLIC_URL` when set, and what the
-/// request was sent to, since a server is often opened at home by another.
+/// `script-src`, when it's opened over plain http. Before Safari 26.5
+/// `'self'` in a sandboxed frame doesn't match an http address, so without
+/// it the reader's scripts don't load and books are blank. The address is
+/// `CHEK_PUBLIC_URL` when set, and what the request was sent to, since a
+/// server is often opened at home by another.
 fn frame_policy(public: Option<&str>, headers: &HeaderMap) -> HeaderValue {
     let mut scripts = "script-src 'self'".to_owned();
     let asked = asked_address(headers);
@@ -69,24 +72,27 @@ fn frame_policy(public: Option<&str>, headers: &HeaderMap) -> HeaderValue {
         .unwrap_or(HeaderValue::from_static(FRAME_POLICY))
 }
 
-/// The address in the request's `Host`. The visitor writes that header, so
-/// one that isn't a plain host and port is left out: a space, `;` or `*`
-/// would change what the policy allows. `X-Forwarded-Host` isn't read,
-/// because a cache may keep an answer without telling two of them apart.
-/// `http` also covers the same host over https, for a proxy that doesn't
-/// send `X-Forwarded-Proto`.
+/// The http address in the request's `Host`, unless a proxy says the page is
+/// on https. The visitor writes that header, so one that isn't a plain host
+/// and port is left out: a space, `;` or `*` would change what the policy
+/// allows. `X-Forwarded-Host` isn't read, because a cache may keep an answer
+/// without telling two of them apart.
 fn asked_address(headers: &HeaderMap) -> Option<String> {
+    if headers
+        .get("x-forwarded-proto")
+        .is_some_and(|scheme| scheme == "https")
+    {
+        return None;
+    }
     let host = headers.get(header::HOST)?.to_str().ok()?;
     let (name, port) = host.split_once(':').unwrap_or((host, "80"));
     let plain = !name.is_empty()
         && name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
+        && port.bytes().all(|b| b.is_ascii_digit())
         && port.parse::<u16>().is_ok();
-    let https = headers
-        .get("x-forwarded-proto")
-        .is_some_and(|scheme| scheme == "https");
-    plain.then(|| format!("{}://{host}", if https { "https" } else { "http" }))
+    plain.then(|| format!("http://{host}"))
 }
 
 async fn headers(State(public): State<Option<String>>, request: Request, next: Next) -> Response {
