@@ -1065,6 +1065,10 @@ paths:
         its extension, moved into place and recorded like any file the scan
         finds. If a scan of the library is running, recording waits for it,
         and after 20 seconds the response is 202 while recording carries on.
+        An upload is safe to send again: when the path already holds the same
+        bytes the response is 200 with its publication, and an upload that
+        was cut off leaves nothing behind. Send `Content-Length` so a file
+        that differs in size is refused before its body is read.
       requestBody:
         required: true
         content:
@@ -1079,6 +1083,14 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "201":
           description: The file was stored and recorded.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/PublicationSummary"
+        "200":
+          description: >-
+            The path already held a file with the same bytes, such as from an
+            earlier try of this upload. Nothing was written.
           content:
             application/json:
               schema:
@@ -1102,7 +1114,8 @@ paths:
           $ref: "#/components/responses/NotFound"
         "409":
           description: >-
-            A file already exists at that path (`file_exists`), or the server
+            A file with other contents already exists at that path
+            (`file_exists`), or the server
             can't write to the library's folder (`library_read_only`).
           content:
             application/json:

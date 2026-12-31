@@ -1,0 +1,80 @@
+name: Fuzz
+
+# Reads damaged files of every format for longer than a pull request's tests
+# do, with a new sequence each week. The pull request run in ci.yml uses a
+# fixed sequence, so it only fails on a change that breaks a reader; this one
+# looks for inputs nobody has tried yet. See docs/fuzzing.md.
+on:
+  schedule:
+    - cron: "17 3 * * 1"
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: Minutes of coverage-guided fuzzing
+        default: "10"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  damaged-files:
+    name: Damaged files
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.97
+      - uses: Swatinem/rust-cache@v2
+      - uses: awalsh128/cache-apt-pkgs-action@v1
+        with:
+          packages: libvips-dev libarchive-dev
+          version: 1
+      - name: Read 20,000 damaged files per seed
+        run: |
+          export CHEK_FUZZ_SEED="$GITHUB_RUN_ID"
+          echo "CHEK_FUZZ_SEED=$CHEK_FUZZ_SEED"
+          CHEK_FUZZ_ITERATIONS=20000 cargo test --locked -p chek-formats --test fuzz 2> stderr.log \
+            || { grep -v 'VIPS\|GLib' stderr.log | tail -n 60; exit 1; }
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: damaged-files-failures
+          path: target/tmp/fuzz-failures
+          if-no-files-found: ignore
+
+  coverage-guided:
+    name: Coverage-guided
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@nightly
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: fuzz
+      - uses: awalsh128/cache-apt-pkgs-action@v1
+        with:
+          packages: libvips-dev libarchive-dev
+          version: 1
+      - run: cargo install cargo-fuzz --locked
+      - name: Write the seed corpus
+        run: CHEK_FUZZ_CORPUS="$PWD/fuzz/corpus/read_file" cargo test -p chek-formats --test fuzz write_corpus
+      - name: Fuzz
+        working-directory: fuzz
+        run: |
+          cargo fuzz run read_file -- -max_len=8192 -timeout=30 -rss_limit_mb=4096 \
+            -max_total_time=$(( ${{ inputs.minutes || 10 }} * 60 )) 2> stderr.log \
+            || { grep -v 'VIPS\|GLib' stderr.log | tail -n 80; exit 1; }
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: coverage-guided-failures
+          path: fuzz/artifacts
+          if-no-files-found: ignore

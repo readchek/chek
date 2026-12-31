@@ -514,6 +514,33 @@ fn scan_file_guarded(
     })
 }
 
+/// The start of the hidden name an upload is received under, next to its
+/// destination.
+pub const UPLOAD_PREFIX: &str = ".chek-upload-";
+
+/// Longer than any upload takes, so a file this old was left by a server
+/// that stopped mid-upload.
+const STALE_UPLOAD: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
+
+/// Removes an upload's temporary file once it is a day old. An upload
+/// removes its own when it ends, unless the server is killed first.
+fn remove_stale_upload(path: &Path) {
+    let old = fs::symlink_metadata(path)
+        .ok()
+        .filter(fs::Metadata::is_file)
+        .and_then(|m| m.modified().ok())
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|age| age > STALE_UPLOAD);
+    if old {
+        match fs::remove_file(path) {
+            Ok(()) => info!(path = %path.display(), "removed an upload left unfinished"),
+            Err(e) => {
+                warn!(path = %path.display(), error = %e, "cannot remove an unfinished upload")
+            }
+        }
+    }
+}
+
 type Candidates = (Vec<(PathBuf, String, Format)>, Vec<ScanFailure>);
 
 /// Walks the folder and returns each supported file with its path relative to
@@ -535,7 +562,13 @@ fn list_candidates(root: &Path) -> Result<Candidates, ScanError> {
     let walker = walkdir::WalkDir::new(root)
         .follow_links(false)
         .into_iter()
-        .filter_entry(|e| e.depth() == 0 || !e.file_name().to_string_lossy().starts_with('.'));
+        .filter_entry(|e| {
+            let name = e.file_name().to_string_lossy();
+            if e.depth() > 0 && name.starts_with(UPLOAD_PREFIX) {
+                remove_stale_upload(e.path());
+            }
+            e.depth() == 0 || !name.starts_with('.')
+        });
     for entry in walker {
         let entry = match entry {
             Ok(entry) => entry,

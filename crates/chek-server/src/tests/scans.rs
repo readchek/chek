@@ -46,6 +46,20 @@ async fn a_scan_lists_each_file_it_could_not_read_and_reads_the_rest() {
             ("cover.jpg", b"not read at all"),
         ],
     );
+    // Left by a server killed mid-upload two days ago, and by an upload
+    // going on now.
+    let stale = folder.join("Series/.chek-upload-0011223344556677.cbz");
+    let current = folder.join("Series/.chek-upload-8899aabbccddeeff.cbz");
+    for path in [&stale, &current] {
+        std::fs::write(path, cut).unwrap();
+    }
+    let two_days_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 86_400);
+    std::fs::File::options()
+        .write(true)
+        .open(&stale)
+        .unwrap()
+        .set_modified(two_days_ago)
+        .unwrap();
     let library = server.folder_library(&admin, "Mixed", &folder).await;
 
     // The scan succeeds, reads the good file and counts the rest.
@@ -63,6 +77,8 @@ async fn a_scan_lists_each_file_it_could_not_read_and_reads_the_rest() {
     assert_eq!(state["scan"]["failures"], 4, "{state}");
     let publications = server.publications(&admin, library).await;
     assert_eq!(publications.len(), 1, "{publications:?}");
+    assert!(!stale.exists(), "the scan clears an upload left unfinished");
+    assert!(current.exists(), "an upload under way is left alone");
     let good_id = publications[0]["id"].as_i64().unwrap();
 
     // Each one is named with a reason, in path order.
