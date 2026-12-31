@@ -48,7 +48,9 @@ const server = Bun.serve({
 		if (path === "/api/v1/publications/3") return json({ id: 3, title: "Test Comic 1", series: { title: "Test Comic" } });
 		if (path === "/api/v1/publications/3/pages") return json({ items: [{ index: 0 }, { index: 1 }] });
 		if (path.startsWith("/api/v1/publications/3/pages/")) return new Response(png, { headers: { "content-type": "image/png" } });
-		if (path === "/api/v1/publications/3/progress" && request.method === "PUT") return new Response(null, { status: 204 });
+		if (path === "/api/v1/publications/3/progress" && request.method === "PUT") {
+			return json({ code: "progress_conflict", message: "progress is at revision 4, not 0", current: { revision: 4 } }, 409);
+		}
 		return json({ code: "not_found", message: `nothing at ${path}` }, 404);
 	},
 });
@@ -120,6 +122,13 @@ test("the server's refusal comes back with its code, status and a hint", async (
 		message: "Chek answered 404: nothing at /api/v1/publications/999",
 	});
 	expect(result.structuredContent?.error.hint).toContain("searchPublications");
+});
+
+test("a refusal keeps what else the server said", async () => {
+	const result = await call("saveProgress", { publicationId: 3, body: { expectedRevision: 0, locator: { href: "1", type: "image/png" } } });
+	expect(result.structuredContent?.error).toMatchObject({ code: "progress_conflict", status: 409, details: { current: { revision: 4 } } });
+	expect(textOf(result)).toContain('{"current":{"revision":4}}');
+	expect(textOf(result)).toContain("getProgress");
 });
 
 test("an ended session says how to sign in again", async () => {

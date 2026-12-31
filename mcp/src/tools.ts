@@ -297,7 +297,12 @@ function text(value: string): ToolResult {
 /** A failure as MCP expects it: `isError`, the message and hint as text, and the same as data. */
 export function failure(error: ToolError): ToolResult {
 	return {
-		content: [{ type: "text", text: error.hint ? `${error.message}\n\n${error.hint}` : error.message }],
+		content: [
+			{
+				type: "text",
+				text: [error.message, error.details && JSON.stringify(error.details), error.hint].filter(Boolean).join("\n\n"),
+			},
+		],
 		isError: true,
 		structuredContent: { error },
 	};

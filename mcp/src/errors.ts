@@ -10,6 +10,8 @@ export interface ToolError {
 	status?: number;
 	operationId?: string;
 	hint?: string;
+	/** What else the server said, such as `current` on a `progress_conflict`. */
+	details?: Record<string, unknown>;
 }
 
 /** Codes for failures that happen before the server answers. */

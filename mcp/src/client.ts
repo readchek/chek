@@ -71,18 +71,21 @@ export class ChekError extends ToolFailure {
 		readonly status: number,
 		readonly body: string,
 	) {
-		let parsed: { code?: unknown; message?: unknown } = {};
+		let parsed: { code?: unknown; message?: unknown; [key: string]: unknown } = {};
 		try {
-			parsed = JSON.parse(body) as typeof parsed;
+			const value: unknown = JSON.parse(body);
+			if (value !== null && typeof value === "object" && !Array.isArray(value)) parsed = value as typeof parsed;
 		} catch {
 			// Not every refusal is JSON, such as a proxy's error page.
 		}
 		const code = typeof parsed.code === "string" ? parsed.code : status === 401 ? "unauthorized" : `http_${status}`;
 		const said = typeof parsed.message === "string" ? parsed.message : body.slice(0, 500) || "(no body)";
+		const { code: _code, message: _message, ...details } = parsed;
 		super({
 			code,
 			status,
 			message: `Chek answered ${status}: ${said}`,
+			...(Object.keys(details).length > 0 ? { details } : {}),
 			...(status === 401 ? { hint: `The session has ended. ${signInHint}` } : {}),
 		});
 	}

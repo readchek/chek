@@ -91,7 +91,7 @@ A failed call has `isError`, a message, and the same failure as data in `structu
 | `unreachable`, `timed_out` | The server didn't answer |
 | `export_failed` | A chapter couldn't be made into one file |
 
-`status` and `operationId` are present when they apply. `hint` says what to try next.
+`status` and `operationId` are present when they apply. `hint` says what to try next. `details` holds what else the server said, such as the `current` position on a `progress_conflict`.
 
 ## Prompts
 

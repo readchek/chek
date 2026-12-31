@@ -3123,7 +3123,8 @@ paths:
         `structuredContent.error`: `code` (this API's error code, or
         `invalid_arguments`, `unknown_operation`, `unsupported` or
         `export_failed`), `message`, and where they apply `status`,
-        `operationId` and `hint`. `prompts/list` and `prompts/get` offer
+        `operationId`, `hint` and `details` (the error's other fields, such
+        as `current`). `prompts/list` and `prompts/get` offer
         ready-made requests such as `reading-now`.
         Without a valid token the answer is 401 with
         `WWW-Authenticate: Bearer resource_metadata="…"` (RFC 9728).

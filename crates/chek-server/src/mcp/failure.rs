@@ -12,6 +12,8 @@ pub struct Failure {
     status: Option<u16>,
     operation_id: Option<String>,
     hint: Option<String>,
+    /// What else the API said, such as `current` on a `progress_conflict`.
+    details: Option<Value>,
 }
 
 impl Failure {
@@ -22,6 +24,7 @@ impl Failure {
             status: None,
             operation_id: None,
             hint: None,
+            details: None,
         }
     }
 
@@ -50,7 +53,16 @@ impl Failure {
             Some(message) => message.to_owned(),
             None => String::from_utf8_lossy(body).chars().take(500).collect(),
         };
+        let details = match parsed {
+            Value::Object(mut object) => {
+                object.remove("code");
+                object.remove("message");
+                (!object.is_empty()).then_some(Value::Object(object))
+            }
+            _ => None,
+        };
         Self {
+            details,
             hint: hint_for(&code, operation_id),
             code,
             message: format!("Chek answered {status}: {said}"),
@@ -65,10 +77,13 @@ impl Failure {
 
     /// The tool result MCP expects for a failure.
     pub fn into_result(self) -> Value {
-        let text = match &self.hint {
-            Some(hint) => format!("{}\n\n{hint}", self.message),
-            None => self.message.clone(),
-        };
+        let mut text = self.message.clone();
+        if let Some(details) = &self.details {
+            text.push_str(&format!("\n\n{details}"));
+        }
+        if let Some(hint) = &self.hint {
+            text.push_str(&format!("\n\n{hint}"));
+        }
         let mut error = Map::new();
         error.insert("code".to_owned(), json!(self.code));
         error.insert("message".to_owned(), json!(self.message));
@@ -80,6 +95,9 @@ impl Failure {
         }
         if let Some(hint) = self.hint {
             error.insert("hint".to_owned(), json!(hint));
+        }
+        if let Some(details) = self.details {
+            error.insert("details".to_owned(), details);
         }
         json!({
             "content": [{ "type": "text", "text": text }],
