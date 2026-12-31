@@ -6,7 +6,7 @@ name: MCP
 # settings on npmjs.com name this repository and workflow, so no token is stored.
 on:
   pull_request:
-    paths: ["mcp/**", "openapi.yaml", ".github/workflows/mcp.yml"]
+    paths: ["mcp/**", "openapi.yaml", "crates/chek-server/src/mcp/prompts.json", ".github/workflows/mcp.yml"]
   push:
     branches: [main]
     paths: ["mcp/**", "openapi.yaml", ".github/workflows/mcp.yml"]
@@ -27,6 +27,7 @@ jobs:
       - uses: oven-sh/setup-bun@v2
       - run: bun install --frozen-lockfile
       - run: bun run typecheck
+      - run: bun test
       - run: bun run build
       # The published bundle runs on Node, so start it there.
       - uses: actions/setup-node@v5

@@ -187,8 +187,22 @@ fn read_operations(spec: &Value) -> Vec<Operation> {
 impl Operation {
     /// One line for search results.
     pub fn summary_line(&self) -> String {
+        let mut needed: Vec<&str> = self
+            .parameters
+            .iter()
+            .filter(|p| p.required)
+            .map(|p| p.name.as_str())
+            .collect();
+        if matches!(self.body, Some(Body::Json { required: true, .. })) {
+            needed.push("body");
+        }
+        let needs = if needed.is_empty() {
+            String::new()
+        } else {
+            format!(" Needs {}.", needed.join(", "))
+        };
         format!(
-            "{}: {} {} ({}). {}",
+            "{}: {} {} ({}). {}.{needs}",
             self.id, self.method, self.path, self.tag, self.summary
         )
     }

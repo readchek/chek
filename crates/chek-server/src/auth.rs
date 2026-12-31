@@ -217,7 +217,7 @@ pub async fn prepare_setup(
         let token = match configured {
             Some(token) => {
                 warn!(
-                    "no accounts yet; create the first admin with POST /api/v1/setup and CHEK_SETUP_TOKEN"
+                    "no accounts yet; open /admin on this server in a browser and enter CHEK_SETUP_TOKEN to create the first admin, or send it to POST /api/v1/setup"
                 );
                 token
             }
@@ -225,7 +225,7 @@ pub async fn prepare_setup(
                 let token = random_token();
                 warn!(
                     setup_token = %token,
-                    "no accounts yet; create the first admin with POST /api/v1/setup and this setup token"
+                    "no accounts yet; open /admin on this server in a browser and enter this setup token to create the first admin, or send it to POST /api/v1/setup"
                 );
                 token
             }
