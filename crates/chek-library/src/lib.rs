@@ -663,10 +663,9 @@ fn list_candidates(
         let entry = match entry {
             Ok(entry) => entry,
             Err(e) => {
-                let path = e.path().map_or_else(
-                    || root.display().to_string(),
-                    |p| lossy_relative(root, p),
-                );
+                let path = e
+                    .path()
+                    .map_or_else(|| root.display().to_string(), |p| lossy_relative(root, p));
                 fail(path, format!("cannot be listed: {e}"));
                 continue;
             }

@@ -54,17 +54,12 @@ pub fn cover_thumbnail(
     // libvips decodes lazily, reading the source while the JPEG is written, so
     // `source` has to outlive the save below.
     let image = match &source {
-        Source::Bytes(bytes) => {
-            require_raster(bytes)?;
-            let header = VipsImage::new_from_buffer(bytes, "").map_err(vips_error)?;
-            ops::thumbnail_buffer(bytes, target_size(&header)?)
-        }
+        Source::Bytes(bytes) => thumbnail_of_bytes(bytes)?,
         Source::File(path) => {
             let header = VipsImage::new_from_file(path).map_err(vips_error)?;
-            ops::thumbnail(path, target_size(&header)?)
+            ops::thumbnail(path, target_size(&header)?).map_err(vips_error)?
         }
-    }
-    .map_err(vips_error)?;
+    };
     let jpeg = image
         .image_write_to_buffer(&format!(".jpg[Q={COVER_QUALITY},strip,optimize-coding]"))
         .map_err(vips_error)?;
@@ -77,12 +72,33 @@ pub fn cover_thumbnail(
 /// server made.
 pub fn cover_from_image(bytes: &[u8]) -> Result<Vec<u8>, FormatError> {
     vips()?;
-    require_raster(bytes)?;
-    let header = VipsImage::new_from_buffer(bytes, "").map_err(vips_error)?;
-    let image = ops::thumbnail_buffer(bytes, target_size(&header)?).map_err(vips_error)?;
+    let image = thumbnail_of_bytes(bytes)?;
     image
         .image_write_to_buffer(&format!(".jpg[Q={COVER_QUALITY},strip,optimize-coding]"))
         .map_err(vips_error)
+}
+
+const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+
+/// Shrinks an image held in memory to cover size. The result decodes lazily,
+/// so `bytes` has to outlive it.
+fn thumbnail_of_bytes(bytes: &[u8]) -> Result<VipsImage, FormatError> {
+    require_raster(bytes)?;
+    let header = VipsImage::new_from_buffer(bytes, "").map_err(vips_error)?;
+    let size = target_size(&header)?;
+    if bytes.starts_with(PNG_SIGNATURE) {
+        // A PNG whose data ends early must fail on its first missing row.
+        // By default libvips 8.16 logs a warning for every such row and
+        // carries on, so a few bytes declaring millions of rows kept a scan
+        // worker busy for minutes writing warnings. PNG has no shrink on
+        // load, so thumbnailing the loaded image costs the same.
+        let image = VipsImage::new_from_buffer(bytes, "[access=sequential,fail_on=truncated]")
+            .map_err(vips_error)?;
+        ops::thumbnail_image(&image, size)
+    } else {
+        ops::thumbnail_buffer(bytes, size)
+    }
+    .map_err(vips_error)
 }
 
 enum Source<'a> {
@@ -115,15 +131,14 @@ fn target_size(image: &VipsImage) -> Result<i32, FormatError> {
 /// pages come in. libvips would also load SVG and, through ImageMagick, many
 /// formats that were never meant for files from strangers.
 fn require_raster(bytes: &[u8]) -> Result<(), FormatError> {
-    let brand = bytes.get(4..12).unwrap_or_default();
     let known = bytes.starts_with(&[0xff, 0xd8, 0xff])
-        || bytes.starts_with(b"\x89PNG\r\n\x1a\n")
+        || bytes.starts_with(PNG_SIGNATURE)
         || bytes.starts_with(b"GIF87a")
         || bytes.starts_with(b"GIF89a")
         || (bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP"))
-        // AVIF, in an ISO media file.
-        || brand == b"ftypavif"
-        || brand == b"ftypavis"
+        || bytes.starts_with(b"II*\0")
+        || bytes.starts_with(b"MM\0*")
+        || is_iso_image(bytes)
         // JPEG XL, bare or in its container.
         || bytes.starts_with(&[0xff, 0x0a])
         || bytes.starts_with(b"\0\0\0\x0cJXL \r\n\x87\n");
@@ -131,9 +146,31 @@ fn require_raster(bytes: &[u8]) -> Result<(), FormatError> {
         Ok(())
     } else {
         Err(FormatError::Image(
-            "the cover is not a JPEG, PNG, WebP, GIF, AVIF or JPEG XL image".to_owned(),
+            "the cover is not a JPEG, PNG, WebP, GIF, AVIF, HEIC, TIFF or JPEG XL image".to_owned(),
         ))
     }
+}
+
+/// Whether the bytes open with the file type box of an AVIF or HEIC image.
+/// The box's size is checked as well as its name, because the eight bytes
+/// `ftypavif` alone can follow four bytes that start a text format such as
+/// SVG, which libvips would then load. A real box is a few dozen bytes long,
+/// so its size starts with zero bytes no text format has.
+fn is_iso_image(bytes: &[u8]) -> bool {
+    const BRANDS: [&[u8; 4]; 6] = [b"avif", b"avis", b"mif1", b"msf1", b"heic", b"heix"];
+    let (Some(size), Some(name), Some(brand)) = (
+        bytes.first_chunk::<4>().map(|b| u32::from_be_bytes(*b)),
+        bytes.get(4..8),
+        bytes.get(8..12),
+    ) else {
+        return false;
+    };
+    // A header, a brand, a version and then compatible brands of four bytes.
+    (16..=4096).contains(&size)
+        && size % 4 == 0
+        && size as usize <= bytes.len()
+        && name == b"ftyp"
+        && BRANDS.iter().any(|b| brand == *b)
 }
 
 /// Starts libvips once per process. Each call runs on a single libvips

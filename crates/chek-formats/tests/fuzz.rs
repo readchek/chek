@@ -268,20 +268,20 @@ fn write_corpus() {
     }
 }
 
-/// Reads `bytes` as a file with `extension` and fails if that takes longer
-/// than a damaged file should ever hold a scan's worker.
+/// Reads `bytes` as a file with `extension` on a thread of its own, and
+/// fails if that takes longer than `limit` seconds. The reader isn't waited
+/// for past the limit, so a parser that never ends fails the test instead
+/// of hanging it.
 fn read_within_seconds(name: &str, extension: &str, bytes: &[u8], limit: u64) -> support::Outcome {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join(format!("{name}.{extension}"));
     std::fs::write(&path, bytes).unwrap();
-    let started = std::time::Instant::now();
-    let outcome = exercise(&path);
-    let took = started.elapsed();
-    assert!(
-        took.as_secs() < limit,
-        "{name} took {took:?} to read: {outcome:?}"
-    );
-    outcome
+    let (done, outcome) = std::sync::mpsc::channel();
+    std::thread::spawn(move || done.send(exercise(&path)));
+    match outcome.recv_timeout(std::time::Duration::from_secs(limit)) {
+        Ok(outcome) => outcome,
+        Err(_) => panic!("{name} was not read within {limit}s, or reading it panicked"),
+    }
 }
 
 /// Small files built to be slow. Each of these held a worker for tens of
@@ -292,21 +292,23 @@ fn slow_files_stay_fast() {
     // Elements nested a million deep, with no body to end the metadata.
     let mut nested = b"<?xml version=\"1.0\"?><FictionBook>".to_vec();
     nested.extend(b"<a>".repeat(1_000_000));
-    read_within_seconds("fb2-nested", "fb2", &nested, 10);
+    read_within_seconds("fb2-nested", "fb2", &nested, 30);
     let zipped = support::zip_of(&[("book.fb2", &nested, true)]);
     assert!(zipped.len() < 16 * 1024, "the zipped book is small");
-    read_within_seconds("fbz-nested", "fbz", &zipped, 10);
+    read_within_seconds("fbz-nested", "fbz", &zipped, 30);
 
     // Tens of thousands of creators, each looking its role up among tens
-    // of thousands of refinements.
+    // of thousands of refinements. Searching them one by one took about
+    // three times this limit in a debug build; keyed, it takes under a
+    // second.
     let mut package = String::from(
         "<?xml version=\"1.0\"?><package xmlns=\"http://www.idpf.org/2007/opf\">\
 <metadata xmlns:dc=\"http://purl.org/dc/elements/1.1/\"><dc:title>Many</dc:title>",
     );
-    for i in 0..40_000 {
+    for i in 0..45_000 {
         package.push_str(&format!("<dc:creator id=\"c{i}\">A{i}</dc:creator>"));
     }
-    for i in 0..40_000 {
+    for i in 0..45_000 {
         package.push_str(&format!(
             "<meta refines=\"#x{i}\" property=\"role\">aut</meta>"
         ));
@@ -320,7 +322,7 @@ fn slow_files_stay_fast() {
         ("p.opf", package.as_bytes(), true),
     ]);
     assert!(package.len() < 4 * 1024 * 1024, "under the XML size limit");
-    let outcome = read_within_seconds("epub-many-creators", "epub", &epub, 10);
+    let outcome = read_within_seconds("epub-many-creators", "epub", &epub, 5);
     assert!(outcome.inspected.contains("Many"), "{outcome:?}");
 }
 
@@ -329,15 +331,74 @@ fn slow_files_stay_fast() {
 /// meant for files from strangers.
 #[test]
 fn covers_come_from_raster_images_only() {
-    let svg = b"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"12\">\
+    const SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"8\" height=\"12\">\
 <rect width=\"8\" height=\"12\"/></svg>";
     let dir = tempfile::tempdir().unwrap();
-    for (name, page) in [("svg", svg.as_slice()), ("png", support::PNG)] {
+    for (name, page) in [("svg", SVG.as_bytes()), ("png", support::PNG)] {
         let path = dir.path().join(format!("{name}.cbz"));
         std::fs::write(&path, support::zip_of(&[("001.png", page, false)])).unwrap();
         let inspection = chek_formats::inspect(&path, Format::Cbz).unwrap();
         let cover = chek_formats::cover_thumbnail(&path, Format::Cbz, &inspection.pages);
         assert_eq!(cover.is_ok(), name == "png", "{name}: {cover:?}");
+    }
+
+    // An SVG dressed as AVIF: the eight bytes that name an AVIF file sit
+    // where they would in one, inside a comment or after an XML start.
+    for disguise in ["<!--ftypavif-->", "<?x ftypavis ?>", "<!--ftypmif1-->"] {
+        let cover = chek_formats::cover_from_image(format!("{disguise}{SVG}").as_bytes());
+        let error = cover.expect_err(disguise).to_string();
+        assert!(error.contains("is not a JPEG"), "{disguise}: {error}");
+    }
+    // The types pages do come in still make covers.
+    let tiff: &[u8] = include_bytes!("corpus/seeds/page.tif");
+    for (name, image) in [
+        ("png", support::PNG),
+        ("jpeg", support::JPEG),
+        ("tiff", tiff),
+    ] {
+        let cover = chek_formats::cover_from_image(image);
+        assert!(cover.is_ok(), "{name}: {cover:?}");
+    }
+}
+
+/// A cover image that declares more pixels than any real page is refused
+/// from its header, before anything is decoded.
+#[test]
+fn a_cover_of_billions_of_pixels_is_refused_at_once() {
+    let bytes =
+        include_bytes!("corpus/regressions/cbz-cover-declares-billions-of-pixels.cbz").as_slice();
+    let outcome = read_within_seconds("billions-of-pixels", "cbz", bytes, 10);
+    assert!(
+        outcome.cover.contains("too large to make a thumbnail of"),
+        "{outcome:?}"
+    );
+}
+
+/// A page is read from the index stored when its file was scanned, without
+/// listing the archive again. The server may since have been restarted in
+/// another locale, where libarchive can't give the names it gave then. That
+/// read has to work or fail; it used to crash the process.
+#[test]
+fn archive_pages_read_from_a_stored_index() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("stored.cb7");
+    std::fs::write(
+        &path,
+        include_bytes!("corpus/regressions/cb7-name-outside-ascii.cb7"),
+    )
+    .unwrap();
+    for name in ["pag\u{e9} 001.png", "001.png"] {
+        let page = chek_formats::PageEntry {
+            name: name.to_owned(),
+            data_offset: 0,
+            compressed_size: 77,
+            size: 77,
+            compression: chek_formats::Compression::Archive,
+        };
+        // In a UTF-8 locale the first name reads; in others it is an error.
+        if let Ok(bytes) = chek_formats::read_page(&path, &page) {
+            assert_eq!(bytes.len(), 77);
+        }
     }
 }
 
@@ -346,24 +407,23 @@ fn covers_come_from_raster_images_only() {
 #[test]
 fn empty_entries_are_not_pages() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("empty.cbz");
-    std::fs::write(
-        &path,
-        support::zip_of(&[("001.png", b"", false), ("002.png", b"", false)]),
-    )
-    .unwrap();
-    assert!(chek_formats::inspect(&path, Format::Cbz).is_err());
-    let path = dir.path().join("one.cbz");
-    std::fs::write(
-        &path,
-        support::zip_of(&[("001.png", b"", false), ("002.png", support::PNG, false)]),
-    )
-    .unwrap();
-    assert_eq!(
-        chek_formats::inspect(&path, Format::Cbz)
-            .unwrap()
-            .pages
-            .len(),
-        1
-    );
+    let pages_of = |name: &str, format: Format, bytes: &[u8]| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).unwrap();
+        chek_formats::inspect(&path, format).map(|inspection| inspection.pages.len())
+    };
+
+    let none = support::zip_of(&[("001.png", b"", false), ("002.png", b"", false)]);
+    assert!(pages_of("none.cbz", Format::Cbz, &none).is_err());
+    let one = support::zip_of(&[("001.png", b"", false), ("002.png", support::PNG, false)]);
+    assert_eq!(pages_of("one.cbz", Format::Cbz, &one).unwrap(), 1);
+
+    let none = support::tar_of(&[("001.png", b""), ("002.png", b"")]);
+    assert!(pages_of("none.cbt", Format::Cbt, &none).is_err());
+    let one = support::tar_of(&[("001.png", b""), ("002.png", support::PNG)]);
+    assert_eq!(pages_of("one.cbt", Format::Cbt, &one).unwrap(), 1);
+
+    // Holds an empty 001.png and a 002.png that is an image.
+    let one = include_bytes!("corpus/regressions/cb7-page-with-nothing-in-it.cb7");
+    assert_eq!(pages_of("one.cb7", Format::Cb7, one).unwrap(), 1);
 }

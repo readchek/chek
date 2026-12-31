@@ -133,6 +133,16 @@ fn tar_entry(out: &mut Vec<u8>, name: &str, bytes: &[u8], kind: u8) {
     out.resize(out.len().div_ceil(512) * 512, 0);
 }
 
+/// A tar archive of plain files.
+pub fn tar_of(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for (name, bytes) in entries {
+        tar_entry(&mut out, name, bytes, b'0');
+    }
+    out.resize(out.len() + 1024, 0);
+    out
+}
+
 fn cbt(names: TarNames) -> Vec<u8> {
     let mut out = Vec::new();
     tar_entry(&mut out, "ComicInfo.xml", COMIC_INFO.as_bytes(), b'0');
