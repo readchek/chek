@@ -637,8 +637,10 @@ their own repositories, and `chek ext build` builds them into a repository folde
   its SHA-256 digest, sites, languages and capabilities. Indexes are capped at 1 MiB and
   1,000 extensions.
 - Repositories without an owner are the admin's allow list, which everyone
-  sees. It starts with the official repository,
-  `https://chek.page/extensions/index.json`, which an admin can remove.
+  sees. It starts with the official public catalog,
+  `https://extensions.chek.page/index.json`, which an admin can remove. The
+  server reads it when it first starts, so a new server has sites to add
+  straight away.
 - The `allowAnyRepository` setting, off by default, lets other users add
   repositories of their own, which only they see. Turning it off again keeps
   those repositories but marks them unusable, so nothing is installed or run
