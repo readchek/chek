@@ -323,6 +323,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "chek-bench"
+version = "0.6.0"
+dependencies = [
+ "chek-catalog",
+ "chek-library",
+ "flate2",
+ "serde_json",
+ "tokio",
+ "zip",
+]
+
+[[package]]
 name = "chek-catalog"
 version = "0.6.0"
 dependencies = [
