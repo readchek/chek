@@ -448,12 +448,10 @@ their own repositories, and `chek ext build` builds them into a repository folde
   reread is as deliberate as moving forward.
 - A position records the device name of the session that saved it, so the
   app can say where the other position came from.
-- A device can send a save again without having seen the answer to its
-  last one. A save of the position already stored changes nothing, and a
-  save from the session that made the stored save replaces it. Neither is a
-  conflict, so a lost answer never makes a device ask about its own place.
-  The session is remembered by its token's hash, not its id, which SQLite
-  gives to a later session once this one ends.
+- A save can be sent again when its answer was lost. A save of the position
+  already stored changes nothing and is answered with it. A stale save of
+  any other position is refused, even from the device that made the stored
+  save, so an old save that arrives late never moves the position back.
 - Order comes from revisions alone. A save can't carry a time, so a device
   whose clock is wrong can't make its position look newer.
 - A file that is moved or renamed inside its library keeps its publication,

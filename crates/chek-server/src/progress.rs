@@ -3,16 +3,17 @@
 //! position so the reader can ask which one to keep. The server never picks
 //! a winner by how far along each position is, or by a device's clock.
 //!
-//! A device can send a save again, or its next one, without having seen the
-//! answer to its last: a save of the place already stored, or on top of the
-//! same session's own save, isn't a conflict.
+//! A save can be sent again when its answer was lost: one that names the
+//! place already stored changes nothing and is answered with it. A stale
+//! save of any other place is refused whoever sent it, since an old save
+//! that arrives late must never move the place back.
 
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use chek_catalog::{Progress, ProgressSave, SavedBy};
+use chek_catalog::{Progress, ProgressSave};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -109,15 +110,10 @@ pub async fn save_progress(
         .into_response());
     }
     let user_id = current.user.id;
-    let session = current.session_key().map(str::to_owned);
     let device = current.device;
     let expected = body.expected_revision;
     let saved = blocking(&state, move |c| {
-        let by = SavedBy {
-            device: device.as_deref(),
-            session: session.as_deref(),
-        };
-        c.save_progress(user_id, id, expected, &locator, by)
+        c.save_progress(user_id, id, expected, &locator, device.as_deref())
     })
     .await?;
     match saved {

@@ -22,7 +22,7 @@ pub use annotations::{Annotation, AnnotationChanges, AnnotationKind, NewAnnotati
 pub use edits::{FileLocation, PublicationEdit};
 pub use extensions::{ExtensionInstall, ExtensionRepository};
 pub use identities::{Identity, LinkOutcome, UnlinkOutcome};
-pub use progress::{Progress, ProgressSave, SavedBy};
+pub use progress::{Progress, ProgressSave};
 pub use remote::{RemoteContent, RemoteItem};
 pub use sources::{RemoteChapter, RemoteSeries};
 pub use users::{
@@ -54,7 +54,6 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0020_content_ratings.sql"),
     include_str!("../migrations/0021_extension_formats.sql"),
     include_str!("../migrations/0022_extension_comments.sql"),
-    include_str!("../migrations/0026_progress_session.sql"),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -456,8 +455,11 @@ impl Catalog {
         let Some((content_id, _)) = candidates.into_iter().find(|(_, path)| is_gone(path)) else {
             return Ok(false);
         };
+        // The stamp goes too, so if the server stops before the file is
+        // recorded at its new path, the next scan reads it again instead of
+        // taking it for unchanged.
         tx.execute(
-            "UPDATE content SET relative_path = ?2 WHERE id = ?1",
+            "UPDATE content SET relative_path = ?2, size = NULL, modified_at = NULL WHERE id = ?1",
             params![content_id, new_path],
         )?;
         tx.commit()?;

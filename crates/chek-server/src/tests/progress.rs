@@ -161,35 +161,31 @@ async fn a_save_sent_twice_is_kept_once() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_device_never_conflicts_with_its_own_last_save() {
+async fn an_old_save_that_arrives_late_never_moves_the_place_back() {
     let server = Server::start().await;
     let admin = server.admin().await;
     let (_, _, progress) = one_book(&server, &admin).await;
-    let phone = second_device(&server).await;
 
+    // The device saved page 2 on revision 0. A save of page 1 it sent
+    // earlier, also on revision 0, was held up on the way and lands now.
     assert_eq!(
-        body(save(&server, &admin, &progress, 0, 1).await).await["revision"],
+        body(save(&server, &admin, &progress, 0, 2).await).await["revision"],
         1
     );
-    // The answer was lost and the reader turned the page meanwhile: the
-    // device still builds on revision 0, but the save in between was its own.
-    let next = save(&server, &admin, &progress, 0, 2).await;
-    assert_eq!(next.status(), StatusCode::OK);
-    let next = body(next).await;
-    assert_eq!(next["revision"], 2);
-    assert_eq!(next["locator"], locator(2));
-
-    // A different device that missed those saves is still refused.
-    let response = save(&server, &phone, &progress, 0, 1).await;
-    let conflict = assert_error(response, StatusCode::CONFLICT, "progress_conflict").await;
-    assert_eq!(conflict["current"]["revision"], 2);
-    // And once it saved, the first device is the one that's behind.
-    assert_eq!(
-        save(&server, &phone, &progress, 2, 1).await.status(),
-        StatusCode::OK
-    );
-    let response = save(&server, &admin, &progress, 2, 2).await;
-    assert_error(response, StatusCode::CONFLICT, "progress_conflict").await;
+    let late = save(&server, &admin, &progress, 0, 1).await;
+    let conflict = assert_error(late, StatusCode::CONFLICT, "progress_conflict").await;
+    assert_eq!(conflict["current"]["locator"], locator(2));
+    let kept = body(
+        server
+            .get(&progress)
+            .bearer_auth(&admin)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(kept["revision"], 1);
+    assert_eq!(kept["locator"], locator(2));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -451,30 +447,4 @@ async fn a_file_that_goes_away_and_comes_back_keeps_its_place() {
     )
     .await;
     assert_eq!(kept["locator"], locator(2));
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn a_new_session_is_never_taken_for_one_that_ended() {
-    let server = Server::start().await;
-    let admin = server.admin().await;
-    let (_, _, progress) = one_book(&server, &admin).await;
-    // The phone saves and signs out; the tablet signs in next and is given
-    // the phone's old session id by the database.
-    let phone = second_device(&server).await;
-    assert_eq!(
-        save(&server, &phone, &progress, 0, 2).await.status(),
-        StatusCode::OK
-    );
-    let response = server
-        .post("/api/v1/auth/sign-out")
-        .bearer_auth(&phone)
-        .send()
-        .await
-        .unwrap();
-    assert!(response.status().is_success());
-    let tablet = second_device(&server).await;
-
-    let response = save(&server, &tablet, &progress, 0, 1).await;
-    let conflict = assert_error(response, StatusCode::CONFLICT, "progress_conflict").await;
-    assert_eq!(conflict["current"]["locator"], locator(2));
 }

@@ -1939,11 +1939,11 @@ paths:
         again with the revision from the conflict. The server never resolves a
         conflict by keeping the position furthest along, or by a clock.
 
-        Sending a save again is safe, for example when its answer was lost.
-        A save of the position already stored is answered with it and
-        changes nothing. A save from the session that made the stored save
-        replaces it, whatever `expectedRevision` says, since a session
-        can't conflict with itself. Take the revision from every answer.
+        Sending a save again is safe, for example when its answer was lost:
+        a save of the position already stored is answered with it and
+        changes nothing. A stale save of any other position is a conflict,
+        including one from the device that made the stored save, so an old
+        save that arrives late never moves the position back.
 
         A demo account's save is answered as saved but not kept, since
         everyone trying the demo shares the account.

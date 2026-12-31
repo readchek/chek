@@ -51,12 +51,6 @@ pub struct CurrentUser {
 }
 
 impl CurrentUser {
-    /// What tells this session from every other, past and future; `None`
-    /// for a request signed with Basic auth.
-    pub(crate) fn session_key(&self) -> Option<&str> {
-        self.token_hash.as_deref()
-    }
-
     pub fn require_admin(&self) -> Result<(), ApiError> {
         if self.user.role == Role::Admin {
             Ok(())

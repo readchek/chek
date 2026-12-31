@@ -25,18 +25,6 @@ impl Progress {
     };
 }
 
-/// Who is saving a position.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SavedBy<'a> {
-    /// The device name of the session, shown to the reader's other devices.
-    pub device: Option<&'a str>,
-    /// The hash of the session's token; `None` for a request with no
-    /// session, which is never taken for the one that made the stored save.
-    /// Not the session's id: SQLite hands the id of an ended session to a
-    /// later one, which would then pass for the device that signed out.
-    pub session: Option<&'a str>,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProgressSave {
     Saved(Progress),
@@ -53,50 +41,42 @@ impl Catalog {
     /// Saves a position if the stored revision is still `expected_revision`,
     /// so a device that missed another device's save can't overwrite it.
     ///
-    /// Two saves on a stale revision aren't another device's and are let
-    /// through, so a device whose answer was lost on the way back doesn't
-    /// conflict with itself when it tries again:
-    /// - one that names the place already stored changes nothing and is
-    ///   answered with it, and
-    /// - one from the session that made the stored save replaces it.
+    /// A save on a stale revision that names the place already stored
+    /// changes nothing and is answered with it, so a device whose answer
+    /// was lost on the way back can send the save again.
     pub fn save_progress(
         &self,
         user_id: i64,
         publication_id: i64,
         expected_revision: i64,
         locator: &str,
-        by: SavedBy<'_>,
+        device: Option<&str>,
     ) -> Result<ProgressSave> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
-        let (current, session) = progress_and_session(&tx, user_id, publication_id)?;
+        let current = progress(&tx, user_id, publication_id)?;
         if current.revision != expected_revision {
             // Callers store the locator as the server writes it out, so the
             // same place is the same text.
             if current.locator.as_deref() == Some(locator) {
                 return Ok(ProgressSave::Saved(current));
             }
-            let own = by.session.is_some() && by.session == session.as_deref();
-            if !own {
-                return Ok(ProgressSave::Conflict(current));
-            }
+            return Ok(ProgressSave::Conflict(current));
         }
         tx.execute(
-            "INSERT INTO progress (user_id, publication_id, locator, revision, device, session, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+            "INSERT INTO progress (user_id, publication_id, locator, revision, device, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
              ON CONFLICT (user_id, publication_id) DO UPDATE SET
                  locator = excluded.locator,
                  revision = excluded.revision,
                  device = excluded.device,
-                 session = excluded.session,
                  updated_at = excluded.updated_at",
             params![
                 user_id,
                 publication_id,
                 locator,
-                current.revision + 1,
-                by.device,
-                by.session
+                expected_revision + 1,
+                device
             ],
         )?;
         let saved = progress(&tx, user_id, publication_id)?;
@@ -150,32 +130,20 @@ impl Catalog {
 }
 
 fn progress(conn: &rusqlite::Connection, user_id: i64, publication_id: i64) -> Result<Progress> {
-    Ok(progress_and_session(conn, user_id, publication_id)?.0)
-}
-
-/// The saved position, and the token hash of the session that saved it.
-fn progress_and_session(
-    conn: &rusqlite::Connection,
-    user_id: i64,
-    publication_id: i64,
-) -> Result<(Progress, Option<String>)> {
     let found = conn
         .query_row(
-            "SELECT locator, revision, device, updated_at, session FROM progress
+            "SELECT locator, revision, device, updated_at FROM progress
              WHERE user_id = ?1 AND publication_id = ?2",
             params![user_id, publication_id],
             |row| {
-                Ok((
-                    Progress {
-                        locator: row.get(0)?,
-                        revision: row.get(1)?,
-                        device: row.get(2)?,
-                        updated_at: row.get(3)?,
-                    },
-                    row.get(4)?,
-                ))
+                Ok(Progress {
+                    locator: row.get(0)?,
+                    revision: row.get(1)?,
+                    device: row.get(2)?,
+                    updated_at: row.get(3)?,
+                })
             },
         )
         .optional()?;
-    Ok(found.unwrap_or((Progress::NONE, None)))
+    Ok(found.unwrap_or(Progress::NONE))
 }
