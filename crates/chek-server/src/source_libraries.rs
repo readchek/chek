@@ -404,12 +404,22 @@ async fn library_source(state: &AppState, library_id: i64) -> Result<Arc<Source>
             ),
         });
     };
-    if repository.is_none_or(|r| r.owner_id.is_some() && !allow_any) {
-        return Err(not_usable());
-    }
-    let extensions = Arc::clone(&state.extensions);
-    tokio::task::spawn_blocking(move || extensions.source(&install.sha256, install.user_id))
+    let repository = repository
+        .filter(|r| r.owner_id.is_none() || allow_any)
+        .ok_or_else(not_usable)?;
+    crate::restore::load(state, &install, repository)
         .await
-        .map_err(ApiError::internal)?
-        .map_err(crate::browse::load_error)
+        .map_err(|e| match e.code {
+            // Why it failed can name the address of the admin's own
+            // repository, which the library's readers mustn't see. It's in
+            // the log.
+            "extension_missing" => ApiError {
+                message: format!(
+                    "the file of {} {}, which this library runs on, is missing from the server and couldn't be downloaded again; the server's log says why, and the admin who made the library can install the extension again",
+                    install.name, install.version
+                ),
+                ..e
+            },
+            _ => e,
+        })
 }

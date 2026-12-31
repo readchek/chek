@@ -20,6 +20,7 @@ mod opds;
 mod progress;
 mod releases;
 mod remote;
+mod restore;
 mod source_libraries;
 mod telemetry;
 mod upload;
@@ -88,6 +89,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         trusted_proxies: Arc::new(config.trusted_proxies),
         client_ip_header: config.client_ip_header,
         max_upload_bytes: config.max_upload_bytes,
+        restores: Arc::default(),
         extensions: Arc::new(chek_sources::Extensions::new(
             config.data_dir.join("extensions"),
             &chek_sources::Options {

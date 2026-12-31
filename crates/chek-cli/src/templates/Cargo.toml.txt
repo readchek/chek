@@ -8,7 +8,9 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-chek-extension = { git = "https://github.com/readchek/chek" }
+# The SDK of the Chek release this was made with. Move to a newer release's tag
+# to use what its SDK adds.
+chek-extension = { git = "https://github.com/readchek/chek", tag = "{sdk}" }
 serde = { version = "1", features = ["derive"] }
 
 # A project of its own, even inside another workspace.

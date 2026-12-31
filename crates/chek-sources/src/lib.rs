@@ -182,6 +182,10 @@ pub enum Error {
     Mismatch(String),
     #[error("couldn't store the extension: {0}")]
     Storage(String),
+    /// The data folder has no whole file for an installed component, such
+    /// as after restoring a backup of only the database.
+    #[error("the extension's file is missing")]
+    Missing,
 }
 
 fn describe(error: &SourceError) -> String {

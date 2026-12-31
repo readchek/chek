@@ -828,15 +828,10 @@ pub(crate) async fn usable_source(
     })
     .await?;
     let install = install.ok_or_else(|| not_installed(id))?;
-    if repository.is_none_or(|r| r.owner_id.is_some() && !allow_any) {
-        return Err(not_usable());
-    }
-    let extensions = Arc::clone(&state.extensions);
-    let digest = install.sha256.clone();
-    let source = tokio::task::spawn_blocking(move || extensions.source(&digest, user_id))
-        .await
-        .map_err(ApiError::internal)?
-        .map_err(load_error)?;
+    let repository = repository
+        .filter(|r| r.owner_id.is_none() || allow_any)
+        .ok_or_else(not_usable)?;
+    let source = crate::restore::load(state, &install, repository).await?;
     Ok((install, source))
 }
 

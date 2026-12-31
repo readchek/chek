@@ -3810,8 +3810,9 @@ components:
     SourceUnavailable:
       description: |
         The publication is from a source library, and its source couldn't be
-        read (`source_unavailable`) or its extension failed (`source_failed`);
-        the message says why.
+        read (`source_unavailable`), its extension failed (`source_failed`) or
+        its extension's file is missing (`extension_missing`); the message says
+        why.
       content:
         application/json:
           schema:
@@ -3827,7 +3828,9 @@ components:
     SourceFailed:
       description: >-
         The extension reported an error, went over a limit, or the image
-        couldn't be fetched.
+        couldn't be fetched (`source_failed`). `extension_missing` means the
+        extension's file is missing from the server and couldn't be
+        downloaded again; the message says why.
       content:
         application/json:
           schema:
@@ -3994,6 +3997,7 @@ components:
             - repository_needs_credentials
             - repository_credentials_refused
             - extension_invalid
+            - extension_missing
             - source_failed
             - source_unavailable
             - source_check_failed
@@ -4373,7 +4377,7 @@ components:
                 $ref: "#/components/schemas/RemoteRelease"
     InstalledExtension:
       type: object
-      required: [id, name, version, repositoryId, sites, languages, formats, installedAt, usable, update]
+      required: [id, name, version, repositoryId, sites, languages, formats, installedAt, usable, fileMissing, update]
       properties:
         id:
           type: string
@@ -4402,6 +4406,15 @@ components:
           description: >-
             False while it came from the user's own repository and the admin
             allows only the allow list.
+        fileMissing:
+          type: boolean
+          description: >-
+            True while the server's data folder has no file for it, such as
+            after restoring a backup without one. The server fetches the same
+            version again at start, every six hours and when the extension is
+            used. While it can't, using the extension fails with
+            `extension_missing`; installing it again puts it back, at the
+            version the repository lists now.
         update:
           type: [string, "null"]
           description: >-

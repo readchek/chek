@@ -275,7 +275,7 @@ pub async fn refresh_repository(
 
 /// Reads a repository's index again and records the result, or why it
 /// failed. None when the repository was removed meanwhile.
-async fn refresh(
+pub(crate) async fn refresh(
     state: &AppState,
     repository: ExtensionRepository,
 ) -> Result<Option<ExtensionRepository>, ApiError> {
@@ -313,7 +313,8 @@ fn due(repository: &ExtensionRepository, allow_any: bool, at_start: bool) -> boo
 }
 
 /// Reads every repository's index again each `interval`, one at a time,
-/// and at start the ones never read.
+/// and at start the ones never read. Each pass also fetches installed
+/// extensions' files that are missing.
 pub fn refresh_repositories_every(state: AppState, interval: std::time::Duration) {
     tokio::spawn(async move {
         let mut ticks = tokio::time::interval(interval);
@@ -345,6 +346,7 @@ pub fn refresh_repositories_every(state: AppState, interval: std::time::Duration
                     tracing::warn!(%url, error = %e.message, "couldn't refresh an extension repository");
                 }
             }
+            crate::restore::restore_missing(&state).await;
         }
     });
 }

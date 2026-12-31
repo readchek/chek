@@ -37,6 +37,8 @@ pub fn new(name: &str) -> Result<(), String> {
             .replace("{name}", name)
             .replace("{id}", name)
             .replace("{title}", &title)
+            // Releases are tagged with the version this command has too.
+            .replace("{sdk}", env!("CARGO_PKG_VERSION"))
     };
     let write = |path: &str, contents: &str| {
         let path = dir.join(path);

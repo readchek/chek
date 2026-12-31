@@ -40,7 +40,8 @@ files are in `.chek/cloudflare`.
 ## Write a source
 
 Start with `chek ext new my-source`, which makes a crate that builds as it
-stands, and implement `Guest`:
+stands, against the SDK of the release your `chek` command is from. Then
+implement `Guest`:
 
 - `manifest` names the extension's id in reverse-DNS form, its version, and
   every host it fetches from, including image hosts. Requests anywhere else
