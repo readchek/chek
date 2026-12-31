@@ -148,6 +148,49 @@ async fn uploads_land_inside_the_library_folder() {
     }
     assert_eq!(std::fs::read(folder.join("Series/one.cbz")).unwrap(), book);
 
+    // A folder or a link at the path is never replaced or written through,
+    // whether or not the request says how long its body is.
+    std::fs::create_dir(folder.join("Series/folder.cbz")).unwrap();
+    let outside = server.data.path().join("outside.cbz");
+    std::fs::write(&outside, &book).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, folder.join("Series/link.cbz")).unwrap();
+    #[cfg(not(unix))]
+    std::fs::create_dir(folder.join("Series/link.cbz")).unwrap();
+    for path in ["Series/folder.cbz", "Series/link.cbz"] {
+        let response = file(path)
+            .bearer_auth(&admin)
+            .body(book.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_error(response, StatusCode::CONFLICT, "file_exists").await;
+
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let address = server.url("").trim_start_matches("http://").to_owned();
+        let mut socket = tokio::net::TcpStream::connect(&address).await.unwrap();
+        let head = format!(
+            "PUT /api/v1/libraries/{library}/files/{path} HTTP/1.1\r\n\
+             Host: {address}\r\nAuthorization: Bearer {admin}\r\n\
+             Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n\
+             {:x}\r\n",
+            book.len()
+        );
+        socket.write_all(head.as_bytes()).await.unwrap();
+        socket.write_all(&book).await.unwrap();
+        socket.write_all(b"\r\n0\r\n\r\n").await.unwrap();
+        let mut answer = Vec::new();
+        socket.read_to_end(&mut answer).await.unwrap();
+        let answer = String::from_utf8_lossy(&answer);
+        assert!(answer.starts_with("HTTP/1.1 409"), "{path}: {answer}");
+        assert!(answer.contains("file_exists"), "{path}: {answer}");
+    }
+    assert_eq!(std::fs::read(&outside).unwrap(), book);
+    std::fs::remove_dir(folder.join("Series/folder.cbz")).unwrap();
+    std::fs::remove_file(folder.join("Series/link.cbz"))
+        .or_else(|_| std::fs::remove_dir(folder.join("Series/link.cbz")))
+        .unwrap();
+
     // An upload whose connection drops partway leaves nothing behind, and
     // the same path can be uploaded afterwards.
     {

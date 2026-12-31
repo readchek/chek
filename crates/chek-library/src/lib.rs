@@ -507,7 +507,7 @@ fn read_candidate(
     path: &Path,
     relative_path: String,
 ) -> Option<Result<FileOutcome, FileError>> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+    guarded(|| {
         let format = match chek_formats::detect(path) {
             Ok(Some(format)) => format,
             // A `.zip` is only read when it holds a FictionBook, so any
@@ -531,8 +531,15 @@ fn read_candidate(
             relative_path,
             format,
         ))
-    }))
-    .unwrap_or_else(|panic| Some(Err(FileError::Crashed(panic_message(panic)))))
+    })
+}
+
+/// Runs the reading of one file, with a panic turned into that file's error.
+fn guarded(
+    read: impl FnOnce() -> Option<Result<FileOutcome, FileError>>,
+) -> Option<Result<FileOutcome, FileError>> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(read))
+        .unwrap_or_else(|panic| Some(Err(FileError::Crashed(panic_message(panic)))))
 }
 
 /// [`scan_file`], with a panic while reading turned into that file's error.
@@ -545,8 +552,8 @@ fn scan_file_guarded(
     relative_path: String,
     format: Format,
 ) -> Result<FileOutcome, FileError> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        scan_file(
+    guarded(|| {
+        Some(scan_file(
             catalog,
             library_id,
             root,
@@ -554,9 +561,9 @@ fn scan_file_guarded(
             path,
             relative_path,
             format,
-        )
-    }))
-    .unwrap_or_else(|panic| Err(FileError::Crashed(panic_message(panic))))
+        ))
+    })
+    .expect("a file with a format is always read")
 }
 
 fn panic_message(panic: Box<dyn std::any::Any + Send>) -> String {
@@ -886,4 +893,42 @@ fn hash_file(path: &Path) -> io::Result<String> {
     let mut hasher = blake3::Hasher::new();
     hasher.update_reader(File::open(path)?)?;
     Ok(hasher.finalize().to_hex().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A parser that panics on one file fails that file, even a `.zip`,
+    /// which is otherwise passed over when it isn't a book.
+    #[test]
+    fn a_crash_reading_one_file_is_that_files_failure() {
+        let mut report = ScanReport::default();
+        let mut seen = HashSet::new();
+        let outcome = guarded(|| panic!("parser bug"));
+        tally(&mut report, &mut seen, ("notes.zip".to_owned(), outcome)).expect("the scan goes on");
+        assert_eq!(report.files_seen, 1);
+        assert_eq!(report.failures.len(), 1);
+        assert_eq!(report.failures[0].path, "notes.zip");
+        assert!(report.failures[0].reason.contains("parser bug"));
+        // A file that didn't read doesn't count as present.
+        assert!(seen.is_empty());
+    }
+
+    #[test]
+    fn only_an_uploads_own_name_is_cleared() {
+        assert!(is_upload_name(".chek-upload-0011223344556677.cbz"));
+        assert!(is_upload_name(".chek-upload-8899aabbccddeeff.markdown"));
+        for name in [
+            ".chek-upload-notes-of-mine.txt",
+            ".chek-upload-0011223344556677.CBZ",
+            ".chek-upload-00112233445566FF.cbz",
+            ".chek-upload-0011223344556677.md",
+            ".chek-upload-001122334455667.cbz",
+            ".chek-upload-0011223344556677",
+            "chek-upload-0011223344556677.cbz",
+        ] {
+            assert!(!is_upload_name(name), "{name}");
+        }
+    }
 }

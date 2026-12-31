@@ -51,16 +51,27 @@ async fn a_scan_lists_each_file_it_could_not_read_and_reads_the_rest() {
     // going on now.
     let stale = folder.join("Series/.chek-upload-0011223344556677.cbz");
     let current = folder.join("Series/.chek-upload-8899aabbccddeeff.cbz");
-    for path in [&stale, &current] {
+    // As old, but only named a little like an upload: someone's own files.
+    let lookalikes = [
+        "Series/.chek-upload-notes-of-mine.txt",
+        "Series/.chek-upload-0011223344556677.CBZ",
+        "Series/.chek-upload-00112233445566FF.cbz",
+        "Series/.chek-upload-0011223344556677.md",
+        "Series/.chek-upload-001122334455667.cbz",
+    ]
+    .map(|name| folder.join(name));
+    for path in [&stale, &current].into_iter().chain(&lookalikes) {
         std::fs::write(path, cut).unwrap();
     }
     let two_days_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(2 * 86_400);
-    std::fs::File::options()
-        .write(true)
-        .open(&stale)
-        .unwrap()
-        .set_modified(two_days_ago)
-        .unwrap();
+    for path in [&stale].into_iter().chain(&lookalikes) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(two_days_ago)
+            .unwrap();
+    }
     let library = server.folder_library(&admin, "Mixed", &folder).await;
 
     // The scan succeeds, reads the good file and counts the rest.
@@ -80,6 +91,9 @@ async fn a_scan_lists_each_file_it_could_not_read_and_reads_the_rest() {
     assert_eq!(publications.len(), 1, "{publications:?}");
     assert!(!stale.exists(), "the scan clears an upload left unfinished");
     assert!(current.exists(), "an upload under way is left alone");
+    for path in &lookalikes {
+        assert!(path.exists(), "{} is not an upload's file", path.display());
+    }
     let good_id = publications[0]["id"].as_i64().unwrap();
 
     // Each one is named with a reason, in path order.
