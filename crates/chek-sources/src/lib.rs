@@ -21,7 +21,7 @@ mod installed;
 mod order;
 mod proxy;
 pub mod repository;
-mod resolve;
+pub mod resolve;
 mod session;
 mod sites;
 mod store;

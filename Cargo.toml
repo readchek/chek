@@ -5,7 +5,7 @@ members = ["crates/*"]
 exclude = ["extensions"]
 
 [workspace.package]
-version = "0.5.4"
+version = "0.6.0"
 edition = "2024"
 rust-version = "1.97"
 repository = "https://github.com/readchek/chek"
@@ -43,6 +43,7 @@ serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.1"
 serde_urlencoded = "0.7.1"
+serde_yaml_ng = "0.10.0"
 thiserror = "2.0.21"
 tempfile = "3.27.0"
 tungstenite = { version = "0.30.0", default-features = false, features = ["handshake"] }
@@ -74,3 +75,11 @@ debug = false
 [profile.release]
 debug = "line-tables-only"
 strip = "debuginfo"
+
+# Tests hash a password on every sign-in, and unoptimized Argon2 takes about
+# 0.4 s per hash, which made the server tests spend most of their time hashing.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
