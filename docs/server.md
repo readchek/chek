@@ -30,6 +30,7 @@ are in the planning doc; this page keeps the decisions next to the code.
 
 | Crate | Responsibility |
 | --- | --- |
+| `chek-bench` | Benchmark of scans and catalog queries on a synthetic library; see its [README](../crates/chek-bench/README.md) |
 | `chek-catalog` | Data model, SQLite migrations and queries |
 | `chek-cli` | The `chek` command, whose `chek ext` extension authors use to start a source, build a repository and deploy it |
 | `chek-formats` | Format detection, metadata, page indexes and covers for each format, and chapter export to PDF and CBZ |

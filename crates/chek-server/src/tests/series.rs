@@ -164,3 +164,63 @@ async fn a_series_lists_what_comes_before_and_after_a_publication() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_library_pages_through_its_series_without_gaps() {
+    let server = Server::start().await;
+    let admin = server.admin().await;
+    let book = cbz(&[("01.png", &RED_PNG)]);
+    // Two folders named alike make two series with the same sort title,
+    // which paging has to tell apart by id.
+    let folder = server.folder(
+        "comics",
+        &[
+            ("Atlas/01.cbz", &book),
+            ("Atlas/02.cbz", &book),
+            ("Shelf A/Night Watch/01.cbz", &book),
+            ("Shelf A/Night Watch/02.cbz", &book),
+            ("Shelf B/Night Watch/01.cbz", &book),
+            ("Shelf B/Night Watch/Extras.cbz", &book),
+            ("Zero.cbz", &book),
+        ],
+    );
+    let library = server.folder_library(&admin, "Comics", &folder).await;
+    let ids = async |query: String| -> (Vec<i64>, Option<String>) {
+        let page = body(
+            server
+                .get(&format!("/api/v1/libraries/{library}/publications?{query}"))
+                .bearer_auth(&admin)
+                .send()
+                .await
+                .unwrap(),
+        )
+        .await;
+        let ids = page["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|p| p["id"].as_i64().unwrap())
+            .collect();
+        (ids, page["nextCursor"].as_str().map(str::to_owned))
+    };
+
+    let (whole, _) = ids(String::new()).await;
+    assert_eq!(whole.len(), 7);
+    for limit in [1, 2, 3] {
+        let mut paged = Vec::new();
+        let mut cursor = None;
+        loop {
+            let query = match &cursor {
+                Some(cursor) => format!("limit={limit}&cursor={cursor}"),
+                None => format!("limit={limit}"),
+            };
+            let (page, next) = ids(query).await;
+            paged.extend(page);
+            match next {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        assert_eq!(paged, whole, "pages of {limit}");
+    }
+}
