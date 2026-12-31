@@ -135,6 +135,9 @@ fn hint_for(code: &str, operation_id: Option<&str>) -> Option<String> {
         "source_failed" | "source_unavailable" | "source_check_failed" => {
             "The extension's source failed, not Chek. Try again later, or check the extension with listInstalledExtensions."
         }
+        "extension_missing" => {
+            "The server lost this extension's file and couldn't fetch it again. Installing the extension again with installExtension puts it back."
+        }
         _ => return None,
     };
     Some(hint.to_owned())

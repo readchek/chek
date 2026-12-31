@@ -108,6 +108,7 @@ impl Server {
             client_ip_header: None,
             max_upload_bytes: 1 << 20,
             extensions: Arc::new(extensions),
+            restores: Arc::default(),
             progress_writes: remote::progress_writer(
                 chek_library::http_client().expect("an HTTP client"),
             ),

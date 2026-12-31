@@ -1,6 +1,8 @@
 //! Extension repositories: who may add and change them, and the addresses
-//! and credentials refused before the server fetches anything.
+//! and credentials refused before the server fetches anything. Also what
+//! an installed extension answers when its file can't be found.
 
+use chek_catalog::{Catalog, ExtensionInstall};
 use reqwest::StatusCode;
 use serde_json::json;
 
@@ -131,4 +133,56 @@ async fn readers_add_repositories_only_when_the_admin_allows() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::FORBIDDEN);
+}
+
+/// A backup of only the database leaves installs without their files. With
+/// the repository down too, they stay installed and say what's wrong.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_extension_whose_file_is_lost_says_so() {
+    let server = Server::start().await;
+    let admin = server.admin().await;
+    let catalog = Catalog::open(&server.data.path().join("chek.db")).unwrap();
+    let digest = "0".repeat(64);
+    let index = json!({ "extensions": [{
+        "id": "test.lost", "name": "Lost", "version": "1.0.0", "file": "lost.wasm",
+        "sha256": digest, "sites": ["example.org"],
+    }] });
+    let repository = catalog
+        .add_extension_repository(
+            // Nothing listens on port 1, so no request leaves the machine.
+            "https://127.0.0.1:1/index.json",
+            None,
+            None,
+            &index.to_string(),
+            None,
+        )
+        .unwrap();
+    catalog
+        .save_extension_install(&ExtensionInstall {
+            user_id: 1,
+            extension_id: "test.lost".to_owned(),
+            repository_id: repository.id,
+            name: "Lost".to_owned(),
+            version: "1.0.0".to_owned(),
+            sha256: digest,
+            sites: "[\"example.org\"]".to_owned(),
+            languages: "[]".to_owned(),
+            formats: "[\"images\"]".to_owned(),
+            comments: None,
+            installed_at: String::new(),
+        })
+        .unwrap();
+
+    let get = |path: &str| server.get(path).bearer_auth(&admin).send();
+    assert_error(
+        get("/api/v1/me/extensions/test.lost/search?query=any")
+            .await
+            .unwrap(),
+        StatusCode::BAD_GATEWAY,
+        "extension_missing",
+    )
+    .await;
+    let list = body(get("/api/v1/me/extensions").await.unwrap()).await;
+    assert_eq!(list["items"][0]["id"], "test.lost");
+    assert_eq!(list["items"][0]["fileMissing"], true);
 }

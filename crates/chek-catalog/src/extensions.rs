@@ -226,6 +226,14 @@ impl Catalog {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    /// Every user's installed extensions.
+    pub fn all_extension_installs(&self) -> Result<Vec<ExtensionInstall>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(SELECT_INSTALL)?;
+        let rows = stmt.query_map([], install_from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn extension_install(
         &self,
         user_id: i64,

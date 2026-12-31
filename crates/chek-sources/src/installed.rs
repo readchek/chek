@@ -2,8 +2,10 @@
 //! digest so users who install the same version share one file, and the
 //! compiled sources kept in memory once loaded.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::io::ErrorKind;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::repository::{IndexEntry, sha256_hex};
@@ -13,6 +15,8 @@ pub struct Extensions {
     host: Host,
     dir: PathBuf,
     loaded: Mutex<HashMap<String, Arc<Slot>>>,
+    /// Digests whose file was found damaged and not stored again yet.
+    damaged: Mutex<HashSet<String>>,
 }
 
 /// One user's source, filled by whichever request asks for it first.
@@ -26,6 +30,7 @@ impl Extensions {
             host: Host::new(&dir, options)?,
             dir,
             loaded: Mutex::default(),
+            damaged: Mutex::default(),
         })
     }
 
@@ -100,20 +105,16 @@ impl Extensions {
             )));
         }
         std::fs::create_dir_all(&self.dir).map_err(storage)?;
-        let path = self.path(&digest);
-        if !path.exists() {
-            // Written aside and renamed, so a crash never leaves half a file
-            // under the name later loads trust.
-            let partial = self.dir.join(format!("{digest}.partial"));
-            std::fs::write(&partial, bytes).map_err(storage)?;
-            std::fs::rename(&partial, &path).map_err(storage)?;
+        if !self.is_whole(&digest) {
+            self.store(&digest, bytes)?;
         }
         let source = Arc::new(source);
         Ok(source)
     }
 
     /// The installed component with this digest, compiled the first time
-    /// it's asked for.
+    /// it's asked for. Fails with [`Error::Missing`] when its file is gone
+    /// or damaged; installing the same component again puts it back.
     pub fn source(&self, digest: &str, user_id: i64) -> Result<Arc<Source>, Error> {
         if !is_digest(digest) {
             return Err(Error::Storage(format!("`{digest}` isn't a digest")));
@@ -127,10 +128,65 @@ impl Extensions {
         if let Some(source) = slot.as_ref() {
             return Ok(Arc::clone(source));
         }
-        let bytes = std::fs::read(self.path(digest)).map_err(storage)?;
+        let path = self.path(digest);
+        let bytes = match std::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == ErrorKind::NotFound => return Err(Error::Missing),
+            Err(e) => return Err(storage(e)),
+        };
+        if sha256_hex(&bytes) != digest {
+            return Err(Error::Missing);
+        }
+        // Someone may have put a damaged file back by hand.
+        self.damaged().remove(digest);
         let source = Arc::new(self.host.load_for_user(&bytes, Some(user_id))?);
         *slot = Some(Arc::clone(&source));
         Ok(source)
+    }
+
+    /// Whether the data folder has a file for this component that isn't known
+    /// to be damaged. Cheap enough for every listing; see [`Self::is_whole`].
+    pub fn is_stored(&self, digest: &str) -> bool {
+        is_digest(digest) && !self.damaged().contains(digest) && self.path(digest).is_file()
+    }
+
+    /// Whether the data folder has this component's file with every byte as
+    /// it was installed. Reads the whole file.
+    pub fn is_whole(&self, digest: &str) -> bool {
+        if !is_digest(digest) {
+            return false;
+        }
+        // Held while reading, so a good copy stored meanwhile isn't marked.
+        let mut damaged = self.damaged();
+        let Ok(bytes) = std::fs::read(self.path(digest)) else {
+            return false;
+        };
+        let whole = sha256_hex(&bytes) == digest;
+        if whole {
+            damaged.remove(digest);
+        } else {
+            damaged.insert(digest.to_owned());
+        }
+        whole
+    }
+
+    fn store(&self, digest: &str, bytes: &[u8]) -> Result<(), Error> {
+        // Written aside and renamed, so a crash never leaves half a file
+        // under the name later loads read. Two installs of the same
+        // component write apart, so neither renames the other's half.
+        static WRITES: AtomicU64 = AtomicU64::new(0);
+        let write = WRITES.fetch_add(1, Ordering::Relaxed);
+        let partial = self.dir.join(format!("{digest}.{write}.partial"));
+        let stored = std::fs::write(&partial, bytes).and_then(|()| {
+            let mut damaged = self.damaged();
+            std::fs::rename(&partial, self.path(digest))?;
+            damaged.remove(digest);
+            Ok(())
+        });
+        stored.map_err(|e| {
+            let _ = std::fs::remove_file(&partial);
+            storage(e)
+        })
     }
 
     /// Deletes a component no install uses any more.
@@ -143,13 +199,17 @@ impl Extensions {
         }
         match std::fs::remove_file(self.path(digest)) {
             Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(()),
             Err(e) => Err(storage(e)),
         }
     }
 
     fn path(&self, digest: &str) -> PathBuf {
         self.dir.join(format!("{digest}.wasm"))
+    }
+
+    fn damaged(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        self.damaged.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn cache(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<Slot>>> {

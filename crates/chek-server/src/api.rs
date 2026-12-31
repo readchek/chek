@@ -43,6 +43,8 @@ pub struct AppState {
     pub max_upload_bytes: u64,
     /// Installed extension components and the sources loaded from them.
     pub extensions: Arc<chek_sources::Extensions>,
+    /// Missing extension files being fetched again; see [`crate::restore`].
+    pub restores: Arc<crate::restore::Restores>,
     /// Reading progress waiting to be written to Komga libraries.
     pub progress_writes: crate::remote::ProgressWrites,
     /// Sign-in providers and the sign-ins in progress with them.

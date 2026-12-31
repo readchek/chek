@@ -702,6 +702,18 @@ their own repositories, and `chek ext build` builds them into a repository folde
   fails with `extension_needs_newer_server`, naming the release to update
   to. Removing a repository removes every install from it.
 
+- A component whose file is missing or damaged, such as after restoring a
+  backup of only the database, is fetched again from the repository it was
+  installed from: at start, with each refresh of the repositories, and when
+  the extension or a library on it is used. The server reads the index again
+  and takes only the build with the installed digest, through the checks of
+  a normal install, so the install, its settings and its libraries stay as
+  they were. It never moves to another version on its own, since that one
+  may reach other sites. While the file can't be fetched, the API lists the
+  extension with `fileMissing` and using it fails with `extension_missing`,
+  saying why, with one try at most every 30 seconds. Installing the
+  extension again puts it back at the version the index lists now.
+
 ## Browsing sources
 
 - The API can search a source through an extension the user installed, and

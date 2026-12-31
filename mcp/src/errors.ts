@@ -62,6 +62,8 @@ export function hintFor(code: string, operationId?: string): string | undefined 
 		case "source_unavailable":
 		case "source_check_failed":
 			return "The extension's source failed, not Chek. Try again later, or check the extension with listInstalledExtensions.";
+		case "extension_missing":
+			return "The server lost this extension's file and couldn't fetch it again. Installing the extension again with installExtension puts it back.";
 		default:
 			return undefined;
 	}

@@ -12,12 +12,14 @@ use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use chek_catalog::ExtensionInstall;
-use chek_sources::repository;
+use chek_sources::{Source, repository};
 use serde::{Deserialize, Serialize};
 
 use crate::api::{ApiError, AppState, blocking};
 use crate::auth::CurrentUser;
-use crate::extensions::{credentials, parsed_index, reach, repository_error, visible_repository};
+use crate::extensions::{
+    credentials, parsed_index, reach, refresh, repository_error, visible_repository,
+};
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -40,6 +42,9 @@ pub struct InstalledDto {
     /// False while it came from the user's own repository and the admin
     /// allows only the allow list.
     usable: bool,
+    /// True while its file is missing from the data folder, such as after
+    /// restoring a backup without it. See [`crate::restore`].
+    file_missing: bool,
     /// The newest version the repository's index lists that this server
     /// runs, when it differs from the installed one.
     update: Option<String>,
@@ -97,9 +102,17 @@ pub async fn list_installed(
     current: CurrentUser,
 ) -> Result<Json<InstalledList>, ApiError> {
     let user_id = current.user.id;
+    let extensions = Arc::clone(&state.extensions);
     let (installs, repositories, allow_any, comments_on) = blocking(&state, move |c| {
+        let installs = c.extension_installs(user_id)?;
         Ok((
-            c.extension_installs(user_id)?,
+            installs
+                .into_iter()
+                .map(|install| {
+                    let file_missing = !extensions.is_stored(&install.sha256);
+                    (install, file_missing)
+                })
+                .collect::<Vec<_>>(),
             c.extension_repositories(user_id)?,
             c.allow_any_repository()?,
             c.extension_comments()?,
@@ -108,7 +121,7 @@ pub async fn list_installed(
     .await?;
     let items = installs
         .into_iter()
-        .map(|install| {
+        .map(|(install, file_missing)| {
             let repository = repositories.iter().find(|r| r.id == install.repository_id);
             let usable = repository.is_some_and(|r| r.owner_id.is_none() || allow_any);
             let listed = repository.and_then(parsed_index).and_then(|index| {
@@ -119,7 +132,7 @@ pub async fn list_installed(
             });
             let offered = offered(listed, &install.version);
             let comments = comments_on && repository.is_some_and(|r| r.owner_id.is_none());
-            dto(install, usable, offered, comments)
+            dto(install, usable, file_missing, offered, comments)
         })
         .collect::<Result<_, _>>()?;
     Ok(Json(InstalledList { items }))
@@ -172,35 +185,29 @@ async fn install_for(
     if repository.owner_id.is_some() && !allow_any {
         return Err(not_usable());
     }
-    let listed = parsed_index(&repository)
-        .and_then(|index| index.extensions.into_iter().find(|e| e.id == id))
-        .ok_or_else(|| {
-            ApiError::not_found(format!(
-                "repository {} doesn't list an extension {id:?}",
-                repository.id
-            ))
-        })?;
-    let entry = match listed.build_for_server() {
-        Some(build) => build.clone(),
-        None => return Err(needs_newer_server(&listed)),
+    let entry = listed_build(&repository, &id)?;
+    let (digest, source) = match download(state, &repository, entry.clone()).await {
+        Ok(downloaded) => downloaded,
+        // The stored index can be older than the repository, such as in a
+        // restored backup, and list a file that's gone. Reading it again
+        // tells that apart from a repository that's down. A build that
+        // reaches other sites or needs more than the one listed waits for
+        // the person to see that and ask again.
+        Err(error) => {
+            let fresh = refresh(state, repository.clone())
+                .await?
+                .and_then(|r| listed_build(&r, &id).ok())
+                .filter(|build| {
+                    build.sha256 != entry.sha256
+                        && build.sites == entry.sites
+                        && build.capabilities == entry.capabilities
+                });
+            match fresh {
+                Some(build) => download(state, &repository, build).await?,
+                None => return Err(error),
+            }
+        }
     };
-
-    let extensions = Arc::clone(&state.extensions);
-    let index_url = repository.url.clone();
-    let credentials = credentials(&repository)?;
-    let reach = reach(repository.owner_id);
-    let (digest, source) = tokio::task::spawn_blocking(move || {
-        let bytes = repository::download(&index_url, &entry, credentials.as_ref(), reach)
-            .map_err(repository_error)?;
-        let digest = repository::sha256_hex(&bytes);
-        let source = extensions
-            .install(&bytes, &entry)
-            .map_err(invalid_extension)?;
-        Ok::<_, ApiError>((digest, source))
-    })
-    .await
-    .map_err(ApiError::internal)??;
-
     let manifest = source.manifest();
     let install = ExtensionInstall {
         user_id,
@@ -258,8 +265,58 @@ async fn install_for(
     };
     Ok((
         status,
-        Json(dto(saved, true, (None, None), comments_on && server_wide)?),
+        Json(dto(
+            saved,
+            true,
+            false,
+            (None, None),
+            comments_on && server_wide,
+        )?),
     ))
+}
+
+/// The newest build of the extension `id` in the repository's stored index
+/// that this server runs.
+fn listed_build(
+    repository: &chek_catalog::ExtensionRepository,
+    id: &str,
+) -> Result<repository::IndexEntry, ApiError> {
+    let listed = parsed_index(repository)
+        .and_then(|index| index.extensions.into_iter().find(|e| e.id == id))
+        .ok_or_else(|| {
+            ApiError::not_found(format!(
+                "repository {} doesn't list an extension {id:?}",
+                repository.id
+            ))
+        })?;
+    listed
+        .build_for_server()
+        .cloned()
+        .ok_or_else(|| needs_newer_server(&listed))
+}
+
+/// Downloads the build `entry` lists, checks it against the entry and
+/// stores it, answering with its digest.
+pub(crate) async fn download(
+    state: &AppState,
+    repository: &chek_catalog::ExtensionRepository,
+    entry: repository::IndexEntry,
+) -> Result<(String, Arc<Source>), ApiError> {
+    let extensions = Arc::clone(&state.extensions);
+    let index_url = repository.url.clone();
+    let credentials = credentials(repository)?;
+    let reach = reach(repository.owner_id);
+    tokio::task::spawn_blocking(move || {
+        let bytes = repository::download(&index_url, &entry, credentials.as_ref(), reach)
+            .map_err(repository_error)?;
+        let digest = repository::sha256_hex(&bytes);
+        let source = extensions
+            .install(&bytes, &entry)
+            .map_err(invalid_extension)?;
+        Ok((digest, source))
+    })
+    .await
+    .map_err(ApiError::internal)?
 }
 
 pub async fn uninstall(
@@ -294,6 +351,7 @@ pub(crate) async fn remove_file(state: &AppState, digest: String) {
 fn dto(
     install: ExtensionInstall,
     usable: bool,
+    file_missing: bool,
     (update, blocked_update): (Option<String>, Option<BlockedUpdate>),
     comments_on: bool,
 ) -> Result<InstalledDto, ApiError> {
@@ -316,6 +374,7 @@ fn dto(
         repository_id: install.repository_id,
         installed_at: install.installed_at,
         usable,
+        file_missing,
     })
 }
 
