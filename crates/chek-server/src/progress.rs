@@ -1,7 +1,12 @@
 //! Reading progress sync. Each save names the revision it builds on; when
 //! another device saved in between, the save is refused with that device's
 //! position so the reader can ask which one to keep. The server never picks
-//! a winner by how far along each position is.
+//! a winner by how far along each position is, or by a device's clock.
+//!
+//! A save can be sent again when its answer was lost: one that names the
+//! place already stored changes nothing and is answered with it. A stale
+//! save of any other place is refused whoever sent it, since an old save
+//! that arrives late must never move the place back.
 
 use axum::Json;
 use axum::extract::rejection::JsonRejection;
