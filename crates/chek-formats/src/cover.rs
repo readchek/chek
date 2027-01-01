@@ -3,9 +3,10 @@
 use std::path::Path;
 use std::sync::OnceLock;
 
+use libvips::ops::BandFormat;
 use libvips::{VipsApp, VipsImage, ops};
 
-use crate::{Format, FormatError, PageEntry, epub, fb2, mobi, read_page_once};
+use crate::{Format, FormatError, PageEntry, epub, fb2, mobi, pdf, read_page_once};
 
 /// Covers fit inside this box, keeping their aspect ratio.
 const COVER_WIDTH: i32 = 400;
@@ -36,13 +37,17 @@ pub fn cover_thumbnail(
         Format::Mobi | Format::Azw3 => mobi::cover_image(path)?,
         Format::Fb2 => fb2::cover_image(path)?,
         Format::Txt | Format::Markdown => None,
-        // libvips renders the first page of a PDF through poppler.
         Format::Pdf => {
-            let Some(path) = path.to_str() else {
-                return Ok(None);
-            };
-            let header = VipsImage::new_from_file(path).map_err(vips_error)?;
-            let image = ops::thumbnail(path, target_size(&header)?).map_err(vips_error)?;
+            // Drawn at the cover's size already.
+            let page = pdf::first_page(path, target_size)?;
+            let image = VipsImage::new_from_memory(
+                &page.rgb,
+                page.width,
+                page.height,
+                3,
+                BandFormat::Uchar,
+            )
+            .map_err(vips_error)?;
             return jpeg(&image).map(Some);
         }
     };
@@ -71,7 +76,10 @@ const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
 fn thumbnail_of_bytes(bytes: &[u8]) -> Result<VipsImage, FormatError> {
     require_raster(bytes)?;
     let header = VipsImage::new_from_buffer(bytes, "").map_err(vips_error)?;
-    let size = target_size(&header)?;
+    let size = target_size(
+        f64::from(header.get_width().max(1)),
+        f64::from(header.get_height().max(1)),
+    )?;
     if bytes.starts_with(PNG_SIGNATURE) {
         // A PNG whose data ends early must fail on its first missing row.
         // By default libvips 8.16 logs a warning for every such row and
@@ -90,11 +98,7 @@ fn thumbnail_of_bytes(bytes: &[u8]) -> Result<VipsImage, FormatError> {
 /// The size to pass to libvips' thumbnail, which fits the image in a square of
 /// that size. Using the long side of the scaled image fits it in the cover box
 /// instead, without ever enlarging it.
-fn target_size(image: &VipsImage) -> Result<i32, FormatError> {
-    let (width, height) = (
-        f64::from(image.get_width().max(1)),
-        f64::from(image.get_height().max(1)),
-    );
+fn target_size(width: f64, height: f64) -> Result<i32, FormatError> {
     // A few bytes can declare an image of billions of pixels, which takes
     // minutes to shrink. Real pages, long strips included, are far smaller.
     if width * height > MAX_COVER_PIXELS {
