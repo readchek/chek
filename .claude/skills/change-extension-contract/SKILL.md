@@ -10,8 +10,7 @@ description: Change the extension contract in source.wit without breaking older 
      search for the old `@x.y.z`: it's hard-coded in `chek-sources`, `chek-cli`,
      `extensions/sdk` and `extensions/README.md`.
    - Add a `CONTRACTS` row in `crates/chek-sources/src/lib.rs`, naming the Chek
-     release the change ships in, and the same row in
-     `crates/chek-cli/src/index.rs`. A test keeps them equal.
+     release the change ships in.
 3. Update the SDK in `extensions/sdk`.
 4. Tell extension repositories to copy their last builds into `previous/`
    before rebuilding (see `extensions/README.md`, "Contract updates").

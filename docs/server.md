@@ -32,7 +32,7 @@ are in the planning doc; this page keeps the decisions next to the code.
 | --- | --- |
 | `chek-bench` | Benchmark of scans and catalog queries on a synthetic library; see its [README](../crates/chek-bench/README.md) |
 | `chek-catalog` | Data model, SQLite migrations and queries |
-| `chek-cli` | The `chek` command, whose `chek ext` extension authors use to start a source, build a repository and deploy it |
+| `chek-cli` | The `chek` command, whose `chek ext` extension authors use to start a source, run it in the same host as the server, build a repository and deploy it |
 | `chek-formats` | Format detection, metadata, page indexes and covers for each format, and chapter export to PDF and CBZ |
 | `chek-kavita` | Client for Kavita's REST API, which Kavita source libraries read |
 | `chek-komga` | Client for Komga's REST API, which Komga source libraries read |
@@ -544,8 +544,8 @@ number or a method a route doesn't take.
   build's `minServer`. A server skips builds whose `minServer` is newer
   than itself and takes the newest one it runs from the entry and its
   `previous` builds, so a breaking contract change doesn't strand servers
-  that haven't updated yet. Bumping the contract means adding a row there
-  and in chek-cli's copy, naming the release the change ships in.
+  that haven't updated yet. Bumping the contract means adding a row there,
+  naming the release the change ships in.
 - Sources of books and other files export `chapter-content` too. Its
   `formats` lists what the source's chapters come in, `images`, `epub` or
   `pdf`, and is read without network when the component loads, like the

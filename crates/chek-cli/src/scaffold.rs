@@ -49,6 +49,8 @@ pub fn new(name: &str) -> Result<(), String> {
     write("Cargo.toml", &fill(CARGO_TOML))?;
     write("src/lib.rs", &fill(LIB_RS))?;
     write(".gitignore", GITIGNORE)?;
-    println!("Created {name}. Next:\n  cd {name}\n  chek ext build\n  chek ext deploy cloudflare");
+    println!(
+        "Created {name}. Next:\n  cd {name}\n  chek ext try\n  chek ext build\n  chek ext deploy cloudflare"
+    );
     Ok(())
 }
