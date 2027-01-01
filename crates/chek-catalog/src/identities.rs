@@ -71,7 +71,10 @@ impl Catalog {
                 format!("{}{suffix}", base.trim_end())
             };
             let inserted = tx.execute(
-                "INSERT INTO user (name, password_hash, role) VALUES (?1, '', ?2) ON CONFLICT (name) DO NOTHING",
+                &format!(
+                    "INSERT INTO user (id, name, password_hash, role) VALUES ({}, ?1, '', ?2) ON CONFLICT (name) DO NOTHING",
+                    crate::users::NEXT_USER_ID
+                ),
                 params![candidate, role.as_str()],
             )?;
             if inserted == 1 {

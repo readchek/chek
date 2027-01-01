@@ -676,6 +676,16 @@ pub async fn pages(
     ))
 }
 
+const SAFE_IMAGE_TYPES: &[&str] = &[
+    "image/jpeg",
+    "image/png",
+    "image/webp",
+    "image/avif",
+    "image/gif",
+    "image/jxl",
+    "image/bmp",
+];
+
 /// Fetches a cover or page named by a link from the routes above.
 pub async fn image(
     State(state): State<AppState>,
@@ -686,11 +696,19 @@ pub async fn image(
     let image = decode_image(&query.r#ref)?;
     let (_, source) = usable_source(&state, &current, &id).await?;
     let fetched = run(source, move |s| s.fetch_image(&image)).await?;
+    // Only pictures that can't carry a script: an SVG opened by its address
+    // would run as a page of this server.
     let content_type = fetched
         .content_type
-        .filter(|t| t.starts_with("image/"))
-        .and_then(|t| HeaderValue::from_str(&t).ok())
-        .unwrap_or(HeaderValue::from_static("application/octet-stream"));
+        .map(|t| t.to_ascii_lowercase())
+        .and_then(|t| {
+            let kind = t.split(';').next().unwrap_or_default().trim();
+            SAFE_IMAGE_TYPES.iter().find(|safe| **safe == kind).copied()
+        })
+        .map_or(
+            HeaderValue::from_static("application/octet-stream"),
+            HeaderValue::from_static,
+        );
     let mut response = Response::new(Body::from(fetched.bytes));
     let headers = response.headers_mut();
     headers.insert(header::CONTENT_TYPE, content_type);

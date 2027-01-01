@@ -87,14 +87,18 @@ const base64url = (bytes: Buffer) => bytes.toString("base64url");
 async function signInWithProvider(baseUrl: string, providerId: string): Promise<{ token: string; user: { name: string } }> {
 	const verifier = base64url(randomBytes(32));
 	const challenge = base64url(createHash("sha256").update(verifier).digest());
+	// Carried in the return address, so only the browser sent there can answer.
+	const state = base64url(randomBytes(32));
 
 	let deliver: (params: URLSearchParams) => void = () => {};
 	const returned = new Promise<URLSearchParams>((resolve) => {
 		deliver = resolve;
 	});
 	const listener = createServer((request, response) => {
-		const url = new URL(request.url ?? "/", "http://127.0.0.1");
-		if (url.pathname !== "/callback") {
+		// Anything on this computer can ask for an address that can't be read.
+		const target = request.url ?? "/";
+		const url = new URL(URL.canParse(target, "http://127.0.0.1") ? target : "/", "http://127.0.0.1");
+		if (url.pathname !== "/callback" || url.searchParams.get("state") !== state) {
 			response.writeHead(404).end();
 			return;
 		}
@@ -110,7 +114,7 @@ async function signInWithProvider(baseUrl: string, providerId: string): Promise<
 	await new Promise<void>((resolve) => listener.listen(0, "127.0.0.1", resolve));
 	const address = listener.address();
 	const port = typeof address === "object" && address ? address.port : 0;
-	const redirectUri = `http://127.0.0.1:${port}/callback`;
+	const redirectUri = `http://127.0.0.1:${port}/callback?state=${state}`;
 
 	try {
 		const authorize = await fetch(`${baseUrl}/api/v1/auth/providers/${encodeURIComponent(providerId)}/authorize`, {

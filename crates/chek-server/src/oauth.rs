@@ -75,6 +75,10 @@ struct AuthRequest {
     /// The verifier this server made up for a sign-in provider, when the
     /// person picked one.
     provider_verifier: Option<String>,
+    /// A hash of the cookie given to the browser that was shown the sign-in
+    /// page. Coming back from a provider proves who someone is but not that
+    /// they chose to let this client in, so only that browser may finish.
+    browser: String,
 }
 
 /// A finished sign-in waiting for the client to trade its code.
@@ -439,6 +443,43 @@ struct AuthorizeQuery {
     resource: Option<String>,
 }
 
+/// Names the browser that was shown the sign-in page; see
+/// [`AuthRequest::browser`].
+const BROWSER_COOKIE: &str = "chek_oauth";
+
+/// The cookie's name on this server. Over https it carries the `__Host-`
+/// prefix, which browsers let only this exact host set, so a page on a
+/// neighbouring subdomain can't plant a value it knows.
+fn browser_cookie_name(issuer: &str) -> String {
+    if issuer.starts_with("https://") {
+        format!("__Host-{BROWSER_COOKIE}")
+    } else {
+        BROWSER_COOKIE.to_owned()
+    }
+}
+
+fn browser_cookie<'a>(headers: &'a HeaderMap, issuer: &str) -> Option<&'a str> {
+    let wanted = browser_cookie_name(issuer);
+    headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(';'))
+        .filter_map(|pair| pair.trim().split_once('='))
+        .find(|(name, value)| *name == wanted && value.len() == 43)
+        .map(|(_, value)| value)
+}
+
+/// Whether the request comes from the browser the sign-in page was shown to.
+fn same_browser(request: &AuthRequest, headers: &HeaderMap, issuer: &str) -> bool {
+    browser_cookie(headers, issuer).is_some_and(|cookie| {
+        auth::constant_time_eq(s256(cookie).as_bytes(), request.browser.as_bytes())
+    })
+}
+
+const OTHER_BROWSER: &str = "This sign-in was started somewhere else. Start again from your app, \
+and allow cookies for this page.";
+
 fn with_params(url: &Url, pairs: &[(&str, &str)]) -> Url {
     let mut url = url.clone();
     {
@@ -509,12 +550,16 @@ async fn authorize_page(
             );
         }
     };
+    // Kept when the browser already has one, so two sign-ins open at once
+    // both work.
+    let cookie = browser_cookie(&headers, &issuer).map_or_else(auth::random_token, str::to_owned);
     let mut request = AuthRequest {
         client,
         redirect_uri,
         state: query.state.clone(),
         code_challenge: String::new(),
         provider_verifier: None,
+        browser: s256(&cookie),
     };
     if query.response_type.as_deref() != Some("code") {
         return redirect_error(
@@ -555,10 +600,24 @@ async fn authorize_page(
         Err(e) => return page(StatusCode::SERVICE_UNAVAILABLE, &error_page(&e.message)),
     };
     let providers: Vec<(String, String)> = state.oidc.provider_names();
-    page(
+    let mut response = page(
         StatusCode::OK,
         &sign_in_page(&name, &host, &key, &providers, None),
-    )
+    );
+    // Lax, so the cookie comes back when the provider returns the browser.
+    let secure = if issuer.starts_with("https://") {
+        "; Secure"
+    } else {
+        ""
+    };
+    if let Ok(value) = HeaderValue::from_str(&format!(
+        "{}={cookie}; Path=/; Max-Age={}; HttpOnly; SameSite=Lax{secure}",
+        browser_cookie_name(&issuer),
+        REQUEST_TTL.as_secs()
+    )) {
+        response.headers_mut().insert(header::SET_COOKIE, value);
+    }
+    response
 }
 
 fn resource_matches(resource: &str, issuer: &str) -> bool {
@@ -685,6 +744,9 @@ async fn provider_start(
             &error_page("This sign-in has expired. Start again from your app."),
         );
     };
+    if !same_browser(&request, &headers, &base_url(&state, &headers)) {
+        return page(StatusCode::BAD_REQUEST, &error_page(OTHER_BROWSER));
+    }
     let verifier = auth::random_token();
     let challenge = s256(&verifier);
     request.provider_verifier = Some(verifier);
@@ -743,6 +805,9 @@ async fn provider_return(
             &error_page("This sign-in has expired. Start again from your app."),
         );
     };
+    if !same_browser(&request, &headers, &issuer) {
+        return page(StatusCode::BAD_REQUEST, &error_page(OTHER_BROWSER));
+    }
     let (Some(code), Some(verifier)) = (query.code, request.provider_verifier.clone()) else {
         let description = query
             .error_description

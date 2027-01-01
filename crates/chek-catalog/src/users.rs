@@ -102,7 +102,9 @@ impl Catalog {
             return Ok(None);
         }
         let inserted = tx.execute(
-            "INSERT INTO user (name, password_hash, role) VALUES (?1, ?2, ?3) ON CONFLICT (name) DO NOTHING",
+            &format!(
+                "INSERT INTO user (id, name, password_hash, role) VALUES ({NEXT_USER_ID}, ?1, ?2, ?3) ON CONFLICT (name) DO NOTHING"
+            ),
             params![new.name, new.password_hash, new.role.as_str()],
         )?;
         if inserted == 0 {
@@ -235,6 +237,13 @@ impl Catalog {
             return Ok(Some(UserUpdate::LastAdmin));
         }
         tx.execute("DELETE FROM user WHERE id = ?1", [id])?;
+        // Remembered so the id is never given to someone else; see
+        // `NEXT_USER_ID`.
+        tx.execute(
+            "INSERT INTO server_setting (key, value) VALUES ('deleted_user_id', ?1)
+             ON CONFLICT (key) DO UPDATE SET value = max(CAST(value AS INTEGER), ?1)",
+            [id],
+        )?;
         tx.commit()?;
         Ok(Some(UserUpdate::Deleted))
     }
@@ -370,6 +379,15 @@ pub enum UserUpdate {
     /// The change would leave the server without an admin.
     LastAdmin,
 }
+
+/// The id for a new user, as SQL: one above every id in use or ever
+/// deleted. SQLite alone would hand the highest id out again after its user
+/// is deleted, and things kept outside the database by user id, such as a
+/// library's progress account or an extension's cookies, would then belong
+/// to the next person.
+pub(crate) const NEXT_USER_ID: &str = "(SELECT max(
+    coalesce((SELECT max(id) FROM user), 0),
+    coalesce((SELECT CAST(value AS INTEGER) FROM server_setting WHERE key = 'deleted_user_id'), 0)) + 1)";
 
 fn admin_count(conn: &rusqlite::Connection) -> Result<i64> {
     Ok(conn.query_row(
