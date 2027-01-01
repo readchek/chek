@@ -10,7 +10,7 @@ use std::time::Duration;
 pub use reqwest::header::HeaderValue;
 pub use reqwest::{Client, Response};
 
-use reqwest::header::{ACCEPT, RANGE};
+use reqwest::header::{ACCEPT, LOCATION, RANGE};
 use reqwest::{Method, RequestBuilder, StatusCode, Url};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -71,6 +71,8 @@ pub enum KomgaError {
     NotFound(String),
     #[error("Komga answered {0}")]
     Status(StatusCode),
+    #[error("the address sends Chek on to {0}; if Komga is there, use that address")]
+    Moved(String),
     #[error("the answer isn't Komga's; check the address")]
     NotKomga,
     #[error("Chek couldn't read Komga's answer: {0}; Chek may not know this version of Komga yet")]
@@ -233,7 +235,12 @@ impl Komga {
         }
         let libraries: Vec<Library> = self
             .json(self.get(&["api", "v1", "libraries"])?, "list libraries")
-            .await?;
+            .await
+            .map_err(|e| match e {
+                // Every Komga has this list, so another kind of server answered.
+                KomgaError::NotFound(_) | KomgaError::Unreadable(_) => KomgaError::NotKomga,
+                e => e,
+            })?;
         for id in &self.library_ids {
             if !libraries.iter().any(|l| &l.id == id) {
                 return Err(KomgaError::NotFound(format!(
@@ -473,8 +480,20 @@ fn check_status(response: Response, action: &'static str) -> Result<Response, Ko
         StatusCode::NOT_FOUND => Err(KomgaError::NotFound(
             "such item; it may have been removed".to_owned(),
         )),
+        status if status.is_redirection() => Err(match moved_to(&response) {
+            Some(address) => KomgaError::Moved(address),
+            None => KomgaError::Status(status),
+        }),
         status => Err(KomgaError::Status(status)),
     }
+}
+
+/// The server a redirect leads to, when it's another one, such as the same
+/// host over https. Redirects aren't followed, so the admin has to say so.
+fn moved_to(response: &Response) -> Option<String> {
+    let location = response.headers().get(LOCATION)?.to_str().ok()?;
+    let to = response.url().join(location).ok()?.origin();
+    (to.is_tuple() && to != response.url().origin()).then(|| to.ascii_serialization())
 }
 
 async fn read_capped(mut response: Response, limit: usize) -> Result<Vec<u8>, KomgaError> {
