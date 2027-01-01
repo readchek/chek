@@ -14,7 +14,7 @@ use std::sync::{Mutex, OnceLock};
 pub use reqwest::header::HeaderValue;
 pub use reqwest::{Client, Response};
 
-use reqwest::header::{ACCEPT, CONTENT_TYPE, RANGE};
+use reqwest::header::{ACCEPT, CONTENT_TYPE, LOCATION, RANGE};
 use reqwest::{Method, RequestBuilder, StatusCode, Url};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
@@ -61,6 +61,8 @@ pub enum KavitaError {
     NotFound(String),
     #[error("Kavita answered {0}")]
     Status(StatusCode),
+    #[error("the address sends Chek on to {0}; if Kavita is there, use that address")]
+    Moved(String),
     #[error("the answer isn't Kavita's; check the address")]
     NotKavita,
     #[error(
@@ -499,6 +501,13 @@ impl Kavita {
             .execute(build(request)?)
             .await
             .map_err(unreachable)?;
+        // Every Kavita signs in here, so another kind of server answered.
+        if matches!(
+            response.status(),
+            StatusCode::NOT_FOUND | StatusCode::METHOD_NOT_ALLOWED
+        ) {
+            return Err(KavitaError::NotKavita);
+        }
         let response = check_status(response, "sign in")?;
         let body = read_capped(response, MAX_JSON_BYTES).await?;
         let signed: Signed = serde_json::from_slice(&body).map_err(|_| KavitaError::NotKavita)?;
@@ -597,8 +606,20 @@ fn check_status(response: Response, action: &'static str) -> Result<Response, Ka
         StatusCode::NOT_FOUND => Err(KavitaError::NotFound(
             "such item; it may have been removed".to_owned(),
         )),
+        status if status.is_redirection() => Err(match moved_to(&response) {
+            Some(address) => KavitaError::Moved(address),
+            None => KavitaError::Status(status),
+        }),
         status => Err(KavitaError::Status(status)),
     }
+}
+
+/// The server a redirect leads to, when it's another one, such as the same
+/// host over https. Redirects aren't followed, so the admin has to say so.
+fn moved_to(response: &Response) -> Option<String> {
+    let location = response.headers().get(LOCATION)?.to_str().ok()?;
+    let to = response.url().join(location).ok()?.origin();
+    (to.is_tuple() && to != response.url().origin()).then(|| to.ascii_serialization())
 }
 
 async fn read_capped(mut response: Response, limit: usize) -> Result<Vec<u8>, KavitaError> {
