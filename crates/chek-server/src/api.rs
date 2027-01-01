@@ -494,13 +494,12 @@ struct NewLibrary {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct NewKomga {
+pub(crate) struct NewKomga {
     url: String,
     api_key: Option<String>,
     username: Option<String>,
     password: Option<String>,
-    #[serde(default)]
-    library_ids: Vec<String>,
+    library_ids: Option<Vec<String>>,
     /// Whether the admin adding the library has their reading progress
     /// written back to this Komga account. Default true.
     write_progress: Option<bool>,
@@ -508,11 +507,10 @@ struct NewKomga {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct NewKavita {
+pub(crate) struct NewKavita {
     url: String,
     api_key: String,
-    #[serde(default)]
-    library_ids: Vec<i64>,
+    library_ids: Option<Vec<i64>>,
     /// Whether the admin adding the library has their reading progress
     /// written back to this Kavita account. Default true.
     write_progress: Option<bool>,
@@ -532,19 +530,11 @@ async fn add_library(
     let path = match (body.path, body.komga, body.kavita, body.extension) {
         (Some(path), None, None, None) => path,
         (None, Some(komga), None, None) => {
-            let config = komga_config(current.user.id, komga)?;
+            let config = SourceConfig::Komga(komga_config(current.user.id, komga, None)?);
             return add_source_library(state, name, config).await;
         }
         (None, None, Some(kavita), None) => {
-            let config = SourceConfig::Kavita(KavitaConfig {
-                url: kavita.url,
-                api_key: kavita.api_key,
-                library_ids: kavita.library_ids,
-                progress_user_id: kavita
-                    .write_progress
-                    .unwrap_or(true)
-                    .then_some(current.user.id),
-            });
+            let config = SourceConfig::Kavita(kavita_config(current.user.id, kavita, None));
             return add_source_library(state, name, config).await;
         }
         (None, None, None, Some(extension)) => {
@@ -558,7 +548,16 @@ async fn add_library(
             ));
         }
     };
-    let path = PathBuf::from(&path);
+    let path = library_folder(&path).await?;
+
+    let library = blocking(&state, move |c| c.add_folder_library(&name, &path)).await?;
+    start_scan(&state, library.id);
+    Ok((StatusCode::CREATED, Json(library.into())))
+}
+
+/// The full path of a folder a library can read, or why it can't.
+pub(crate) async fn library_folder(path: &str) -> Result<String, ApiError> {
+    let path = PathBuf::from(path);
     if !path.is_absolute() {
         return Err(ApiError::bad_request(
             "path must be an absolute path on the server",
@@ -573,16 +572,21 @@ async fn add_library(
             path.display()
         )));
     }
-    let Some(path) = path.to_str().map(str::to_owned) else {
-        return Err(ApiError::bad_request("path must be valid UTF-8"));
-    };
-
-    let library = blocking(&state, move |c| c.add_folder_library(&name, &path)).await?;
-    start_scan(&state, library.id);
-    Ok((StatusCode::CREATED, Json(library.into())))
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| ApiError::bad_request("path must be valid UTF-8"))
 }
 
-fn komga_config(admin_id: i64, komga: NewKomga) -> Result<SourceConfig, ApiError> {
+/// A source's settings as an admin sent them, for a new library or, with
+/// `current`, in place of a library's settings. Which of the source's
+/// libraries to read and whose progress to write back stay as they are
+/// unless they're sent. The credentials never do, so a key can't be sent to
+/// another address without knowing it.
+pub(crate) fn komga_config(
+    admin_id: i64,
+    komga: NewKomga,
+    current: Option<&KomgaConfig>,
+) -> Result<KomgaConfig, ApiError> {
     let auth = match (komga.api_key, komga.username, komga.password) {
         (Some(api_key), None, None) => KomgaAuth::ApiKey { api_key },
         (None, Some(username), Some(password)) => KomgaAuth::Basic { username, password },
@@ -592,12 +596,66 @@ fn komga_config(admin_id: i64, komga: NewKomga) -> Result<SourceConfig, ApiError
             ));
         }
     };
-    Ok(SourceConfig::Komga(KomgaConfig {
+    Ok(KomgaConfig {
         url: komga.url,
         auth,
-        library_ids: komga.library_ids,
-        progress_user_id: komga.write_progress.unwrap_or(true).then_some(admin_id),
-    }))
+        library_ids: komga
+            .library_ids
+            .or_else(|| current.map(|c| c.library_ids.clone()))
+            .unwrap_or_default(),
+        progress_user_id: progress_user(
+            admin_id,
+            komga.write_progress,
+            current.map(|c| c.progress_user_id),
+        ),
+    })
+}
+
+/// [`komga_config`], for Kavita.
+pub(crate) fn kavita_config(
+    admin_id: i64,
+    kavita: NewKavita,
+    current: Option<&KavitaConfig>,
+) -> KavitaConfig {
+    KavitaConfig {
+        url: kavita.url,
+        api_key: kavita.api_key,
+        library_ids: kavita
+            .library_ids
+            .or_else(|| current.map(|c| c.library_ids.clone()))
+            .unwrap_or_default(),
+        progress_user_id: progress_user(
+            admin_id,
+            kavita.write_progress,
+            current.map(|c| c.progress_user_id),
+        ),
+    }
+}
+
+fn progress_user(
+    admin_id: i64,
+    write_progress: Option<bool>,
+    current: Option<Option<i64>>,
+) -> Option<i64> {
+    match (write_progress, current) {
+        // Whoever's progress it already is stays.
+        (None | Some(true), Some(Some(user_id))) => Some(user_id),
+        (None, Some(None)) | (Some(false), _) => None,
+        (None | Some(true), _) => Some(admin_id),
+    }
+}
+
+/// Checks that a source answers, and returns its settings as they're stored.
+pub(crate) async fn checked_source(
+    state: &AppState,
+    config: &SourceConfig,
+) -> Result<String, ApiError> {
+    config.check(&state.scan.http).await.map_err(|e| ApiError {
+        status: StatusCode::BAD_REQUEST,
+        code: "source_check_failed",
+        message: e.to_string(),
+    })?;
+    serde_json::to_string(config).map_err(ApiError::internal)
 }
 
 /// Adds a Komga or Kavita library and starts its first sync.
@@ -607,12 +665,7 @@ async fn add_source_library(
     config: SourceConfig,
 ) -> Result<(StatusCode, Json<LibraryDto>), ApiError> {
     // Checked first, so a typo fails here rather than in the first sync.
-    config.check(&state.scan.http).await.map_err(|e| ApiError {
-        status: StatusCode::BAD_REQUEST,
-        code: "source_check_failed",
-        message: e.to_string(),
-    })?;
-    let config = serde_json::to_string(&config).map_err(ApiError::internal)?;
+    let config = checked_source(&state, &config).await?;
     let library = blocking(&state, move |c| c.add_source_library(&name, &config)).await?;
     start_scan(&state, library.id);
     Ok((StatusCode::CREATED, Json(library.into())))

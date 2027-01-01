@@ -77,6 +77,14 @@ their own repositories, and `chek ext build` builds them into a repository folde
   modification time with what the scan recorded. If they differ, it starts a
   rescan and answers `409 content_changed`, because stored offsets would no
   longer match the file.
+- An admin can point a library at the folder its files moved to, or change a
+  Komga or Kavita library's address, account or key, with
+  `PATCH /api/v1/libraries/{id}`. Files are known by their path inside the
+  folder and source items by their id, so books found again keep their ids and
+  everyone's progress; deleting the library and adding it again would lose
+  both. Credentials are sent in full each time and never returned, so nobody
+  can send a stored key to another address. The folder or source can't change
+  while a scan is reading it.
 - Covers are JPEG thumbnails that fit within 400 by 600 pixels, made by
   libvips at scan time and stored in the data folder under `covers/`, named
   by the file's content hash. Comic covers come from the first page, EPUB covers

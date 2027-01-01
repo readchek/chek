@@ -99,6 +99,25 @@ impl ScanStatus {
     }
 }
 
+/// Fields to change on a library; `None` leaves a field as it is.
+#[derive(Default)]
+pub struct LibraryChanges<'a> {
+    pub name: Option<&'a str>,
+    /// Only for a folder library.
+    pub root_path: Option<&'a str>,
+    /// Only for a source library.
+    pub source_config: Option<&'a str>,
+}
+
+/// What became of [`Catalog::update_library`].
+#[derive(Debug)]
+pub enum LibraryUpdate {
+    Updated(Library),
+    NotFound,
+    /// A scan is running, so the folder or source can't change yet.
+    Scanning,
+}
+
 /// What [`Catalog::delete_library`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LibraryDeletion {
@@ -321,14 +340,29 @@ impl Catalog {
         library_by_id(&self.conn(), id)
     }
 
-    /// Renames a library. Returns `None` when it doesn't exist.
-    pub fn rename_library(&self, id: i64, name: &str) -> Result<Option<Library>> {
-        let conn = self.conn();
-        conn.execute(
-            "UPDATE library SET name = ?2 WHERE id = ?1",
-            params![id, name],
+    /// Changes a library's name, folder or source settings. Its series and
+    /// publications stay, and the next scan matches them to what the new
+    /// folder or source holds. Only the name can change during a scan, which
+    /// reads the folder or source it started with.
+    pub fn update_library(&self, id: i64, changes: &LibraryChanges<'_>) -> Result<LibraryUpdate> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let Some(library) = library_by_id(&tx, id)? else {
+            return Ok(LibraryUpdate::NotFound);
+        };
+        let moves = changes.root_path.is_some() || changes.source_config.is_some();
+        if moves && library.scan_status == ScanStatus::Scanning {
+            return Ok(LibraryUpdate::Scanning);
+        }
+        tx.execute(
+            "UPDATE library SET name = coalesce(?2, name), root_path = coalesce(?3, root_path),
+                 source_config = coalesce(?4, source_config)
+             WHERE id = ?1",
+            params![id, changes.name, changes.root_path, changes.source_config],
         )?;
-        library_by_id(&conn, id)
+        let library = library_by_id(&tx, id)?.expect("the library was just read");
+        tx.commit()?;
+        Ok(LibraryUpdate::Updated(library))
     }
 
     /// Deletes a library with its series, publications, progress, edits and

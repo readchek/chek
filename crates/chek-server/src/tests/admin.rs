@@ -4,7 +4,7 @@
 use reqwest::StatusCode;
 use serde_json::json;
 
-use super::{RED_PNG, Server, assert_error, body, cbz};
+use super::{RED_PNG, Server, assert_error, body, cbz, locator};
 
 #[tokio::test]
 async fn server_info_says_when_setup_is_needed() {
@@ -186,4 +186,70 @@ async fn the_short_opds_addresses_lead_to_the_catalog() {
         assert_eq!(response.status(), StatusCode::OK, "{path}");
         assert!(response.url().path().ends_with("/opds/v2/catalog"));
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_library_moved_to_another_folder_keeps_everyones_place() {
+    let server = Server::start().await;
+    let admin = server.admin().await;
+    let book = cbz(&[("1.png", &RED_PNG)]);
+    let old = server.folder("old", &[("Saga/Saga 01.cbz", &book)]);
+    let library = server.folder_library(&admin, "Comics", &old).await;
+    let id = server.publications(&admin, library).await[0]["id"].clone();
+    let progress = format!("/api/v1/publications/{id}/progress");
+    let response = server
+        .put(&progress)
+        .bearer_auth(&admin)
+        .json(&json!({ "expectedRevision": 0, "locator": locator(1) }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let change = |changes: serde_json::Value| {
+        server
+            .patch(&format!("/api/v1/libraries/{library}"))
+            .bearer_auth(&admin)
+            .json(&changes)
+            .send()
+    };
+    for refused in [
+        json!({}),
+        json!({ "path": "/no/such/folder" }),
+        json!({ "kavita": { "url": "http://kavita", "apiKey": "key" } }),
+    ] {
+        let response = change(refused).await.unwrap();
+        assert_error(response, StatusCode::BAD_REQUEST, "bad_request").await;
+    }
+
+    let new = server.folder("new", &[]);
+    std::fs::remove_dir(&new).unwrap();
+    std::fs::rename(&old, &new).unwrap();
+    let response = change(json!({ "path": new })).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let moved = body(response).await;
+    assert_eq!(moved["name"], "Comics");
+    server.wait_for_scan(&admin, library).await;
+
+    let publications = server.publications(&admin, library).await;
+    assert_eq!(publications.len(), 1);
+    assert_eq!(publications[0]["id"], id);
+    assert_eq!(publications[0]["available"], true);
+    let file = server
+        .get(&format!("/api/v1/publications/{id}/file"))
+        .bearer_auth(&admin)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(file.status(), StatusCode::OK);
+    let place = body(
+        server
+            .get(&progress)
+            .bearer_auth(&admin)
+            .send()
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(place["revision"], 1);
 }
