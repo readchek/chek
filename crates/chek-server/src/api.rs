@@ -864,6 +864,17 @@ pub(crate) async fn recent_publications(
     }
 }
 
+/// Answers as not found when the user may not read the library `id`. Lists
+/// check it before their cursor, so a hidden library looks the same whatever
+/// the query.
+pub(crate) fn readable_library(current: &CurrentUser, id: i64) -> Result<(), ApiError> {
+    if current.user.can_read(id) {
+        Ok(())
+    } else {
+        Err(ApiError::library_not_found(id))
+    }
+}
+
 /// Reads from the catalog with the library `id`, or answers as not found
 /// unless it exists and the user may read it.
 pub(crate) async fn in_library<T, F>(
@@ -876,9 +887,7 @@ where
     F: FnOnce(&Catalog, Library) -> Result<T, CatalogError> + Send + 'static,
     T: Send + 'static,
 {
-    if !current.user.can_read(id) {
-        return Err(ApiError::library_not_found(id));
-    }
+    readable_library(current, id)?;
     blocking(state, move |c| {
         c.library(id)?.map(|library| read(c, library)).transpose()
     })
@@ -933,6 +942,7 @@ async fn list_publications(
     Path(id): Path<i64>,
     Query(query): Query<PageQuery>,
 ) -> Result<Json<Page<PublicationDto>>, ApiError> {
+    readable_library(&current, id)?;
     let after = parse_cursor(query.cursor.as_deref())?;
     let limit = page_limit(query.limit);
     let items = in_library(&state, &current, id, move |c, _| {
@@ -1070,6 +1080,7 @@ async fn list_series(
     Path(id): Path<i64>,
     Query(query): Query<PageQuery>,
 ) -> Result<Json<Page<SeriesDto>>, ApiError> {
+    readable_library(&current, id)?;
     let after = parse_cursor(query.cursor.as_deref())?;
     let limit = page_limit(query.limit);
     let items = in_library(&state, &current, id, move |c, _| {
