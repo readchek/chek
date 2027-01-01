@@ -10,7 +10,7 @@ use std::time::Duration;
 pub use reqwest::header::HeaderValue;
 pub use reqwest::{Client, Response};
 
-use reqwest::header::{ACCEPT, RANGE};
+use reqwest::header::{ACCEPT, LOCATION, RANGE};
 use reqwest::{Method, RequestBuilder, StatusCode, Url};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -71,8 +71,12 @@ pub enum KomgaError {
     NotFound(String),
     #[error("Komga answered {0}")]
     Status(StatusCode),
+    #[error("the address sends Chek on to {0}; if Komga is there, use that address")]
+    Moved(String),
     #[error("the answer isn't Komga's; check the address")]
     NotKomga,
+    #[error("Chek couldn't read Komga's answer: {0}; Chek may not know this version of Komga yet")]
+    Unreadable(serde_json::Error),
     #[error("Komga's answer is larger than {0} bytes")]
     TooLarge(usize),
     #[error("Komga listed more items than Chek reads from one server")]
@@ -133,6 +137,18 @@ pub struct Book {
     pub deleted: bool,
     pub media: Media,
     pub metadata: BookMetadata,
+    /// Where the account is in the book; `None` when it's unread.
+    #[serde(default)]
+    pub read_progress: Option<ReadProgress>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadProgress {
+    /// The page the account is on, counted from one.
+    pub page: u32,
+    pub completed: bool,
+    pub read_date: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -219,7 +235,12 @@ impl Komga {
         }
         let libraries: Vec<Library> = self
             .json(self.get(&["api", "v1", "libraries"])?, "list libraries")
-            .await?;
+            .await
+            .map_err(|e| match e {
+                // Every Komga has this list, so another kind of server answered.
+                KomgaError::NotFound(_) | KomgaError::Unreadable(_) => KomgaError::NotKomga,
+                e => e,
+            })?;
         for id in &self.library_ids {
             if !libraries.iter().any(|l| &l.id == id) {
                 return Err(KomgaError::NotFound(format!(
@@ -327,6 +348,26 @@ impl Komga {
         Ok(())
     }
 
+    /// The Readium locator of the account's position in an EPUB. `None` when
+    /// Komga has none.
+    pub async fn progression(&self, book_id: &str) -> Result<Option<Value>, KomgaError> {
+        #[derive(Deserialize)]
+        struct Progression {
+            locator: Value,
+        }
+        let request = self
+            .get(&["api", "v1", "books", book_id, "progression"])?
+            .header(ACCEPT, "application/vnd.readium.progression+json");
+        let response = self.send(request, "read books").await?;
+        if response.status() == StatusCode::NO_CONTENT {
+            return Ok(None);
+        }
+        let body = read_capped(response, MAX_JSON_BYTES).await?;
+        let progression: Progression =
+            serde_json::from_slice(&body).map_err(KomgaError::Unreadable)?;
+        Ok(Some(progression.locator))
+    }
+
     /// Records an EPUB position as a Readium locator, which Komga checks
     /// against the book's resources. `modified` is an RFC 3339 time; Komga
     /// keeps the newest position.
@@ -422,7 +463,12 @@ impl Komga {
         let request = request.header(ACCEPT, "application/json");
         let response = self.send(request, action).await?;
         let body = read_capped(response, MAX_JSON_BYTES).await?;
-        serde_json::from_slice(&body).map_err(|_| KomgaError::NotKomga)
+        serde_json::from_slice(&body).map_err(|e| match e.classify() {
+            // JSON without what Chek needs is a real answer, and a web page
+            // or the like is another address's.
+            serde_json::error::Category::Data => KomgaError::Unreadable(e),
+            _ => KomgaError::NotKomga,
+        })
     }
 }
 
@@ -434,8 +480,20 @@ fn check_status(response: Response, action: &'static str) -> Result<Response, Ko
         StatusCode::NOT_FOUND => Err(KomgaError::NotFound(
             "such item; it may have been removed".to_owned(),
         )),
+        status if status.is_redirection() => Err(match moved_to(&response) {
+            Some(address) => KomgaError::Moved(address),
+            None => KomgaError::Status(status),
+        }),
         status => Err(KomgaError::Status(status)),
     }
+}
+
+/// The server a redirect leads to, when it's another one, such as the same
+/// host over https. Redirects aren't followed, so the admin has to say so.
+fn moved_to(response: &Response) -> Option<String> {
+    let location = response.headers().get(LOCATION)?.to_str().ok()?;
+    let to = response.url().join(location).ok()?.origin();
+    (to.is_tuple() && to != response.url().origin()).then(|| to.ascii_serialization())
 }
 
 async fn read_capped(mut response: Response, limit: usize) -> Result<Vec<u8>, KomgaError> {

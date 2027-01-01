@@ -42,9 +42,15 @@ impl Metadata {
         let output = Command::new("cargo")
             .args(["metadata", "--format-version", "1", "--no-deps"])
             .output()
-            .map_err(|e| format!("couldn't run cargo metadata: {e}"))?;
+            .map_err(no_cargo)?;
         if !output.status.success() {
-            return Err(String::from_utf8_lossy(&output.stderr).into_owned());
+            let message = String::from_utf8_lossy(&output.stderr);
+            let message = message.trim().trim_start_matches("error: ");
+            return Err(if message.contains("could not find `Cargo.toml`") {
+                "this folder has no source; go to a source's folder, or start one with `chek ext new my-source`".to_owned()
+            } else {
+                message.to_owned()
+            });
         }
         serde_json::from_slice(&output.stdout)
             .map_err(|e| format!("couldn't read cargo metadata: {e}"))
@@ -60,16 +66,36 @@ impl Metadata {
 
 const NO_SOURCES: &str = "no crate here builds a cdylib; sources need `crate-type = [\"cdylib\"]`";
 
+fn no_cargo(error: std::io::Error) -> String {
+    format!("couldn't run cargo ({error}); install Rust from https://rustup.rs")
+}
+
+/// Whether Rust can build for WebAssembly. Cargo's own error says so too, but
+/// only after compiling for a while, and among others.
+fn has_target() -> bool {
+    Command::new("rustc")
+        .args(["--print", "target-libdir", "--target", TARGET])
+        .output()
+        // Unsure counts as yes, and leaves it to cargo.
+        .map_or(true, |output| {
+            !output.status.success()
+                || Path::new(String::from_utf8_lossy(&output.stdout).trim()).is_dir()
+        })
+}
+
 fn cargo_build(args: &[&str]) -> Result<(), String> {
+    if !has_target() {
+        return Err(format!(
+            "Rust can't build for {TARGET} yet; run `rustup target add {TARGET}`"
+        ));
+    }
     let status = Command::new("cargo")
         .args(["build", "--release", "--target", TARGET])
         .args(args)
         .status()
-        .map_err(|e| format!("couldn't run cargo: {e}"))?;
+        .map_err(no_cargo)?;
     if !status.success() {
-        return Err(format!(
-            "cargo build failed; if the target is missing, run `rustup target add {TARGET}`"
-        ));
+        return Err("the source didn't build; cargo says why above".to_owned());
     }
     Ok(())
 }

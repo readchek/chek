@@ -4,6 +4,7 @@ use std::path::Path;
 
 const CARGO_TOML: &str = include_str!("templates/Cargo.toml.txt");
 const LIB_RS: &str = include_str!("templates/lib.rs.txt");
+const RUST_TOOLCHAIN_TOML: &str = include_str!("templates/rust-toolchain.toml.txt");
 const GITIGNORE: &str = "target/\ndist/\n.chek/\n";
 
 pub fn new(name: &str) -> Result<(), String> {
@@ -48,9 +49,13 @@ pub fn new(name: &str) -> Result<(), String> {
     std::fs::create_dir_all(dir.join("src")).map_err(|e| format!("couldn't create {name}: {e}"))?;
     write("Cargo.toml", &fill(CARGO_TOML))?;
     write("src/lib.rs", &fill(LIB_RS))?;
+    write("rust-toolchain.toml", RUST_TOOLCHAIN_TOML)?;
     write(".gitignore", GITIGNORE)?;
     println!(
-        "Created {name}. Next:\n  cd {name}\n  chek ext try\n  chek ext build\n  chek ext deploy cloudflare"
+        "Created {name}. Write your source in {name}/src/lib.rs. Then, in {name}:\n  \
+         chek ext try \"some title\"   run it here, as a server would\n  \
+         chek ext build              make a repository in dist/\n  \
+         chek ext deploy cloudflare  put the repository online"
     );
     Ok(())
 }

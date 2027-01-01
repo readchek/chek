@@ -194,12 +194,14 @@ pub async fn scan(
         (Some(root), _) => Target::Folder(PathBuf::from(root)),
         (None, Some(config)) => {
             match serde_json::from_str(&config).map_err(|_| ScanError::SourceConfig(library_id))? {
-                SourceConfig::Komga(config) => {
-                    Target::Komga(chek_komga::Komga::new(options.http.clone(), &config)?)
-                }
-                SourceConfig::Kavita(config) => {
-                    Target::Kavita(chek_kavita::Kavita::new(options.http.clone(), &config)?)
-                }
+                SourceConfig::Komga(config) => Target::Komga(
+                    chek_komga::Komga::new(options.http.clone(), &config)?,
+                    config.progress_user_id,
+                ),
+                SourceConfig::Kavita(config) => Target::Kavita(
+                    chek_kavita::Kavita::new(options.http.clone(), &config)?,
+                    config.progress_user_id,
+                ),
                 SourceConfig::Extension(_) => return Err(ScanError::ExtensionSource(library_id)),
             }
         }
@@ -251,8 +253,9 @@ pub async fn scan(
 
 enum Target {
     Folder(PathBuf),
-    Komga(chek_komga::Komga),
-    Kavita(chek_kavita::Kavita),
+    /// A server, and the user whose reading places it shares.
+    Komga(chek_komga::Komga, Option<i64>),
+    Kavita(chek_kavita::Kavita, Option<i64>),
 }
 
 async fn run(
@@ -270,8 +273,12 @@ async fn run(
         })?;
     match target {
         Target::Folder(root) => scan_folder(catalog, library_id, root, options).await,
-        Target::Komga(komga) => komga::sync(catalog, library_id, komga, options).await,
-        Target::Kavita(kavita) => kavita::sync(catalog, library_id, kavita, options).await,
+        Target::Komga(komga, reader) => {
+            komga::sync(catalog, library_id, komga, reader, options).await
+        }
+        Target::Kavita(kavita, reader) => {
+            kavita::sync(catalog, library_id, kavita, reader, options).await
+        }
     }
 }
 

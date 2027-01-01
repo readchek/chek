@@ -58,8 +58,10 @@ their own repositories, and `chek ext build` builds them into a repository folde
   page and decompresses it. In a solid archive that means decompressing
   every earlier page too, so a solid RAR or a 7-Zip archive stays open for
   five minutes after its last page was read, with the next pages ready.
-  Opening one far into the book is still slow once. At most four stay open,
-  each keeping up to 16 MB of pages.
+  7-Zip usually starts its compression afresh every 64 MB, and a page is read
+  from the nearest such place. A RAR has none, so opening one far into the
+  book is slow once. At most four stay open, each keeping up to 16 MB of
+  pages.
 - Comic archives are often saved under the wrong comic extension, such as a
   ZIP named `.cbr`, so a file with any comic extension takes its format from
   its bytes.
@@ -157,6 +159,12 @@ number or a method a route doesn't take.
   `totalProgression` of 1 marks the book read. Writes happen after the save
   answers, one at a time so Komga ends at the newest position, and a write
   Komga refuses is logged, not retried.
+- A sync takes the account's place the other way, for that same user, in books
+  they have never opened or marked in Chek, so books begun or finished in Komga
+  before the library was added aren't unread. Such a place names Komga as its
+  device and keeps the time it was read there. It follows Komga until the user
+  reads or marks the book in Chek. From then on Chek's place stands: choosing
+  between two places is the reader's, and a sync has nobody to ask.
 - Komga's books are matched to publications by Komga's book id, so a book
   moved to another series in Komga keeps its publication.
 
@@ -173,7 +181,9 @@ number or a method a route doesn't take.
 - A sync lists Kavita's series, then each series' volumes and chapters, and
   records one publication per chapter: a file that is a whole volume is
   called "Volume 1", a loose chapter "Chapter 12", and a special by its
-  name, unless the file's own metadata gives a title. A chapter carries its
+  name, unless the file's own metadata gives a title. In a series with both,
+  volumes come first, each with its chapters, then the loose chapters, then
+  the specials, which is the order Kavita reads them in. A chapter carries its
   summary, release date, language and credits, falling back to the series'
   metadata, and its series' publisher. Every chapter gets a cover made from
   Kavita's cover image. A chapter is read again only when it, its files or
@@ -186,7 +196,8 @@ number or a method a route doesn't take.
   reaching the last page or a `totalProgression` of 1 marks the chapter
   read, as Kavita's own reader does. Kavita keeps a book's place as a point
   in its own layout, which a Readium locator can't name, so a book is
-  written back only when it's finished. Everything else works as for Komga:
+  written back, or taken from Kavita, only when it's finished. Everything else
+  works as for Komga:
   one Chek user is written back, after the save answers, one write at a
   time.
 
@@ -329,11 +340,12 @@ number or a method a route doesn't take.
   do: a missing endpoint or built file answers 404.
 - The book reader shows each part of a book in a sandboxed frame from
   `/reader-frame/`, which gets its own policy: no network, only the
-  reader's scripts, and only the app may frame it. Over plain
-  http the policy also names the server's address, since `'self'` doesn't
-  match one in a sandboxed frame before Safari 26.5. The address is an http
-  `CHEK_PUBLIC_URL`, and the request's `Host` when that's a plain host and
-  port.
+  reader's scripts, and only the app may frame it. The
+  policy also names the server's address, because `'self'` matches nothing
+  in a sandboxed frame in some versions of Safari: over http before 26.5,
+  and at all in 26.5 on iPhone. The address is `CHEK_PUBLIC_URL`, and the
+  request's `Host` when that's a plain host and port, as https when a proxy
+  says so with `X-Forwarded-Proto` and as both http and https otherwise.
 - `GET /api/v1/server` answers before sign-in with the version and whether
   setup is still needed, so the panel knows to ask for the setup token.
 - `GET /api/v1/server/folders` lists an admin's choice of folder on the

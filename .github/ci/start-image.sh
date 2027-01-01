@@ -6,7 +6,12 @@ set -euo pipefail
 
 container=$(docker run --detach --publish 127.0.0.1::8080 "$1")
 trap 'docker rm --force --volumes "$container" > /dev/null' EXIT
-address=$(docker port "$container" 8080/tcp)
+# A server that stops at once has no port any more, and its log says why.
+if ! address=$(docker port "$container" 8080/tcp); then
+	echo "::error::$1 stopped as soon as it started."
+	docker logs "$container"
+	exit 1
+fi
 
 # The browser image downloads its browser first, so it gets longer than the
 # default image needs.
@@ -25,8 +30,9 @@ while ((SECONDS < deadline)); do
 		docker logs "$container"
 		exit 1
 	fi
+	[[ $(docker inspect --format '{{.State.Running}}' "$container") == true ]] || break
 	sleep 0.2
 done
-echo "::error::$1 didn't answer /health within 2 minutes."
+echo "::error::$1 stopped, or didn't answer /health within 2 minutes."
 docker logs "$container"
 exit 1

@@ -186,12 +186,50 @@ impl Get {
     }
 
     pub fn text(self) -> Result<String, Error> {
-        String::from_utf8(self.bytes()?).map_err(|e| Error::Parse(e.to_string()))
+        let url = self.request.url.clone();
+        String::from_utf8(self.bytes()?).map_err(|e| Error::Parse(format!("{url}: {e}")))
     }
 
     /// Sends the request and parses a 2xx response's body as JSON.
     pub fn json<T: serde::de::DeserializeOwned>(self) -> Result<T, Error> {
-        serde_json::from_slice(&self.bytes()?).map_err(|e| Error::Parse(e.to_string()))
+        let url = self.request.url.clone();
+        serde_json::from_slice(&self.bytes()?).map_err(|e| Error::Parse(format!("{url}: {e}")))
+    }
+}
+
+/// Nothing known but what you fill in:
+/// `Series { id, title, ..Default::default() }`.
+impl Default for Series {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            title: String::new(),
+            summary: None,
+            cover: None,
+            contributors: Vec::new(),
+            reading_direction: None,
+            status: None,
+            year: None,
+            tags: Vec::new(),
+            content_rating: None,
+        }
+    }
+}
+
+/// Nothing known but what you fill in:
+/// `Chapter { id, title, number, ..Default::default() }`.
+impl Default for Chapter {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            title: String::new(),
+            number: None,
+            version: None,
+            published: None,
+            language: None,
+            release_group: None,
+            official: false,
+        }
     }
 }
 

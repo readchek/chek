@@ -38,7 +38,6 @@ jobs:
       e2e: ${{ steps.changes.outputs.e2e }}
       mcp: ${{ steps.changes.outputs.mcp }}
       extensions: ${{ steps.changes.outputs.extensions }}
-      opt-level: ${{ steps.changes.outputs.opt-level }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -133,27 +132,38 @@ jobs:
       DOCKER_BUILD_SUMMARY: false
     steps:
       - uses: actions/checkout@v7
-      - uses: docker/setup-buildx-action@v4
-      - name: Build the image
-        uses: docker/build-push-action@v7
         with:
-          context: .
-          target: default
-          build-args: OPT_LEVEL=${{ needs.changes.outputs.opt-level }}
-          load: true
-          tags: chek-ci:default
-          cache-from: type=gha,scope=amd64-default
-      - name: Start the image
-        run: .github/ci/start-image.sh chek-ci:default
+          fetch-depth: 2
+      # What this change starts from, which main has already built.
+      - run: git worktree add ../base HEAD^1
+      - uses: docker/setup-buildx-action@v4
+        with:
+          # The machine is thrown away, so removing the builder is time lost.
+          cleanup: false
+      # First, because it has all of the other one and installs Chromium while
+      # Chek compiles.
       - name: Build the browser image
         uses: docker/build-push-action@v7
         with:
           context: .
           target: browser
-          build-args: OPT_LEVEL=${{ needs.changes.outputs.opt-level }}
+          build-contexts: base=../base
           load: true
           tags: chek-ci:browser
           cache-from: type=gha,scope=amd64-browser
+      - name: Build the image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: default
+          build-contexts: base=../base
+          load: true
+          tags: chek-ci:default
+          # The builder only has what it had to download or build for the other
+          # image, which is nothing of Chek when that came from the cache whole.
+          cache-from: type=gha,scope=amd64-default
+      - name: Start the image
+        run: .github/ci/start-image.sh chek-ci:default
       - name: Start the browser image
         run: .github/ci/start-image.sh chek-ci:browser
 
