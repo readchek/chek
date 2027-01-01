@@ -33,8 +33,7 @@ curl -fsSL https://github.com/readchek/chek/releases/latest/download/chek-aarch6
 ```
 
 Anywhere else, or for what's on `main`, compile it, which takes a few minutes:
-`cargo install --locked --git https://github.com/readchek/chek chek-cli`. Release
-0.7.0 doesn't have `chek ext try` yet, so until the next one, compile it.
+`cargo install --locked --git https://github.com/readchek/chek chek-cli`.
 
 ```sh
 chek ext new my-source        # a source crate that builds as it stands
