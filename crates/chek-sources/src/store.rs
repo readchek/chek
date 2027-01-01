@@ -67,7 +67,13 @@ impl Store {
                  expires_at   INTEGER NOT NULL,
                  PRIMARY KEY (extension_id, namespace, key)
              );
-             CREATE INDEX IF NOT EXISTS entry_age ON entry (extension_id, stored_at);
+             -- `size` and `expires_at` sit behind the value in each row, so
+             -- without these every write reads through all of the extension's
+             -- values, up to 128 MB, to add up sizes and find what expired.
+             CREATE INDEX IF NOT EXISTS entry_share ON entry (extension_id, stored_at, size);
+             CREATE INDEX IF NOT EXISTS entry_expiry ON entry (extension_id, expires_at);
+             -- SQLite would go on picking this older one over `entry_share`.
+             DROP INDEX IF EXISTS entry_age;
              CREATE TABLE IF NOT EXISTS cookie_jar (
                  extension_id TEXT PRIMARY KEY,
                  jar          TEXT NOT NULL
