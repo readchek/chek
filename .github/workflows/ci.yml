@@ -79,24 +79,25 @@ jobs:
       - run: bunx @redocly/cli@2.64.1 lint openapi.yaml
 
   # Pushes to main skip the images: publish.yml builds, starts and pushes the
-  # same four on every push, with the same build cache, so building them here
-  # too only doubled the work.
+  # same four on every push, so building them here too only doubled the work.
+  #
+  # Both images build in one job, because they share everything but Chromium.
+  # On the maintainer's Linux server the builder keeps its layers between runs,
+  # so only what changed is compiled. Nothing here writes to GitHub's cache: a
+  # pull request's entries are invisible to every other branch, and at 2 GB
+  # each they pushed out the ones main's builds need.
   docker:
-    name: ${{ matrix.target == 'default' && 'Docker image' || 'Browser image' }}
+    name: Docker images
     if: github.event_name == 'pull_request'
-    runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [default, browser]
+    runs-on: ${{ vars.SELF_HOSTED_LINUX == 'true' && github.event.pull_request.head.repo.fork != true && fromJSON('["self-hosted","chek-linux"]') || 'ubuntu-latest' }}
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v7
         with:
           # The pull request merge commit and its base parent, to list changed files.
           fetch-depth: 2
-      # A release build in Docker takes minutes when any Rust code changes, and the
-      # Rust job already checks the code, so pull requests build the image only
-      # when the build inputs change. The job still reports success when it
+      # The Rust job already checks the code, so pull requests build the images
+      # only when the build inputs change. The job still reports success when it
       # skips, so it can stay a required check.
       - name: Check for image changes
         id: changes
@@ -109,31 +110,40 @@ jobs:
           fi
       - uses: docker/setup-buildx-action@v4
         if: steps.changes.outputs.build == 'true'
-      - uses: docker/build-push-action@v7
+        with:
+          # A builder of its own on the server, whose layers outlive the run and
+          # stop growing at 30 GB. On GitHub's runners it goes with the machine.
+          name: chek-ci
+          keep-state: true
+          buildkitd-config-inline: |
+            [worker.oci]
+              gc = true
+              maxUsedSpace = "30GB"
+      - name: Build the image
         if: steps.changes.outputs.build == 'true'
+        uses: docker/build-push-action@v7
         with:
           context: .
-          platforms: linux/amd64
-          target: ${{ matrix.target }}
-          push: false
-          # Load the image so the next step can start it.
+          target: default
           load: true
-          tags: chek:ci
-          cache-from: |
-            type=gha,scope=amd64
-            type=gha,scope=amd64-${{ matrix.target }}
-          cache-to: type=gha,scope=amd64-${{ matrix.target }},mode=max
+          tags: chek-ci:default
+          cache-from: type=gha,scope=amd64-default
       - name: Start the image
         if: steps.changes.outputs.build == 'true'
-        run: |
-          docker run -d --name chek -p 8080:8080 chek:ci
-          for _ in $(seq 30); do
-            if curl -fsS localhost:8080/health; then
-              # The admin panel is bundled and its screens get its page.
-              curl -fsS localhost:8080/admin/libraries | grep -q 'id="root"' && exit 0
-              break
-            fi
-            sleep 1
-          done
-          docker logs chek
-          exit 1
+        run: .github/ci/start-image.sh chek-ci:default
+      - name: Build the browser image
+        if: steps.changes.outputs.build == 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: browser
+          load: true
+          tags: chek-ci:browser
+          cache-from: type=gha,scope=amd64-browser
+      - name: Start the browser image
+        if: steps.changes.outputs.build == 'true'
+        run: .github/ci/start-image.sh chek-ci:browser
+      # The builder keeps the layers, so the images only take up space.
+      - name: Remove the images
+        if: always() && runner.environment == 'self-hosted'
+        run: nproc; free -g; df -h /; docker image rm --force chek-ci:default chek-ci:browser
