@@ -6,7 +6,7 @@ use std::str::FromStr;
 
 use rusqlite::{OptionalExtension, params};
 
-use crate::{Catalog, PublicationSummary, Result, Role, User, summary_from_row};
+use crate::{Catalog, PublicationSummary, Result, Role, SUMMARY_COLUMNS, User, summary_from_row};
 
 /// A user's saved position in one publication.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -179,15 +179,12 @@ impl Catalog {
     ) -> Result<HashMap<i64, Progress>> {
         // A slice of numbers prints as the JSON array `json_each` reads.
         let ids = format!("{publication_ids:?}");
-        let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT locator, revision, device, updated_at, publication_id FROM progress
+        self.rows(
+            "SELECT publication_id, locator, revision, device, updated_at FROM progress
              WHERE user_id = ?1 AND publication_id IN (SELECT value FROM json_each(?2))",
-        )?;
-        let rows = stmt.query_map(params![user_id, ids], |row| {
-            Ok((row.get(4)?, progress_from_row(row)?))
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+            params![user_id, ids],
+            |row| Ok((row.get(0)?, progress_from_row(row, 1)?)),
+        )
     }
 
     /// Publications `user` has started and not finished, most recently read
@@ -201,23 +198,21 @@ impl Catalog {
         after: Option<&ReadingCursor>,
         limit: u32,
     ) -> Result<Vec<(PublicationSummary, Progress)>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT p.id, s.id, s.title, p.title, p.number_label, p.format, p.page_count, p.available, p.cover IS NOT NULL,
-                    g.locator, g.revision, g.device, g.updated_at
-             FROM progress g
-             JOIN publication p ON p.id = g.publication_id
-             JOIN series s ON s.id = p.series_id
-             WHERE g.user_id = ?1
-               AND p.available
-               AND coalesce(json_extract(g.locator, '$.locations.totalProgression'), 0) < 1
-               AND (?2 OR s.library_id IN (SELECT library_id FROM library_grant WHERE user_id = ?1))
-               AND (?3 IS NULL OR (g.updated_at, g.publication_id) < (
-                   coalesce(?5, (SELECT updated_at FROM progress WHERE user_id = ?1 AND publication_id = ?3)), ?3))
-             ORDER BY g.updated_at DESC, g.publication_id DESC
-             LIMIT ?4",
-        )?;
-        let rows = stmt.query_map(
+        self.rows(
+            &format!(
+                "SELECT {SUMMARY_COLUMNS}, g.locator, g.revision, g.device, g.updated_at
+                 FROM progress g
+                 JOIN publication p ON p.id = g.publication_id
+                 JOIN series s ON s.id = p.series_id
+                 WHERE g.user_id = ?1
+                   AND p.available
+                   AND coalesce(json_extract(g.locator, '$.locations.totalProgression'), 0) < 1
+                   AND (?2 OR s.library_id IN (SELECT library_id FROM library_grant WHERE user_id = ?1))
+                   AND (?3 IS NULL OR (g.updated_at, g.publication_id) < (
+                       coalesce(?5, (SELECT updated_at FROM progress WHERE user_id = ?1 AND publication_id = ?3)), ?3))
+                 ORDER BY g.updated_at DESC, g.publication_id DESC
+                 LIMIT ?4"
+            ),
             params![
                 user.id,
                 user.role == Role::Admin,
@@ -225,19 +220,8 @@ impl Catalog {
                 limit,
                 after.and_then(|cursor| cursor.read_at.as_deref()),
             ],
-            |row| {
-                Ok((
-                    summary_from_row(row)?,
-                    Progress {
-                        locator: row.get(9)?,
-                        revision: row.get(10)?,
-                        device: row.get(11)?,
-                        updated_at: row.get(12)?,
-                    },
-                ))
-            },
-        )?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+            |row| Ok((summary_from_row(row)?, progress_from_row(row, 9)?)),
+        )
     }
 }
 
@@ -247,19 +231,18 @@ fn progress(conn: &rusqlite::Connection, user_id: i64, publication_id: i64) -> R
             "SELECT locator, revision, device, updated_at FROM progress
              WHERE user_id = ?1 AND publication_id = ?2",
             params![user_id, publication_id],
-            progress_from_row,
+            |row| progress_from_row(row, 0),
         )
         .optional()?;
     Ok(found.unwrap_or(Progress::NONE))
 }
 
-/// Reads a place from a row that starts with its locator, revision, device
-/// and time.
-fn progress_from_row(row: &rusqlite::Row) -> rusqlite::Result<Progress> {
+/// The progress in a row's four columns from `column`.
+fn progress_from_row(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Progress> {
     Ok(Progress {
-        locator: row.get(0)?,
-        revision: row.get(1)?,
-        device: row.get(2)?,
-        updated_at: row.get(3)?,
+        locator: row.get(column)?,
+        revision: row.get(column + 1)?,
+        device: row.get(column + 2)?,
+        updated_at: row.get(column + 3)?,
     })
 }

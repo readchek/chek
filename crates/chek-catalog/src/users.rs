@@ -160,14 +160,11 @@ impl Catalog {
     }
 
     pub fn password_hash(&self, user_id: i64) -> Result<Option<String>> {
-        Ok(self
-            .conn()
-            .query_row(
-                "SELECT password_hash FROM user WHERE id = ?1",
-                [user_id],
-                |row| row.get(0),
-            )
-            .optional()?)
+        self.row(
+            "SELECT password_hash FROM user WHERE id = ?1",
+            [user_id],
+            |row| row.get(0),
+        )
     }
 
     pub fn users(&self) -> Result<Vec<User>> {
@@ -194,11 +191,11 @@ impl Catalog {
                 row.get(0)
             })
             .optional()?;
-        let Some(current) = current else {
+        let Some(current) = current.as_deref().map(Role::parse) else {
             return Ok(None);
         };
-        let role = changes.role.unwrap_or(Role::parse(&current));
-        if Role::parse(&current) == Role::Admin && role != Role::Admin && admin_count(&tx)? <= 1 {
+        let role = changes.role.unwrap_or(current);
+        if current == Role::Admin && role != Role::Admin && admin_count(&tx)? <= 1 {
             return Ok(Some(UserUpdate::LastAdmin));
         }
         tx.execute(
@@ -306,8 +303,7 @@ impl Catalog {
 
     /// A user's sessions that haven't expired, most recently used first.
     pub fn sessions(&self, user_id: i64, now: i64) -> Result<Vec<Session>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(
+        self.rows(
             "SELECT id, device,
                  strftime('%Y-%m-%dT%H:%M:%SZ', created_at, 'unixepoch'),
                  strftime('%Y-%m-%dT%H:%M:%SZ', last_used_at, 'unixepoch'),
@@ -315,17 +311,17 @@ impl Catalog {
              FROM session
              WHERE user_id = ?1 AND expires_at > ?2
              ORDER BY last_used_at DESC, id DESC",
-        )?;
-        let rows = stmt.query_map(params![user_id, now], |row| {
-            Ok(Session {
-                id: row.get(0)?,
-                device: row.get(1)?,
-                created_at: row.get(2)?,
-                last_used_at: row.get(3)?,
-                expires_at: row.get(4)?,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+            params![user_id, now],
+            |row| {
+                Ok(Session {
+                    id: row.get(0)?,
+                    device: row.get(1)?,
+                    created_at: row.get(2)?,
+                    last_used_at: row.get(3)?,
+                    expires_at: row.get(4)?,
+                })
+            },
+        )
     }
 
     /// Ends one of a user's sessions. Returns false when the user has no

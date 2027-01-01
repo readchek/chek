@@ -4,9 +4,11 @@
 
 use std::collections::{HashMap, HashSet};
 
-use rusqlite::{OptionalExtension, params};
+use rusqlite::params;
 
-use crate::{Catalog, PageRecord, PublicationDetails, Recorded, Result, record_details};
+use crate::{
+    Catalog, ContentRecord, PageRecord, PublicationDetails, Recorded, Result, record_content,
+};
 
 /// Everything a sync records about one item.
 #[derive(Debug, Clone)]
@@ -55,13 +57,12 @@ pub struct RemoteContent {
 impl Catalog {
     /// The recorded version of each item in a source library, by remote id.
     pub fn remote_versions(&self, library_id: i64) -> Result<HashMap<String, String>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(
+        self.rows(
             "SELECT remote_id, remote_version FROM content
              WHERE library_id = ?1 AND kind = 'remote' AND remote_version IS NOT NULL",
-        )?;
-        let rows = stmt.query_map([library_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+            [library_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
     }
 
     /// Records a new or changed item. An existing item keeps its publication
@@ -85,53 +86,22 @@ impl Catalog {
             |row| row.get(0),
         )?;
         crate::edits::keep_series_edit(&tx, series_id)?;
-        let page_count = (!item.pages.is_empty()).then_some(item.pages.len() as i64);
-        let existing: Option<(i64, i64)> = tx
-            .query_row(
-                "SELECT id, publication_id FROM content WHERE library_id = ?1 AND remote_id = ?2 AND kind = 'remote'",
-                params![library_id, item.remote_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        let (content_id, publication_id) = match existing {
-            Some((content_id, publication_id)) => {
-                tx.execute(
-                    "UPDATE publication SET series_id = ?2, title = ?3, format = ?4, page_count = ?5, available = 1, cover = ?6
-                     WHERE id = ?1",
-                    params![publication_id, series_id, item.title, item.format, page_count, item.cover],
-                )?;
-                tx.execute(
-                    "UPDATE content SET size = ?2, hash = ?3, remote_version = ?4 WHERE id = ?1",
-                    params![content_id, item.size as i64, item.hash, item.version],
-                )?;
-                tx.execute("DELETE FROM page WHERE content_id = ?1", [content_id])?;
-                (content_id, publication_id)
-            }
-            None => {
-                tx.execute(
-                    "INSERT INTO publication (series_id, title, format, page_count, cover) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![series_id, item.title, item.format, page_count, item.cover],
-                )?;
-                let publication_id = tx.last_insert_rowid();
-                tx.execute(
-                    "INSERT INTO content (publication_id, library_id, kind, size, hash, remote_id, remote_version)
-                     VALUES (?1, ?2, 'remote', ?3, ?4, ?5, ?6)",
-                    params![
-                        publication_id,
-                        library_id,
-                        item.size as i64,
-                        item.hash,
-                        item.remote_id,
-                        item.version
-                    ],
-                )?;
-                (tx.last_insert_rowid(), publication_id)
-            }
-        };
-        record_details(
+        record_content(
             &tx,
-            publication_id,
-            content_id,
+            library_id,
+            series_id,
+            &ContentRecord {
+                kind: "remote",
+                key_column: "remote_id",
+                key: &item.remote_id,
+                title: &item.title,
+                format: item.format,
+                size: item.size,
+                hash: &item.hash,
+                cover: item.cover.as_deref(),
+                modified_at: None,
+                remote_version: Some(&item.version),
+            },
             &Recorded {
                 sort_title: &item.sort_title,
                 number_label: item.number_label.as_deref(),
@@ -148,79 +118,44 @@ impl Catalog {
     /// unavailable otherwise, and removes series left empty. Like missing
     /// files, items gone from the source are kept so progress survives.
     pub fn set_remote_availability(&self, library_id: i64, seen: &HashSet<String>) -> Result<()> {
-        let mut conn = self.conn();
-        let tx = conn.transaction()?;
-        {
-            let mut select = tx.prepare(
-                "SELECT c.remote_id, c.publication_id, p.available
-                 FROM content c JOIN publication p ON p.id = c.publication_id
-                 WHERE c.library_id = ?1 AND c.kind = 'remote'",
-            )?;
-            let mut update = tx.prepare("UPDATE publication SET available = ?2 WHERE id = ?1")?;
-            let rows = select.query_map([library_id], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, i64>(1)?,
-                    row.get::<_, bool>(2)?,
-                ))
-            })?;
-            for row in rows {
-                let (remote_id, publication_id, available) = row?;
-                let present = seen.contains(&remote_id);
-                if present != available {
-                    update.execute(params![publication_id, present])?;
-                }
-            }
-        }
-        tx.execute(
-            "DELETE FROM series WHERE library_id = ?1
-             AND NOT EXISTS (SELECT 1 FROM publication p WHERE p.series_id = series.id)",
-            [library_id],
-        )?;
-        tx.commit()?;
-        Ok(())
+        self.set_seen(library_id, "remote", "remote_id", seen)
     }
 
     /// The source item behind a publication. `None` when the publication
     /// doesn't exist or isn't from a source.
     pub fn publication_remote(&self, publication_id: i64) -> Result<Option<RemoteContent>> {
-        Ok(self
-            .conn()
-            .query_row(
-                "SELECT p.id, l.id, c.remote_id, c.hash, p.format, p.title, p.available, l.source_config, p.page_count
-                 FROM publication p
-                 JOIN content c ON c.publication_id = p.id
-                 JOIN library l ON l.id = c.library_id
-                 WHERE p.id = ?1 AND c.kind = 'remote' AND l.source_config IS NOT NULL",
-                [publication_id],
-                |row| {
-                    Ok(RemoteContent {
-                        publication_id: row.get(0)?,
-                        library_id: row.get(1)?,
-                        remote_id: row.get(2)?,
-                        hash: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
-                        format: row.get(4)?,
-                        title: row.get(5)?,
-                        available: row.get(6)?,
-                        source_config: row.get(7)?,
-                        page_count: row.get(8)?,
-                    })
-                },
-            )
-            .optional()?)
+        self.row(
+            "SELECT p.id, l.id, c.remote_id, c.hash, p.format, p.title, p.available,
+                    l.source_config, p.page_count
+             FROM publication p
+             JOIN content c ON c.publication_id = p.id
+             JOIN library l ON l.id = c.library_id
+             WHERE p.id = ?1 AND c.kind = 'remote' AND l.source_config IS NOT NULL",
+            [publication_id],
+            |row| {
+                Ok(RemoteContent {
+                    publication_id: row.get(0)?,
+                    library_id: row.get(1)?,
+                    remote_id: row.get(2)?,
+                    hash: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                    format: row.get(4)?,
+                    title: row.get(5)?,
+                    available: row.get(6)?,
+                    source_config: row.get(7)?,
+                    page_count: row.get(8)?,
+                })
+            },
+        )
     }
 
     /// A publication's cover name. `None` when the publication doesn't
     /// exist; `Some(None)` when it has no cover.
     pub fn publication_cover(&self, publication_id: i64) -> Result<Option<Option<String>>> {
-        Ok(self
-            .conn()
-            .query_row(
-                "SELECT cover FROM publication WHERE id = ?1",
-                [publication_id],
-                |row| row.get(0),
-            )
-            .optional()?)
+        self.row(
+            "SELECT cover FROM publication WHERE id = ?1",
+            [publication_id],
+            |row| row.get(0),
+        )
     }
 }
 

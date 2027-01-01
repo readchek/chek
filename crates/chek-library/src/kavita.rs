@@ -9,17 +9,15 @@ use std::sync::Arc;
 use chek_catalog::{Catalog, ContributorRecord, PageRecord, PublicationDetails, RemoteItem};
 use chek_formats::{MAX_FIELD_CHARS, MAX_SUMMARY_CHARS, Role};
 use chek_kavita::{
-    Chapter, Format, Kavita, KavitaError, LOOSE_LEAF_VOLUME, People, SPECIAL_VOLUME, Series,
-    SeriesMetadata, Volume,
+    Chapter, Format, Kavita, LOOSE_LEAF_VOLUME, People, SPECIAL_VOLUME, Series, SeriesMetadata,
+    Volume,
 };
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tracing::{debug, warn};
 
-use crate::{ScanError, ScanOptions, ScanReport, save_cover};
-
-/// The most contributors kept per chapter, as scans keep from a file.
-const MAX_CONTRIBUTORS: usize = 50;
+use crate::remote::{self, ItemError, MAX_CONTRIBUTORS, is_date, tally, text};
+use crate::{ScanError, ScanOptions, ScanReport};
 
 pub(crate) async fn sync(
     catalog: Arc<Catalog>,
@@ -87,12 +85,13 @@ pub(crate) async fn sync(
                 let volume = volume.clone();
                 tasks.spawn(async move {
                     let _permit = permit;
-                    let id = chapter.id;
+                    let name = format!("Kavita chapter {}", chapter.id);
                     let outcome = record_chapter(
                         &catalog,
                         library_id,
                         &kavita,
                         &covers_dir,
+                        &name,
                         Placed {
                             series,
                             metadata,
@@ -103,7 +102,7 @@ pub(crate) async fn sync(
                         version,
                     )
                     .await;
-                    (id, outcome)
+                    (name, outcome)
                 });
                 while let Some(done) = tasks.try_join_next() {
                     tally(&mut report, done?)?;
@@ -128,49 +127,21 @@ struct Placed {
     chapter: Chapter,
 }
 
-#[derive(Debug, thiserror::Error)]
-enum ChapterError {
-    #[error(transparent)]
-    Kavita(#[from] KavitaError),
-    #[error(transparent)]
-    Catalog(#[from] chek_catalog::CatalogError),
-    #[error("task failed: {0}")]
-    Task(#[from] tokio::task::JoinError),
-}
-
-fn tally(
-    report: &mut ScanReport,
-    (id, outcome): (i64, Result<(), ChapterError>),
-) -> Result<(), ScanError> {
-    match outcome {
-        Ok(()) => report.files_recorded += 1,
-        // A catalog failure would fail every later chapter too.
-        Err(ChapterError::Catalog(e)) => return Err(e.into()),
-        // A crash while handling one chapter, such as in an image decoder, is
-        // that chapter's failure. Anything else that ends a task ends the sync.
-        Err(ChapterError::Task(e)) if !e.is_panic() => return Err(e.into()),
-        Err(e) => {
-            warn!(chapter = id, error = %e, "skipping Kavita chapter");
-            report.fail(format!("Kavita chapter {id}"), e);
-        }
-    }
-    Ok(())
-}
-
+#[allow(clippy::too_many_arguments)]
 async fn record_chapter(
     catalog: &Arc<Catalog>,
     library_id: i64,
     kavita: &Kavita,
     covers_dir: &Path,
+    name: &str,
     placed: Placed,
     format: &'static str,
     version: String,
-) -> Result<(), ChapterError> {
+) -> Result<(), ItemError> {
     let chapter_id = placed.chapter.id;
-    // Only comics are read page by page; books and PDFs are served whole.
     // Kavita doesn't list page names, so pages are numbered and the media
     // type comes with each page.
-    let pages = if matches!(format, "cbz" | "cbr" | "cb7" | "cbt") {
+    let pages = if remote::is_comic(format) {
         (0..placed.chapter.pages)
             .map(|index| PageRecord {
                 entry_name: index.to_string(),
@@ -184,28 +155,9 @@ async fn record_chapter(
         Vec::new()
     };
 
-    let hash = blake3::hash(format!("kavita\n{library_id}\n{chapter_id}\n{version}").as_bytes())
-        .to_hex()[..32]
-        .to_owned();
-    let cover = match kavita.cover(chapter_id).await {
-        Ok(image) => {
-            let covers_dir = covers_dir.to_owned();
-            let name = hash.clone();
-            tokio::task::spawn_blocking(move || match chek_formats::cover_from_image(&image) {
-                Ok(jpeg) => save_cover(&covers_dir, &name, &jpeg),
-                Err(e) => {
-                    warn!(error = %e, "could not make cover from Kavita's cover");
-                    None
-                }
-            })
-            .await?
-        }
-        Err(e) => {
-            warn!(chapter = chapter_id, error = %e, "could not fetch Kavita's cover");
-            None
-        }
-    };
-
+    let hash = remote::item_hash("kavita", library_id, &chapter_id.to_string(), &version);
+    let image = kavita.cover(chapter_id).await;
+    let cover = remote::save_remote_cover(covers_dir, name, &hash, image).await?;
     let item = item_for(placed, format, version, hash, pages, cover);
     let catalog = catalog.clone();
     tokio::task::spawn_blocking(move || catalog.record_remote(library_id, &item)).await??;
@@ -371,41 +323,12 @@ fn format_of(chapter: &Chapter) -> Option<&'static str> {
 
 /// The date of a Kavita date-time, which is year 1 when there is none.
 fn date_of(value: &str) -> Option<String> {
-    let date = value.get(..10)?;
-    let b = date.as_bytes();
-    let well_formed = b.len() == 10
-        && b.iter().enumerate().all(|(i, c)| {
-            if i == 4 || i == 7 {
-                *c == b'-'
-            } else {
-                c.is_ascii_digit()
-            }
-        });
-    (well_formed && !date.starts_with("0001")).then(|| date.to_owned())
-}
-
-/// Trims a field and cuts it to `max` characters; blank is `None`.
-fn text(value: &str, max: usize) -> Option<String> {
-    let value = value.trim();
-    (!value.is_empty()).then(|| value.chars().take(max).collect())
+    let date = value.get(..10).filter(|date| is_date(date))?;
+    (!date.starts_with("0001")).then(|| date.to_owned())
 }
 
 #[cfg(test)]
 mod tests {
-
-    #[tokio::test]
-    async fn a_crash_on_one_chapter_is_that_chapters_failure() {
-        let crashed = tokio::task::spawn_blocking(|| panic!("decoder bug"))
-            .await
-            .unwrap_err();
-        let mut report = ScanReport::default();
-        super::tally(&mut report, (7, Err(super::ChapterError::Task(crashed))))
-            .expect("the sync goes on");
-        assert_eq!(report.files_recorded, 0);
-        assert_eq!(report.failures.len(), 1);
-        assert!(report.failures[0].path.starts_with("Kavita chapter"));
-    }
-
     use super::*;
 
     fn chapter(number: &str, range: &str) -> Chapter {

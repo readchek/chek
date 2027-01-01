@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
 
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{Connection, OptionalExtension, Params, Row, Transaction, params};
 
 mod annotations;
 mod edits;
@@ -90,7 +90,7 @@ pub enum ScanStatus {
 }
 
 impl ScanStatus {
-    fn as_str(self) -> &'static str {
+    pub fn as_str(self) -> &'static str {
         match self {
             ScanStatus::Idle => "idle",
             ScanStatus::Scanning => "scanning",
@@ -283,6 +283,11 @@ const SERIES_SELECT: &str = "SELECT s.id, s.library_id, s.title,
         EXISTS (SELECT 1 FROM series_edit e WHERE e.series_id = s.id)
      FROM series s";
 
+/// The columns [`summary_from_row`] reads, over `publication p` joined with
+/// `series s`.
+const SUMMARY_COLUMNS: &str = "p.id, s.id, s.title, p.title, p.number_label, p.format, p.page_count, p.available, \
+     p.cover IS NOT NULL";
+
 impl Catalog {
     /// Opens or creates the database at `path` and applies pending migrations.
     pub fn open(path: &Path) -> Result<Self> {
@@ -309,6 +314,29 @@ impl Catalog {
         self.conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// Every row `sql` answers, read with `from_row`.
+    fn rows<T, C: FromIterator<T>>(
+        &self,
+        sql: &str,
+        params: impl Params,
+        from_row: impl FnMut(&Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<C> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(sql)?;
+        let rows = stmt.query_map(params, from_row)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    /// The first row `sql` answers, read with `from_row`.
+    fn row<T>(
+        &self,
+        sql: &str,
+        params: impl Params,
+        from_row: impl FnOnce(&Row<'_>) -> rusqlite::Result<T>,
+    ) -> Result<Option<T>> {
+        Ok(self.conn().query_row(sql, params, from_row).optional()?)
+    }
+
     pub fn add_folder_library(&self, name: &str, root_path: &str) -> Result<Library> {
         let conn = self.conn();
         conn.execute(
@@ -330,10 +358,11 @@ impl Catalog {
     }
 
     pub fn libraries(&self) -> Result<Vec<Library>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(&format!("{LIBRARY_SELECT} ORDER BY id"))?;
-        let rows = stmt.query_map([], library_from_row)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        self.rows(
+            &format!("{LIBRARY_SELECT} ORDER BY id"),
+            [],
+            library_from_row,
+        )
     }
 
     pub fn library(&self, id: i64) -> Result<Option<Library>> {
@@ -472,19 +501,18 @@ impl Catalog {
         after: Option<&str>,
         limit: u32,
     ) -> Result<Vec<ScanFailure>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(
+        self.rows(
             "SELECT path, reason FROM scan_failure
              WHERE library_id = ?1 AND (?2 IS NULL OR path > ?2)
              ORDER BY path LIMIT ?3",
-        )?;
-        let rows = stmt.query_map(params![library_id, after, limit], |row| {
-            Ok(ScanFailure {
-                path: row.get(0)?,
-                reason: row.get(1)?,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+            params![library_id, after, limit],
+            |row| {
+                Ok(ScanFailure {
+                    path: row.get(0)?,
+                    reason: row.get(1)?,
+                })
+            },
+        )
     }
 
     /// Libraries left in `scanning` by a server that stopped mid-scan.
@@ -499,54 +527,36 @@ impl Catalog {
     /// The publication for a file in a library, by its path relative to the
     /// library's folder.
     pub fn publication_at(&self, library_id: i64, relative_path: &str) -> Result<Option<i64>> {
-        Ok(self
-            .conn()
-            .query_row(
-                "SELECT publication_id FROM content WHERE library_id = ?1 AND relative_path = ?2",
-                params![library_id, relative_path],
-                |row| row.get(0),
-            )
-            .optional()?)
+        self.row(
+            "SELECT publication_id FROM content WHERE library_id = ?1 AND relative_path = ?2",
+            params![library_id, relative_path],
+            |row| row.get(0),
+        )
     }
 
     pub fn file_stamp(&self, library_id: i64, relative_path: &str) -> Result<Option<FileStamp>> {
-        let conn = self.conn();
-        let stamp = conn
-            .query_row(
-                "SELECT size, modified_at FROM content
-                 WHERE library_id = ?1 AND relative_path = ?2",
-                params![library_id, relative_path],
-                |row| {
-                    let size: Option<i64> = row.get(0)?;
-                    let modified_at: Option<i64> = row.get(1)?;
-                    Ok(size.zip(modified_at).map(|(size, modified_at)| FileStamp {
-                        size: size as u64,
-                        modified_at,
-                    }))
-                },
-            )
-            .optional()?;
+        let stamp = self.row(
+            "SELECT size, modified_at FROM content
+             WHERE library_id = ?1 AND relative_path = ?2",
+            params![library_id, relative_path],
+            |row| stamp_from_row(row, 0),
+        )?;
         Ok(stamp.flatten())
     }
 
     /// The stamp recorded for every file in a library, by relative path, so a
     /// scan can tell which files changed without a query for each.
     pub fn file_stamps(&self, library_id: i64) -> Result<HashMap<String, FileStamp>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT relative_path, size, modified_at FROM content
-             WHERE library_id = ?1 AND kind = 'file' AND size IS NOT NULL AND modified_at IS NOT NULL",
-        )?;
-        let rows = stmt.query_map([library_id], |row| {
-            Ok((
-                row.get(0)?,
-                FileStamp {
-                    size: row.get::<_, i64>(1)? as u64,
-                    modified_at: row.get(2)?,
-                },
-            ))
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        self.rows("SELECT relative_path, size, modified_at FROM content
+             WHERE library_id = ?1 AND kind = 'file' AND size IS NOT NULL AND modified_at IS NOT NULL", [library_id], |row| {
+                Ok((
+                    row.get(0)?,
+                    FileStamp {
+                        size: row.get::<_, i64>(1)? as u64,
+                        modified_at: row.get(2)?,
+                    },
+                ))
+            })
     }
 
     /// Records a new or changed file. An existing file keeps its publication
@@ -620,14 +630,27 @@ impl Catalog {
     /// publications left. Missing files are kept, not deleted, so a
     /// disconnected drive doesn't erase anyone's progress.
     pub fn set_availability(&self, library_id: i64, seen: &HashSet<String>) -> Result<()> {
+        self.set_seen(library_id, "file", "relative_path", seen)
+    }
+
+    /// Marks each publication of a library whose content is of `kind`
+    /// available if `seen` has its content's `key` column, and removes
+    /// series left empty.
+    fn set_seen(
+        &self,
+        library_id: i64,
+        kind: &'static str,
+        key: &'static str,
+        seen: &HashSet<String>,
+    ) -> Result<()> {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         {
-            let mut select = tx.prepare(
-                "SELECT c.relative_path, c.publication_id, p.available
+            let mut select = tx.prepare(&format!(
+                "SELECT c.{key}, c.publication_id, p.available
                  FROM content c JOIN publication p ON p.id = c.publication_id
-                 WHERE c.library_id = ?1 AND c.kind = 'file'",
-            )?;
+                 WHERE c.library_id = ?1 AND c.kind = '{kind}'"
+            ))?;
             let mut update = tx.prepare("UPDATE publication SET available = ?2 WHERE id = ?1")?;
             let rows = select.query_map([library_id], |row| {
                 Ok((
@@ -637,8 +660,8 @@ impl Catalog {
                 ))
             })?;
             for row in rows {
-                let (path, publication_id, available) = row?;
-                let present = seen.contains(&path);
+                let (key, publication_id, available) = row?;
+                let present = seen.contains(&key);
                 if present != available {
                     update.execute(params![publication_id, present])?;
                 }
@@ -715,16 +738,14 @@ impl Catalog {
         } else {
             String::new()
         };
-        let conn = self.conn();
-        let mut stmt = conn.prepare(&format!(
-            "SELECT p.id, s.id, s.title, p.title, p.number_label, p.format, p.page_count, p.available, p.cover IS NOT NULL
+        let sql = format!(
+            "SELECT {SUMMARY_COLUMNS}
              FROM publication p JOIN series s ON s.id = p.series_id
              WHERE {scope} = ?1 {cursor}
              ORDER BY {order}
              LIMIT ?3"
-        ))?;
-        let rows = stmt.query_map(params![scope_id, after, limit], summary_from_row)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        );
+        self.rows(&sql, params![scope_id, after, limit], summary_from_row)
     }
 
     /// Lists a library's series by title, starting after the series id
@@ -743,15 +764,13 @@ impl Catalog {
         } else {
             ""
         };
-        let conn = self.conn();
-        let mut stmt = conn.prepare(&format!(
+        let sql = format!(
             "{SERIES_SELECT}
              WHERE s.library_id = ?1 {cursor}
              ORDER BY s.sort_title, s.id
              LIMIT ?3"
-        ))?;
-        let rows = stmt.query_map(params![library_id, after, limit], series_from_row)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        );
+        self.rows(&sql, params![library_id, after, limit], series_from_row)
     }
 
     /// Publications matching every word of `query` in their title, series,
@@ -770,12 +789,11 @@ impl Catalog {
         let Some(expression) = match_expression(query) else {
             return Ok(Vec::new());
         };
-        let conn = self.conn();
         // bm25 weights favour a title match over a series, contributor or
         // publisher match. Equal matches, such as every issue of a series,
         // stay in reading order.
-        let mut stmt = conn.prepare(&format!(
-            "SELECT p.id, s.id, s.title, p.title, p.number_label, p.format, p.page_count, p.available, p.cover IS NOT NULL
+        let sql = format!(
+            "SELECT {SUMMARY_COLUMNS}
              FROM publication_search f
              JOIN publication p ON p.id = f.rowid
              JOIN series s ON s.id = p.series_id
@@ -784,8 +802,9 @@ impl Catalog {
                AND (?4 IS NULL OR s.library_id = ?4)
              ORDER BY bm25(publication_search, 10.0, 5.0, 2.0, 1.0), {ORDER_KEY}
              LIMIT ?5 OFFSET ?6"
-        ))?;
-        let rows = stmt.query_map(
+        );
+        self.rows(
+            &sql,
             params![
                 expression,
                 user.role == Role::Admin,
@@ -795,8 +814,7 @@ impl Catalog {
                 offset
             ],
             summary_from_row,
-        )?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        )
     }
 
     /// Available publications in libraries `user` can read, newest first,
@@ -810,46 +828,40 @@ impl Catalog {
         after: Option<i64>,
         limit: u32,
     ) -> Result<Vec<PublicationSummary>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT p.id, s.id, s.title, p.title, p.number_label, p.format, p.page_count, p.available, p.cover IS NOT NULL
-             FROM publication p JOIN series s ON s.id = p.series_id
-             WHERE p.available
-               AND (?1 OR s.library_id IN (SELECT library_id FROM library_grant WHERE user_id = ?2))
-               AND (?3 IS NULL OR s.library_id = ?3)
-               AND (?4 IS NULL OR p.id < ?4)
-             ORDER BY p.id DESC
-             LIMIT ?5",
-        )?;
-        let rows = stmt.query_map(
+        self.rows(
+            &format!(
+                "SELECT {SUMMARY_COLUMNS}
+                 FROM publication p JOIN series s ON s.id = p.series_id
+                 WHERE p.available
+                   AND (?1 OR s.library_id IN (SELECT library_id FROM library_grant WHERE user_id = ?2))
+                   AND (?3 IS NULL OR s.library_id = ?3)
+                   AND (?4 IS NULL OR p.id < ?4)
+                 ORDER BY p.id DESC
+                 LIMIT ?5"
+            ),
             params![user.role == Role::Admin, user.id, library_id, after, limit],
             summary_from_row,
-        )?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        )
     }
 
     pub fn series(&self, id: i64) -> Result<Option<SeriesSummary>> {
-        Ok(self
-            .conn()
-            .query_row(
-                &format!("{SERIES_SELECT} WHERE s.id = ?1"),
-                [id],
-                series_from_row,
-            )
-            .optional()?)
+        self.row(
+            &format!("{SERIES_SELECT} WHERE s.id = ?1"),
+            [id],
+            series_from_row,
+        )
     }
 
     pub fn publication(&self, id: i64) -> Result<Option<PublicationSummary>> {
-        Ok(self
-            .conn()
-            .query_row(
-                "SELECT p.id, s.id, s.title, p.title, p.number_label, p.format, p.page_count, p.available, p.cover IS NOT NULL
+        self.row(
+            &format!(
+                "SELECT {SUMMARY_COLUMNS}
                  FROM publication p JOIN series s ON s.id = p.series_id
-                 WHERE p.id = ?1",
-                [id],
-                summary_from_row,
-            )
-            .optional()?)
+                 WHERE p.id = ?1"
+            ),
+            [id],
+            summary_from_row,
+        )
     }
 
     /// A publication's metadata. `None` when the publication doesn't exist.
@@ -896,76 +908,61 @@ impl Catalog {
     /// The file behind a publication. `None` when the publication doesn't
     /// exist or isn't backed by a local file.
     pub fn publication_file(&self, publication_id: i64) -> Result<Option<PublicationFile>> {
-        let file = self
-            .conn()
-            .query_row(
-                "SELECT p.id, l.id, l.root_path, c.relative_path, p.format, c.size, c.modified_at, c.hash, p.available, p.cover
-                 FROM publication p
-                 JOIN content c ON c.publication_id = p.id
-                 JOIN library l ON l.id = c.library_id
-                 WHERE p.id = ?1 AND c.kind = 'file' AND l.root_path IS NOT NULL",
-                [publication_id],
-                |row| {
-                    Ok(PublicationFile {
-                        publication_id: row.get(0)?,
-                        library_id: row.get(1)?,
-                        root_path: row.get(2)?,
-                        relative_path: row.get(3)?,
-                        format: row.get(4)?,
-                        stamp: row
-                            .get::<_, Option<i64>>(5)?
-                            .zip(row.get::<_, Option<i64>>(6)?)
-                            .map(|(size, modified_at)| FileStamp {
-                                size: size as u64,
-                                modified_at,
-                            }),
-                        hash: row.get::<_, Option<String>>(7)?.unwrap_or_default(),
-                        available: row.get(8)?,
-                        cover: row.get(9)?,
-                    })
-                },
-            )
-            .optional()?;
-        Ok(file)
+        self.row(
+            "SELECT p.id, l.id, l.root_path, c.relative_path, p.format, c.size, c.modified_at,
+                    c.hash, p.available, p.cover
+             FROM publication p
+             JOIN content c ON c.publication_id = p.id
+             JOIN library l ON l.id = c.library_id
+             WHERE p.id = ?1 AND c.kind = 'file' AND l.root_path IS NOT NULL",
+            [publication_id],
+            |row| {
+                Ok(PublicationFile {
+                    publication_id: row.get(0)?,
+                    library_id: row.get(1)?,
+                    root_path: row.get(2)?,
+                    relative_path: row.get(3)?,
+                    format: row.get(4)?,
+                    stamp: stamp_from_row(row, 5)?,
+                    hash: row.get::<_, Option<String>>(7)?.unwrap_or_default(),
+                    available: row.get(8)?,
+                    cover: row.get(9)?,
+                })
+            },
+        )
     }
 
     /// The library a publication belongs to.
     pub fn publication_library(&self, publication_id: i64) -> Result<Option<i64>> {
-        Ok(self
-            .conn()
-            .query_row(
-                "SELECT s.library_id FROM publication p JOIN series s ON s.id = p.series_id WHERE p.id = ?1",
-                [publication_id],
-                |row| row.get(0),
-            )
-            .optional()?)
+        self.row(
+            "SELECT s.library_id FROM publication p JOIN series s ON s.id = p.series_id
+             WHERE p.id = ?1",
+            [publication_id],
+            |row| row.get(0),
+        )
     }
 
     /// A publication's page index in reading order.
     pub fn pages(&self, publication_id: i64) -> Result<Vec<PageRecord>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(
+        self.rows(
             "SELECT pg.entry_name, pg.data_offset, pg.compressed_size, pg.size, pg.compression
              FROM page pg JOIN content c ON c.id = pg.content_id
              WHERE c.publication_id = ?1 AND pg.entry_name IS NOT NULL
              ORDER BY pg.page_index",
-        )?;
-        let rows = stmt.query_map([publication_id], page_from_row)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+            [publication_id],
+            page_from_row,
+        )
     }
 
     /// One page of a publication, by its zero-based index.
     pub fn page(&self, publication_id: i64, index: u32) -> Result<Option<PageRecord>> {
-        Ok(self
-            .conn()
-            .query_row(
-                "SELECT pg.entry_name, pg.data_offset, pg.compressed_size, pg.size, pg.compression
-                 FROM page pg JOIN content c ON c.id = pg.content_id
-                 WHERE c.publication_id = ?1 AND pg.page_index = ?2 AND pg.entry_name IS NOT NULL",
-                params![publication_id, index],
-                page_from_row,
-            )
-            .optional()?)
+        self.row(
+            "SELECT pg.entry_name, pg.data_offset, pg.compressed_size, pg.size, pg.compression
+             FROM page pg JOIN content c ON c.id = pg.content_id
+             WHERE c.publication_id = ?1 AND pg.page_index = ?2 AND pg.entry_name IS NOT NULL",
+            params![publication_id, index],
+            page_from_row,
+        )
     }
 }
 
@@ -1035,6 +1032,16 @@ fn library_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Library> {
         source_config: row.get(8)?,
         scan_failures: row.get::<_, i64>(9)? as u64,
     })
+}
+
+/// The stamp in a row's size and time columns, which start at `column`.
+fn stamp_from_row(row: &Row<'_>, column: usize) -> rusqlite::Result<Option<FileStamp>> {
+    let size: Option<i64> = row.get(column)?;
+    let modified_at: Option<i64> = row.get(column + 1)?;
+    Ok(size.zip(modified_at).map(|(size, modified_at)| FileStamp {
+        size: size as u64,
+        modified_at,
+    }))
 }
 
 /// Turns what a person typed into an FTS5 query: each word quoted, so
@@ -1117,12 +1124,70 @@ fn record_file(tx: &Transaction<'_>, library_id: i64, file: &ScannedFile) -> Res
         |row| row.get(0),
     )?;
     edits::keep_series_edit(tx, series_id)?;
+    record_content(
+        tx,
+        library_id,
+        series_id,
+        &ContentRecord {
+            kind: "file",
+            key_column: "relative_path",
+            key: &file.relative_path,
+            title: &file.title,
+            format: file.format,
+            size: file.stamp.size,
+            hash: &file.hash,
+            cover: file.cover.as_deref(),
+            modified_at: Some(file.stamp.modified_at),
+            remote_version: None,
+        },
+        &Recorded {
+            sort_title: &file.sort_title,
+            number_label: file.number_label.as_deref(),
+            sort_number: file.sort_number,
+            details: &file.details,
+            pages: &file.pages,
+        },
+    )
+}
 
-    let page_count = (!file.pages.is_empty()).then_some(file.pages.len() as i64);
+/// A scanned file's or a source item's content, for [`record_content`].
+pub(crate) struct ContentRecord<'a> {
+    /// `file` or `remote`.
+    pub kind: &'static str,
+    /// The column that names the content within its library.
+    pub key_column: &'static str,
+    pub key: &'a str,
+    pub title: &'a str,
+    pub format: &'static str,
+    pub size: u64,
+    pub hash: &'a str,
+    pub cover: Option<&'a str>,
+    /// Only a file has one.
+    pub modified_at: Option<i64>,
+    /// Only a source's item has one.
+    pub remote_version: Option<&'a str>,
+}
+
+/// Records new or changed content and its publication. Content known by the
+/// same key keeps its publication id.
+pub(crate) fn record_content(
+    tx: &Transaction<'_>,
+    library_id: i64,
+    series_id: i64,
+    content: &ContentRecord<'_>,
+    recorded: &Recorded<'_>,
+) -> Result<()> {
+    let ContentRecord {
+        kind, key_column, ..
+    } = content;
+    let page_count = (!recorded.pages.is_empty()).then_some(recorded.pages.len() as i64);
     let existing: Option<(i64, i64)> = tx
         .query_row(
-            "SELECT id, publication_id FROM content WHERE library_id = ?1 AND relative_path = ?2",
-            params![library_id, file.relative_path],
+            &format!(
+                "SELECT id, publication_id FROM content
+                 WHERE library_id = ?1 AND {key_column} = ?2 AND kind = '{kind}'"
+            ),
+            params![library_id, content.key],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .optional()?;
@@ -1132,15 +1197,17 @@ fn record_file(tx: &Transaction<'_>, library_id: i64, file: &ScannedFile) -> Res
             tx.execute(
                 "UPDATE publication SET series_id = ?2, title = ?3, format = ?4, page_count = ?5, available = 1, cover = ?6
                  WHERE id = ?1",
-                params![publication_id, series_id, file.title, file.format, page_count, file.cover],
+                params![publication_id, series_id, content.title, content.format, page_count, content.cover],
             )?;
             tx.execute(
-                "UPDATE content SET size = ?2, hash = ?3, modified_at = ?4 WHERE id = ?1",
+                "UPDATE content SET size = ?2, hash = ?3, modified_at = ?4, remote_version = ?5
+                 WHERE id = ?1",
                 params![
                     content_id,
-                    file.stamp.size as i64,
-                    file.hash,
-                    file.stamp.modified_at
+                    content.size as i64,
+                    content.hash,
+                    content.modified_at,
+                    content.remote_version
                 ],
             )?;
             tx.execute("DELETE FROM page WHERE content_id = ?1", [content_id])?;
@@ -1149,37 +1216,29 @@ fn record_file(tx: &Transaction<'_>, library_id: i64, file: &ScannedFile) -> Res
         None => {
             tx.execute(
                 "INSERT INTO publication (series_id, title, format, page_count, cover) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![series_id, file.title, file.format, page_count, file.cover],
+                params![series_id, content.title, content.format, page_count, content.cover],
             )?;
             let publication_id = tx.last_insert_rowid();
             tx.execute(
-                "INSERT INTO content (publication_id, library_id, kind, relative_path, size, hash, modified_at)
-                 VALUES (?1, ?2, 'file', ?3, ?4, ?5, ?6)",
+                &format!(
+                    "INSERT INTO content (publication_id, library_id, kind, {key_column}, size, hash, modified_at, remote_version)
+                     VALUES (?1, ?2, '{kind}', ?3, ?4, ?5, ?6, ?7)"
+                ),
                 params![
                     publication_id,
                     library_id,
-                    file.relative_path,
-                    file.stamp.size as i64,
-                    file.hash,
-                    file.stamp.modified_at
+                    content.key,
+                    content.size as i64,
+                    content.hash,
+                    content.modified_at,
+                    content.remote_version
                 ],
             )?;
             (tx.last_insert_rowid(), publication_id)
         }
     };
 
-    record_details(
-        tx,
-        publication_id,
-        content_id,
-        &Recorded {
-            sort_title: &file.sort_title,
-            number_label: file.number_label.as_deref(),
-            sort_number: file.sort_number,
-            details: &file.details,
-            pages: &file.pages,
-        },
-    )
+    record_details(tx, publication_id, content_id, recorded)
 }
 
 /// What [`record_details`] writes, from a scanned file or a source's item.

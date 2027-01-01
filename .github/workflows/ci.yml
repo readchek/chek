@@ -20,55 +20,54 @@ env:
   CARGO_PROFILE_DEV_DEBUG: 0
 
 jobs:
-  rust:
-    name: Rust
-    # Runs on the maintainer's Linux server when the SELF_HOSTED_LINUX repository
-    # variable is "true", and on GitHub's runners otherwise. Fork pull requests
-    # always use GitHub's runners. See .github/RUNNERS.md.
-    runs-on: ${{ vars.SELF_HOSTED_LINUX == 'true' && github.event.pull_request.head.repo.fork != true && fromJSON('["self-hosted","chek-linux"]') || 'ubuntu-latest' }}
-    # Its slowest run took 5 minutes. A stuck run stops here instead of
-    # holding the server for GitHub's six-hour limit.
-    timeout-minutes: 20
+  lint:
+    name: Lint
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
-      # Cargo runs as root in its container, and the job ran in a root
-      # container before, so files in the workspace can belong to root, which
-      # stops checkout from cleaning it. Hand them back to the runner's user.
-      - name: Take back the workspace
-        if: runner.environment == 'self-hosted'
-        run: docker run --rm -v "$GITHUB_WORKSPACE:/w" rust:1.97-slim-trixie chown -R "$(id -u):$(id -g)" /w
       - uses: actions/checkout@v7
-      # On the server, Cargo runs in a container of the image in
-      # .github/ci/rust.Dockerfile, and Docker volumes keep the registry and
-      # target directory between runs, which is faster than restoring a cache
-      # from GitHub. Docker keeps the image too, so building it takes a second
-      # unless the file or the week changed.
-      - name: Set up the server's container
-        if: runner.environment == 'self-hosted'
-        run: |
-          docker build --quiet --build-arg WEEK="$(date +%G-%V)" \
-            -t chek-ci-rust -f .github/ci/rust.Dockerfile .github/ci
-          echo "CARGO=docker run --rm \
-            -v chek-cargo-registry:/usr/local/cargo/registry \
-            -v chek-cargo-target:/cargo-target -e CARGO_TARGET_DIR=/cargo-target \
-            -e CARGO_TERM_COLOR -e RUSTFLAGS -e CARGO_PROFILE_DEV_DEBUG -e CI \
-            -v $GITHUB_WORKSPACE:/src -w /src chek-ci-rust cargo" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@1.97
-        if: runner.environment == 'github-hosted'
         with:
           components: rustfmt, clippy
+      # Only main saves, since every pull request can read main's cache and
+      # GitHub drops the oldest ones past its limit for a repository.
       - uses: Swatinem/rust-cache@v2
-        if: runner.environment == 'github-hosted'
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
       - uses: awalsh128/cache-apt-pkgs-action@v2
-        if: runner.environment == 'github-hosted'
         with:
           packages: libvips-dev libarchive-dev
           version: 1
-      - name: Use the runner's Cargo
-        if: runner.environment == 'github-hosted'
-        run: echo CARGO=cargo >> "$GITHUB_ENV"
-      - run: $CARGO fmt --all --check
-      - run: $CARGO clippy --locked --all-targets
-      - run: $CARGO test --locked
+      - run: cargo fmt --all --check
+      # Runs after a formatting failure too, so one run shows both.
+      - run: cargo clippy --locked --all-targets
+        if: ${{ !cancelled() }}
+
+  test:
+    name: Tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.97
+      # Only main saves, since every pull request can read main's cache and
+      # GitHub drops the oldest ones past its limit for a repository.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: awalsh128/cache-apt-pkgs-action@v2
+        with:
+          packages: libvips-dev libarchive-dev
+          version: 1
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest@0.9.155
+      # Runs the tests of every crate at once, and prints only the ones that
+      # fail. .config/nextest.toml has its settings.
+      - run: cargo nextest run --locked --workspace --profile ci
+      # Nextest leaves out the examples in doc comments.
+      - run: cargo test --locked --workspace --doc --quiet
+        if: ${{ !cancelled() }}
 
   openapi:
     name: OpenAPI
@@ -79,61 +78,71 @@ jobs:
       - run: bunx @redocly/cli@2.64.1 lint openapi.yaml
 
   # Pushes to main skip the images: publish.yml builds, starts and pushes the
-  # same four on every push, with the same build cache, so building them here
-  # too only doubled the work.
+  # same four on every push, so building them here too only doubled the work.
+  #
+  # Both images build in one job, because they share everything but Chromium.
+  # Nothing here writes to GitHub's cache: a pull request's entries are
+  # invisible to every other branch, and at 2 GB each they pushed out the ones
+  # main's builds need.
   docker:
-    name: ${{ matrix.target == 'default' && 'Docker image' || 'Browser image' }}
+    name: Docker images
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [default, browser]
+    timeout-minutes: 20
+    env:
+      # The build's record and summary take ten seconds to upload, and the log
+      # has what they say.
+      DOCKER_BUILD_RECORD_UPLOAD: false
+      DOCKER_BUILD_SUMMARY: false
     steps:
       - uses: actions/checkout@v7
         with:
           # The pull request merge commit and its base parent, to list changed files.
           fetch-depth: 2
-      # A release build in Docker takes minutes when any Rust code changes, and the
-      # Rust job already checks the code, so pull requests build the image only
-      # when the build inputs change. The job still reports success when it
+      # The Rust job already checks the code, so pull requests build the images
+      # only when the build inputs change. The job still reports success when it
       # skips, so it can stay a required check.
       - name: Check for image changes
         id: changes
         run: |
-          if git diff --name-only HEAD^1 HEAD \
-              | grep -qE '^(Dockerfile|\.dockerignore|deploy/server/.*|Cargo\.(toml|lock)|crates/[^/]+/(Cargo\.toml|build\.rs)|\.github/workflows/ci\.yml)$'; then
+          changed=$(git diff --name-only HEAD^1 HEAD)
+          if grep -qE '^(Dockerfile|\.dockerignore|deploy/server/.*|Cargo\.(toml|lock)|crates/[^/]+/(Cargo\.toml|build\.rs)|\.github/(workflows/ci\.yml|ci/start-image\.sh))$' <<< "$changed"; then
             echo build=true >> "$GITHUB_OUTPUT"
           else
             echo "No Dockerfile, dependency or workflow changes; skipping the image build."
           fi
+          # Main's cache has the dependencies already built, unless they're what
+          # changed. Building those optimized takes five minutes, so a pull
+          # request that changes them builds them unoptimized, and publish.yml
+          # builds the real ones.
+          if grep -qE '^(Cargo\.(toml|lock)|crates/[^/]+/Cargo\.toml)$' <<< "$changed"; then
+            echo opt-level=0 >> "$GITHUB_OUTPUT"
+          fi
       - uses: docker/setup-buildx-action@v4
         if: steps.changes.outputs.build == 'true'
-      - uses: docker/build-push-action@v7
+      - name: Build the image
         if: steps.changes.outputs.build == 'true'
+        uses: docker/build-push-action@v7
         with:
           context: .
-          platforms: linux/amd64
-          target: ${{ matrix.target }}
-          push: false
-          # Load the image so the next step can start it.
+          target: default
+          build-args: OPT_LEVEL=${{ steps.changes.outputs.opt-level || 3 }}
           load: true
-          tags: chek:ci
-          cache-from: |
-            type=gha,scope=amd64
-            type=gha,scope=amd64-${{ matrix.target }}
-          cache-to: type=gha,scope=amd64-${{ matrix.target }},mode=max
+          tags: chek-ci:default
+          cache-from: type=gha,scope=amd64-default
       - name: Start the image
         if: steps.changes.outputs.build == 'true'
-        run: |
-          docker run -d --name chek -p 8080:8080 chek:ci
-          for _ in $(seq 30); do
-            if curl -fsS localhost:8080/health; then
-              # The admin panel is bundled and its screens get its page.
-              curl -fsS localhost:8080/admin/libraries | grep -q 'id="root"' && exit 0
-              break
-            fi
-            sleep 1
-          done
-          docker logs chek
-          exit 1
+        run: .github/ci/start-image.sh chek-ci:default
+      - name: Build the browser image
+        if: steps.changes.outputs.build == 'true'
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: browser
+          build-args: OPT_LEVEL=${{ steps.changes.outputs.opt-level || 3 }}
+          load: true
+          tags: chek-ci:browser
+          cache-from: type=gha,scope=amd64-browser
+      - name: Start the browser image
+        if: steps.changes.outputs.build == 'true'
+        run: .github/ci/start-image.sh chek-ci:browser

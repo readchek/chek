@@ -174,13 +174,6 @@ pub struct PageInfo {
     pub size_bytes: Option<u64>,
 }
 
-impl Book {
-    /// The file's name, from its path on the Komga server.
-    pub fn file_name(&self) -> &str {
-        self.url.rsplit(['/', '\\']).next().unwrap_or(&self.url)
-    }
-}
-
 #[derive(Deserialize)]
 struct ListPage<T> {
     content: Vec<T>,

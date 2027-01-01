@@ -26,6 +26,10 @@ RUN cargo chef prepare --recipe-path recipe.json
 # Cache mounts can't do this in CI: each build starts on a fresh runner, and
 # the GitHub Actions cache stores layers but not mounts.
 FROM chef AS build
+# CI lowers this on pull requests that change dependencies, to check the image
+# sooner. Published images always use 3.
+ARG OPT_LEVEL=3
+ENV CARGO_PROFILE_RELEASE_OPT_LEVEL=${OPT_LEVEL}
 COPY --from=planner /src/recipe.json recipe.json
 RUN cargo chef cook --release --locked --recipe-path recipe.json --bin chek-server
 COPY Cargo.toml Cargo.lock ./
@@ -72,7 +76,12 @@ COPY --from=web /web/dist-server /usr/share/chek/web
 USER chek
 # libarchive reads entry names through the locale; without a UTF-8 one it
 # can't name entries with letters outside ASCII.
+#
+# glibc gives threads memory pools of their own, up to eight a core, and
+# each keeps the pages and covers it once held. Two pools cut the server's
+# memory after heavy reading to a third and serve pages as fast.
 ENV LC_ALL=C.UTF-8 \
+    MALLOC_ARENA_MAX=2 \
     CHEK_BIND=0.0.0.0:8080 \
     CHEK_DATA_DIR=/data \
     CHEK_WEB_DIR=/usr/share/chek/web

@@ -346,6 +346,11 @@ async fn web_links_sign_the_web_app_in_once() {
         .to_str()
         .unwrap();
     assert!(methods.contains("PATCH"), "{methods}");
+    // It opens a book by asking for parts of its file.
+    let headers = allowed.headers()["access-control-allow-headers"]
+        .to_str()
+        .unwrap();
+    assert!(headers.contains("range"), "{headers}");
     let refused = preflight("https://elsewhere.test").await.unwrap();
     assert!(
         !refused
