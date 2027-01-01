@@ -61,25 +61,11 @@ async fn series_edits_survive_rescans_until_cleared() {
         .unwrap();
     assert!(response.status().is_success(), "{}", response.status());
     server.wait_for_scan(&admin, library).await;
-    let listed = body(
-        server
-            .get(&format!("/api/v1/libraries/{library}/series"))
-            .bearer_auth(&reader)
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
+    let listed = server
+        .read(&reader, &format!("/api/v1/libraries/{library}/series"))
+        .await;
     assert_eq!(listed["items"][0]["title"], "Night Watch Omnibus");
-    let found = body(
-        server
-            .get("/api/v1/search?q=Omnibus")
-            .bearer_auth(&reader)
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
+    let found = server.read(&reader, "/api/v1/search?q=Omnibus").await;
     assert_eq!(found["items"].as_array().map(Vec::len), Some(2), "{found}");
 
     let response = server
@@ -117,15 +103,12 @@ async fn a_series_lists_what_comes_before_and_after_a_publication() {
         .collect();
     assert_eq!(ids.len(), 4);
     let list = async |query: String| -> Vec<i64> {
-        let page = body(
-            server
-                .get(&format!("/api/v1/series/{series}/publications?{query}"))
-                .bearer_auth(&admin)
-                .send()
-                .await
-                .unwrap(),
-        )
-        .await;
+        let page = server
+            .read(
+                &admin,
+                &format!("/api/v1/series/{series}/publications?{query}"),
+            )
+            .await;
         page["items"]
             .as_array()
             .unwrap()
@@ -186,15 +169,12 @@ async fn a_library_pages_through_its_series_without_gaps() {
     );
     let library = server.folder_library(&admin, "Comics", &folder).await;
     let ids = async |query: String| -> (Vec<i64>, Option<String>) {
-        let page = body(
-            server
-                .get(&format!("/api/v1/libraries/{library}/publications?{query}"))
-                .bearer_auth(&admin)
-                .send()
-                .await
-                .unwrap(),
-        )
-        .await;
+        let page = server
+            .read(
+                &admin,
+                &format!("/api/v1/libraries/{library}/publications?{query}"),
+            )
+            .await;
         let ids = page["items"]
             .as_array()
             .unwrap()

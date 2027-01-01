@@ -128,15 +128,7 @@ async fn libraries_can_be_renamed_and_deleted() {
     )
     .await;
     assert_eq!(search["items"], json!([]));
-    let me = body(
-        server
-            .get("/api/v1/me")
-            .bearer_auth(&reader)
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
+    let me = server.read(&reader, "/api/v1/me").await;
     assert_eq!(me["libraryIds"], json!([]));
 }
 

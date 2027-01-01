@@ -173,6 +173,18 @@ impl Server {
         self.http.patch(format!("{}{path}", self.base))
     }
 
+    /// What a GET answers the user signed in with `token`, as JSON.
+    pub(crate) async fn read(&self, token: &str, path: &str) -> Value {
+        body(
+            self.get(path)
+                .bearer_auth(token)
+                .send()
+                .await
+                .expect("the server answers"),
+        )
+        .await
+    }
+
     /// Creates the first admin, named `admin`, and returns their session token.
     pub(crate) async fn admin(&self) -> String {
         let response = self
@@ -248,14 +260,9 @@ impl Server {
     /// Waits until the library's scan is over.
     pub(crate) async fn wait_for_scan(&self, admin: &str, library: i64) {
         self.wait_until(|| async {
-            let library = body(
-                self.get(&format!("/api/v1/libraries/{library}"))
-                    .bearer_auth(admin)
-                    .send()
-                    .await
-                    .expect("get library answers"),
-            )
-            .await;
+            let library = self
+                .read(admin, &format!("/api/v1/libraries/{library}"))
+                .await;
             library["scan"]["status"] == "idle" && !library["scan"]["finishedAt"].is_null()
         })
         .await;
@@ -265,31 +272,22 @@ impl Server {
     /// time is kept to the second, so the scan starts in a later second than
     /// the last one ended, which tells the two apart.
     pub(crate) async fn rescan(&self, admin: &str, library: i64) -> Value {
-        let get = || async {
-            body(
-                self.get(&format!("/api/v1/libraries/{library}"))
-                    .bearer_auth(admin)
-                    .send()
-                    .await
-                    .expect("get library answers"),
-            )
-            .await
-        };
-        let before = get().await["scan"]["finishedAt"].clone();
+        let path = format!("/api/v1/libraries/{library}");
+        let before = self.read(admin, &path).await["scan"]["finishedAt"].clone();
         tokio::time::sleep(Duration::from_millis(1100)).await;
         let response = self
-            .post(&format!("/api/v1/libraries/{library}/scan"))
+            .post(&format!("{path}/scan"))
             .bearer_auth(admin)
             .send()
             .await
             .expect("scan answers");
         assert_eq!(response.status(), StatusCode::ACCEPTED);
         self.wait_until(|| async {
-            let scan = get().await["scan"].clone();
+            let scan = self.read(admin, &path).await["scan"].clone();
             scan["status"] != "scanning" && scan["finishedAt"] != before
         })
         .await;
-        get().await
+        self.read(admin, &path).await
     }
 
     /// Polls `done` until it's true, failing the test after [`SCAN_WAIT`].
