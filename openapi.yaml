@@ -1635,6 +1635,8 @@ paths:
         Numbered publications first in number order, then the rest by title.
         To find what follows a publication, pass its id as `cursor` with
         `limit=1`. Add `order=desc` to find what comes before it.
+        Each publication has your saved place in it, so one request shows
+        what you've read and what's next.
       parameters:
         - $ref: "#/components/parameters/Cursor"
         - $ref: "#/components/parameters/Limit"
@@ -1661,7 +1663,7 @@ paths:
                   items:
                     type: array
                     items:
-                      $ref: "#/components/schemas/PublicationSummary"
+                      $ref: "#/components/schemas/SeriesPublication"
                   nextCursor:
                     type: string
                     description: Pass as `cursor` to get the next page. Absent on the last page.
@@ -4847,6 +4849,21 @@ components:
         hasCover:
           type: boolean
           description: Whether `/cover` has an image for this publication.
+    SeriesPublication:
+      description: A publication listed in its series, with your place in it.
+      allOf:
+        - $ref: "#/components/schemas/PublicationSummary"
+        - type: object
+          required: [progress]
+          properties:
+            progress:
+              description: >-
+                Your saved place, or null when there is none. The publication
+                is finished when `locator.locations.totalProgression` is 1.
+                Servers up to 0.7.0 leave this out.
+              oneOf:
+                - $ref: "#/components/schemas/Progress"
+                - type: "null"
     PublicationDetail:
       description: |
         A publication with metadata read from the file (the EPUB package

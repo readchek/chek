@@ -1,6 +1,7 @@
 //! HTTP handlers. Routes, request and response shapes follow `openapi.yaml`
 //! at the repository root; change both together.
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -1050,12 +1051,21 @@ async fn get_series(
     Ok(Json(readable_series(&state, &current, id).await?.into()))
 }
 
+/// A publication in its series, with the reader's place in it.
+#[derive(Serialize)]
+struct SeriesPublicationDto {
+    #[serde(flatten)]
+    publication: PublicationDto,
+    /// `None` when there's no saved place.
+    progress: Option<progress::ProgressDto>,
+}
+
 async fn list_series_publications(
     State(state): State<AppState>,
     current: CurrentUser,
     Path(id): Path<i64>,
     Query(query): Query<SeriesPublicationsQuery>,
-) -> Result<Json<Page<PublicationDto>>, ApiError> {
+) -> Result<Json<Page<SeriesPublicationDto>>, ApiError> {
     readable_series(&state, &current, id).await?;
     let reversed = query.order == ListOrder::Desc;
     let after = parse_cursor(query.cursor.as_deref())?;
@@ -1063,17 +1073,32 @@ async fn list_series_publications(
         .limit
         .unwrap_or(DEFAULT_PAGE_SIZE)
         .clamp(1, MAX_PAGE_SIZE);
-    let items = blocking(&state, move |c| {
-        c.series_publications(id, after, limit, reversed)
+    // Demo places aren't kept; see `progress::save_progress`.
+    let reader = (!current.demo).then_some(current.user.id);
+    let (items, mut places) = blocking(&state, move |c| {
+        let items = c.series_publications(id, after, limit, reversed)?;
+        let ids: Vec<i64> = items.iter().map(|p| p.id).collect();
+        let places = match reader {
+            Some(user_id) => c.progress_in(user_id, &ids)?,
+            None => HashMap::new(),
+        };
+        Ok((items, places))
     })
     .await?;
     let next_cursor = (items.len() == limit as usize)
         .then(|| items.last().map(|p| p.id.to_string()))
         .flatten();
-    Ok(Json(Page {
-        items: items.into_iter().map(Into::into).collect(),
-        next_cursor,
-    }))
+    let items = items
+        .into_iter()
+        .map(|publication| {
+            let progress = places.remove(&publication.id);
+            Ok(SeriesPublicationDto {
+                publication: publication.into(),
+                progress: progress.map(TryInto::try_into).transpose()?,
+            })
+        })
+        .collect::<Result<_, ApiError>>()?;
+    Ok(Json(Page { items, next_cursor }))
 }
 
 async fn get_publication(
