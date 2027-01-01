@@ -48,12 +48,21 @@ pub(crate) fn cover_image(path: &Path) -> Result<Option<Vec<u8>>, FormatError> {
 /// holds no FictionBook. The first `.fb2` counts; some archives also carry
 /// a cover image or notes.
 pub(crate) fn zipped_entry(path: &Path) -> Result<Option<String>, FormatError> {
-    let archive = zip::ZipArchive::new(BufReader::new(File::open(path)?))?;
-    Ok(archive
+    Ok(book_entry(&open_zip(path)?))
+}
+
+type Zip = zip::ZipArchive<BufReader<File>>;
+
+fn open_zip(path: &Path) -> Result<Zip, FormatError> {
+    Ok(zip::ZipArchive::new(BufReader::new(File::open(path)?))?)
+}
+
+fn book_entry(archive: &Zip) -> Option<String> {
+    archive
         .file_names()
         .filter_map(Result::ok)
         .find(|name| name.to_ascii_lowercase().ends_with(".fb2"))
-        .map(|name| name.into_owned()))
+        .map(|name| name.into_owned())
 }
 
 /// The document as UTF-8, from the file or from the `.fb2` entry of a ZIP.
@@ -62,12 +71,14 @@ fn document(path: &Path) -> Result<String, FormatError> {
     let mut magic = [0u8; 4];
     let read = file.read(&mut magic)?;
     let bytes = if magic[..read].starts_with(b"PK\x03\x04") {
-        let mut archive = zip::ZipArchive::new(BufReader::new(File::open(path)?))?;
-        let Some(name) = zipped_entry(path)? else {
-            return Err(FormatError::Invalid("the ZIP holds no .fb2 entry"));
-        };
-        crate::epub::read_entry(&mut archive, &name, MAX_DOCUMENT_BYTES)?
-            .ok_or(FormatError::Invalid("the ZIP holds no .fb2 entry"))?
+        let missing = FormatError::Invalid("the ZIP holds no .fb2 entry");
+        let mut archive = open_zip(path)?;
+        match book_entry(&archive) {
+            Some(name) => {
+                crate::epub::read_entry(&mut archive, &name, MAX_DOCUMENT_BYTES)?.ok_or(missing)?
+            }
+            None => return Err(missing),
+        }
     } else {
         if file.metadata()?.len() > MAX_DOCUMENT_BYTES {
             return Err(FormatError::EntryTooLarge {
@@ -102,7 +113,6 @@ fn declared_encoding(bytes: &[u8]) -> Option<String> {
 /// the cover image the title info points at.
 fn parse(xml: &str, cover: bool) -> (Metadata, Option<Vec<u8>>) {
     let mut reader = Reader::from_str(xml);
-    let mut buf = Vec::new();
     let mut metadata = Metadata::default();
     let mut path: Vec<String> = Vec::new();
     let mut cover_id = None;
@@ -113,7 +123,7 @@ fn parse(xml: &str, cover: bool) -> (Metadata, Option<Vec<u8>>) {
     let mut title_info = 0usize;
     let mut publish_info = 0usize;
     loop {
-        let event = reader.read_event_into(&mut buf);
+        let event = reader.read_event();
         match event {
             Ok(Event::Start(e)) => {
                 let name = e.local_name().as_ref().to_owned();
@@ -131,8 +141,7 @@ fn parse(xml: &str, cover: bool) -> (Metadata, Option<Vec<u8>>) {
                     ("body", _) if !cover || cover_id.is_none() => break,
                     ("binary", _) => {
                         let id = attribute(&e, "id");
-                        buf.clear();
-                        let data = element_text(&mut reader, &mut buf);
+                        let data = element_text(&mut reader);
                         if cover && id.is_some() && id == cover_id {
                             image = data.and_then(|d| decode_image(&d));
                             break;
@@ -140,27 +149,23 @@ fn parse(xml: &str, cover: bool) -> (Metadata, Option<Vec<u8>>) {
                         continue;
                     }
                     ("book-title", _) if in_title_info => {
-                        buf.clear();
-                        metadata.title = element_text(&mut reader, &mut buf)
-                            .and_then(|t| clean(&t, MAX_FIELD_CHARS));
+                        metadata.title =
+                            element_text(&mut reader).and_then(|t| clean(&t, MAX_FIELD_CHARS));
                         continue;
                     }
                     ("annotation", _) if in_title_info => {
-                        buf.clear();
                         metadata.summary =
-                            element_text(&mut reader, &mut buf).and_then(|t| clean_summary(&t));
+                            element_text(&mut reader).and_then(|t| clean_summary(&t));
                         continue;
                     }
                     ("lang", _) if in_title_info => {
-                        buf.clear();
-                        metadata.language = element_text(&mut reader, &mut buf)
-                            .and_then(|t| clean(&t, MAX_FIELD_CHARS));
+                        metadata.language =
+                            element_text(&mut reader).and_then(|t| clean(&t, MAX_FIELD_CHARS));
                         continue;
                     }
                     ("date", _) if in_title_info => {
                         let value = attribute(&e, "value");
-                        buf.clear();
-                        let text = element_text(&mut reader, &mut buf);
+                        let text = element_text(&mut reader);
                         metadata.published = value
                             .as_deref()
                             .and_then(date)
@@ -168,23 +173,19 @@ fn parse(xml: &str, cover: bool) -> (Metadata, Option<Vec<u8>>) {
                         continue;
                     }
                     ("publisher", _) if in_publish_info => {
-                        buf.clear();
-                        metadata.publisher = element_text(&mut reader, &mut buf)
-                            .and_then(|t| clean(&t, MAX_FIELD_CHARS));
+                        metadata.publisher =
+                            element_text(&mut reader).and_then(|t| clean(&t, MAX_FIELD_CHARS));
                         continue;
                     }
                     ("year", _) if in_publish_info && metadata.published.is_none() => {
-                        buf.clear();
-                        metadata.published =
-                            element_text(&mut reader, &mut buf).and_then(|t| date(t.trim()));
+                        metadata.published = element_text(&mut reader).and_then(|t| date(t.trim()));
                         continue;
                     }
                     (
                         "first-name" | "middle-name" | "last-name" | "nickname",
                         Some("author" | "translator"),
                     ) if in_title_info => {
-                        buf.clear();
-                        let text = element_text(&mut reader, &mut buf).unwrap_or_default();
+                        let text = element_text(&mut reader).unwrap_or_default();
                         author.set(&name, text);
                         continue;
                     }
@@ -228,7 +229,6 @@ fn parse(xml: &str, cover: bool) -> (Metadata, Option<Vec<u8>>) {
             Ok(Event::Eof) | Err(_) => break,
             _ => {}
         }
-        buf.clear();
     }
     (metadata, image)
 }

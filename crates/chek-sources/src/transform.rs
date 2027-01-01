@@ -68,10 +68,7 @@ fn validate(body: &[u8], columns: u32, rows: u32, order: &[u32]) -> Result<(), S
     if sorted != (0..tiles).collect::<Vec<_>>() {
         return Err("tile order must be a permutation of the grid".to_owned());
     }
-    let supported = body.starts_with(b"\xff\xd8\xff")
-        || body.starts_with(b"\x89PNG\r\n\x1a\n")
-        || (body.starts_with(b"RIFF") && body.get(8..12) == Some(b"WEBP"));
-    if !supported {
+    if crate::sniff(body).is_none() {
         return Err("image must be JPEG, PNG or WebP".to_owned());
     }
     Ok(())
@@ -82,12 +79,10 @@ fn validate(body: &[u8], columns: u32, rows: u32, order: &[u32]) -> Result<(), S
 /// readers then wait for; quality 90 stays close to the original at about
 /// its size.
 fn output_format(input: &[u8]) -> &'static str {
-    if input.starts_with(b"\xff\xd8\xff") {
-        ".jpg[Q=90,strip]"
-    } else if input.starts_with(b"RIFF") {
-        ".webp[Q=90,strip]"
-    } else {
-        ".png[strip]"
+    match crate::sniff(input) {
+        Some("image/jpeg") => ".jpg[Q=90,strip]",
+        Some("image/webp") => ".webp[Q=90,strip]",
+        _ => ".png[strip]",
     }
 }
 

@@ -33,7 +33,7 @@ mod worker;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use reqwest::Method;
@@ -46,9 +46,9 @@ pub use crate::cdp::browser_worker;
 pub use crate::installed::Extensions;
 pub use crate::transform::image_worker;
 
-use crate::browser::{Browser, FlareSolverr, Solver};
+use crate::browser::{Browser, FlareSolverr};
 use crate::cookies::Jar;
-use crate::http::{FetchError, Net};
+use crate::http::Net;
 use crate::images::ImageCache;
 use crate::sites::Sites;
 use crate::store::Namespace;
@@ -97,7 +97,7 @@ pub use content_bindings::exports::chek::source::chapter_content::{
     Asset, Content, ContentFormat, Reading, Rights,
 };
 pub use pages_bindings::exports::chek::source::chapter_pages::{ChapterOrder, ChapterPage};
-pub use pagination_bindings::exports::chek::source::chapter_pagination::Batch as ChapterBatch;
+use pagination_bindings::exports::chek::source::chapter_pagination::Batch as ChapterBatch;
 
 pub use bindings::chek::source::types::{
     Capability, Chapter, ContentRating, Contributor, Error as SourceError, Image, ImageData,
@@ -120,14 +120,6 @@ pub const CONTRACTS: &[(&str, &str)] = &[
     // anyway, so the row names the release whose contract matches.
     ("0.6.0", "0.5.3"),
 ];
-
-/// The first Chek release that runs components built against `contract`.
-pub fn first_release(contract: &str) -> Option<&'static str> {
-    CONTRACTS
-        .iter()
-        .find(|(version, _)| *version == contract)
-        .map(|(_, release)| *release)
-}
 
 /// Memory one instance may grow to.
 const MAX_MEMORY: usize = 64 << 20;
@@ -197,6 +189,13 @@ fn describe(error: &SourceError) -> String {
     }
 }
 
+/// Locks `mutex`, even after a panic elsewhere. Everything the host keeps
+/// behind one is replaced, inserted or counted whole, so a panic can't leave
+/// it half written.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 /// Compiles and runs extensions. Make one and share it.
 pub struct Host {
     outbound_proxy: Option<OutboundProxy>,
@@ -204,7 +203,7 @@ pub struct Host {
     linker: Linker<State>,
     store: Arc<store::Store>,
     images: Arc<ImageCache>,
-    solver: Option<Arc<dyn Solver>>,
+    solver: Option<Arc<FlareSolverr>>,
     browser_executable: Option<PathBuf>,
     browser_args: Vec<String>,
     browser_native: bool,
@@ -263,13 +262,13 @@ impl Host {
             dir.join("images"),
             options.image_cache_bytes,
         ));
-        let solver = match options.browser_solver.as_deref() {
-            Some(endpoint) => Some(Arc::new(
-                FlareSolverr::new(endpoint, options.outbound_proxy.clone())
-                    .map_err(Error::Storage)?,
-            ) as Arc<dyn Solver>),
-            None => None,
-        };
+        let solver = options
+            .browser_solver
+            .as_deref()
+            .map(|endpoint| FlareSolverr::new(endpoint, options.outbound_proxy.clone()))
+            .transpose()
+            .map_err(Error::Storage)?
+            .map(Arc::new);
         let mut config = Config::new();
         config.consume_fuel(true);
         config.epoch_interruption(true);
@@ -310,37 +309,23 @@ impl Host {
         })
     }
 
-    /// Compiles an extension and reads its manifest. Compiling takes a
-    /// moment, so keep the returned source rather than loading it per call.
-    pub fn load(&self, wasm: &[u8]) -> Result<Source, Error> {
-        self.load_for_user(wasm, None)
-    }
-
     /// Drops the compiled component with this digest, once nothing uses it.
     pub(crate) fn forget(&self, digest: &str) {
-        self.components
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(digest);
+        lock(&self.components).remove(digest);
     }
 
-    pub(crate) fn load_for_user(&self, wasm: &[u8], user: Option<i64>) -> Result<Source, Error> {
+    /// Compiles an extension and reads its manifest. Compiling takes a
+    /// moment, so keep the returned source rather than loading it per call.
+    /// With a `user`, its cookies and cache are theirs alone.
+    pub(crate) fn load(&self, wasm: &[u8], user: Option<i64>) -> Result<Source, Error> {
         let digest = repository::sha256_hex(wasm);
-        let compiled = self
-            .components
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&digest)
-            .cloned();
+        let compiled = lock(&self.components).get(&digest).cloned();
         let component = match compiled {
             Some(component) => component,
             None => {
                 let component = Component::new(&self.engine, wasm)
                     .map_err(|error| Error::Invalid(format!("{error:#}")))?;
-                self.components
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .insert(digest.clone(), component.clone());
+                lock(&self.components).insert(digest.clone(), component.clone());
                 component
             }
         };
@@ -421,10 +406,7 @@ impl Host {
             Some(user) => format!("user:{user} {shared_scope}"),
             None => shared_scope.clone(),
         };
-        let Scope { jar, browser } = self
-            .scopes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        let Scope { jar, browser } = lock(&self.scopes)
             .entry(scope.clone())
             .or_insert_with(|| {
                 let jar = Arc::new(Jar::load(&scope, Arc::clone(&self.store)));
@@ -819,11 +801,11 @@ impl Source {
 
     /// The series' chapters as the source lists them.
     fn listed_chapters(&self, series_id: &str) -> Result<Vec<Chapter>, Error> {
-        if self.pagination.is_none() {
+        let Some(pagination) = &self.pagination else {
             return self
                 .call(|bindings, store| bindings.call_chapters(store, series_id))?
                 .map_err(Error::Source);
-        }
+        };
         let deadline = Instant::now() + Duration::from_secs(1800);
         let mut cursor = None;
         let mut cursors = HashSet::new();
@@ -835,14 +817,14 @@ impl Source {
             if Instant::now() >= deadline {
                 return Err(Error::Trap("chapter traversal exceeded 30 minutes".into()));
             }
-            let batch = match self.chapter_batch(series_id, cursor.as_deref()) {
+            let batch = match self.chapter_batch(pagination, series_id, cursor.as_deref()) {
                 Err(Error::Source(SourceError::Network(error))) => {
                     tracing::debug!(%error, "retrying chapter batch in a fresh instance");
                     std::thread::sleep(Duration::from_secs(1));
                     if Instant::now() >= deadline {
                         return Err(Error::Trap("chapter traversal exceeded 30 minutes".into()));
                     }
-                    self.chapter_batch(series_id, cursor.as_deref())?
+                    self.chapter_batch(pagination, series_id, cursor.as_deref())?
                 }
                 result => result?,
             };
@@ -892,30 +874,13 @@ impl Source {
         Err(Error::Trap("chapter traversal exceeded 256 batches".into()))
     }
 
-    /// One bounded batch; old components return their complete list on the first call.
-    pub fn chapter_batch(
+    /// One bounded batch.
+    fn chapter_batch(
         &self,
+        pre: &pagination_bindings::PaginatedChaptersPre<State>,
         series_id: &str,
         cursor: Option<&str>,
     ) -> Result<ChapterBatch, Error> {
-        if cursor.is_some_and(|cursor| cursor.is_empty() || cursor.len() > 4096) {
-            return Err(Error::Pagination("invalid chapter cursor".into()));
-        }
-        let Some(pre) = &self.pagination else {
-            if cursor.is_some() {
-                return Err(Error::Pagination(
-                    "this source has no chapter pagination".into(),
-                ));
-            }
-            let items = self.chapters(series_id)?;
-            let total = u32::try_from(items.len())
-                .map_err(|_| Error::Pagination("too many chapters".into()))?;
-            return Ok(ChapterBatch {
-                items,
-                next: None,
-                total,
-            });
-        };
         let _call = self.context.calls.lock(false);
         let mut store = new_store(pre.engine(), Some(Arc::clone(&self.context)), false)?;
         let bindings = pre.instantiate(&mut store).map_err(trap)?;
@@ -934,13 +899,7 @@ impl Source {
         {
             return Err(Error::Pagination("invalid chapter batch bounds".into()));
         }
-        let mut ids = HashSet::new();
-        if batch
-            .items
-            .iter()
-            .any(|chapter| chapter.id.is_empty() || !ids.insert(&chapter.id))
-            || batch.items.iter().map(chapter_bytes).sum::<usize>() > 4 << 20
-        {
+        if !chapters_fit(&batch.items) {
             return Err(Error::Pagination("invalid chapter batch contents".into()));
         }
         Ok(batch)
@@ -969,15 +928,10 @@ impl Source {
             .call_page(&mut store, series_id, order, offset, limit, after)
             .map_err(trap)?
             .map_err(Error::Source)?;
-        let mut ids = HashSet::new();
         if page.total > 20_000
             || page.items.len() > limit as usize
             || page.items.len() > 500
-            || page
-                .items
-                .iter()
-                .any(|chapter| chapter.id.is_empty() || !ids.insert(&chapter.id))
-            || page.items.iter().map(chapter_bytes).sum::<usize>() > 4 << 20
+            || !chapters_fit(&page.items)
         {
             return Err(Error::Pagination("invalid chapter page".into()));
         }
@@ -1049,14 +1003,7 @@ impl Source {
                 MAX_ASSET,
                 ASSET_TIMEOUT,
             )
-            .map_err(|error| {
-                Error::Asset(match error {
-                    FetchError::NotAllowed(reason) => reason,
-                    FetchError::TooLarge => format!("larger than {MAX_ASSET} bytes"),
-                    FetchError::Timeout => "timed out".to_owned(),
-                    FetchError::Failed(reason) => reason,
-                })
-            })?;
+            .map_err(|error| Error::Asset(error.describe(MAX_ASSET)))?;
         if !(200..300).contains(&status) {
             return Err(Error::Asset(format!("the site answered {status}")));
         }
@@ -1098,36 +1045,19 @@ impl Source {
             }
         }
         let key = self.image_key(image);
-        if let Some((content_type, bytes)) = self.context.images.get(&key) {
-            return Ok(Fetched {
-                content_type,
-                bytes,
-            });
+        if let Some(fetched) = self.context.images.get(&key) {
+            return Ok(fetched);
         }
-        let gate = Arc::clone(
-            self.context
-                .fetching
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .entry(key.clone())
-                .or_default(),
-        );
+        let gate = Arc::clone(lock(&self.context.fetching).entry(key.clone()).or_default());
         let fetched = {
-            let _gate = gate.lock().unwrap_or_else(|e| e.into_inner());
+            let _gate = lock(&gate);
             match self.context.images.get(&key) {
                 // Another request fetched it while this one waited.
-                Some((content_type, bytes)) => Ok(Fetched {
-                    content_type,
-                    bytes,
-                }),
+                Some(fetched) => Ok(fetched),
                 None => self.fetch_uncached(image, &key),
             }
         };
-        self.context
-            .fetching
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&key);
+        lock(&self.context.fetching).remove(&key);
         fetched
     }
 
@@ -1145,7 +1075,7 @@ impl Source {
             let queue = Arc::clone(&queue);
             std::thread::spawn(move || {
                 while source.context.warming.load(Ordering::SeqCst) == generation {
-                    let Some(image) = queue.lock().unwrap_or_else(|e| e.into_inner()).next() else {
+                    let Some(image) = lock(&queue).next() else {
                         break;
                     };
                     if source.context.images.contains(&source.image_key(&image)) {
@@ -1193,14 +1123,7 @@ impl Source {
                 max_bytes,
                 http::TIMEOUT,
             )
-            .map_err(|error| {
-                Error::Image(match error {
-                    FetchError::NotAllowed(reason) => reason,
-                    FetchError::TooLarge => format!("larger than {max_bytes} bytes"),
-                    FetchError::Timeout => "timed out".to_owned(),
-                    FetchError::Failed(reason) => reason,
-                })
-            })?;
+            .map_err(|error| Error::Image(error.describe(max_bytes)))?;
         if !(200..300).contains(&status) {
             return Err(Error::Image(format!("the site answered {status}")));
         }
@@ -1285,6 +1208,16 @@ fn sniff(bytes: &[u8]) -> Option<&'static str> {
     } else {
         None
     }
+}
+
+/// Whether chapters answered together each have an id of their own and stay
+/// within 4 MiB.
+fn chapters_fit(chapters: &[Chapter]) -> bool {
+    let mut ids = HashSet::new();
+    chapters
+        .iter()
+        .all(|chapter| !chapter.id.is_empty() && ids.insert(&chapter.id))
+        && chapters.iter().map(chapter_bytes).sum::<usize>() <= 4 << 20
 }
 
 fn chapter_bytes(chapter: &Chapter) -> usize {
@@ -1456,14 +1389,8 @@ fn check_reading(mut reading: Reading, formats: &[ContentFormat]) -> Result<Read
             truncate(text, MAX_TEXT);
         }
         // Links go to readers, so only web pages are passed on.
-        for link in [&mut rights.license_url, &mut rights.source_url] {
-            if link
-                .as_deref()
-                .is_some_and(|url| url.len() > MAX_TEXT || !url.starts_with("https://"))
-            {
-                *link = None;
-            }
-        }
+        keep_https(&mut rights.license_url);
+        keep_https(&mut rights.source_url);
     }
     Ok(reading)
 }
@@ -1628,11 +1555,7 @@ impl bindings::chek::source::browser_session::Host for State {
         // A call waits as long as another's browser may stay open.
         context.browsers.take(session::LIFETIME)?;
         self.holds_browser = true;
-        let saved = context
-            .handoff
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
+        let saved = lock(&context.handoff).take();
         if let Some(mut session) = saved.filter(|session| !session.expired()) {
             session.reset_operations();
             self.session = Some(session);
@@ -1681,7 +1604,7 @@ impl State {
         if self.persistent_session
             && let Some(context) = &self.context
         {
-            *context.handoff.lock().unwrap_or_else(|e| e.into_inner()) = session;
+            *lock(&context.handoff) = session;
         }
         self.persistent_session = false;
         if std::mem::take(&mut self.holds_browser)

@@ -24,41 +24,20 @@ pub enum ImageKind {
 
 impl ImageKind {
     pub fn sniff(bytes: &[u8]) -> Self {
-        match bytes {
-            [0xff, 0xd8, ..] => Self::Jpeg,
-            [0x89, b'P', b'N', b'G', ..] => Self::Png,
-            [
-                b'R',
-                b'I',
-                b'F',
-                b'F',
-                _,
-                _,
-                _,
-                _,
-                b'W',
-                b'E',
-                b'B',
-                b'P',
-                ..,
-            ] => Self::Webp,
-            [
-                _,
-                _,
-                _,
-                _,
-                b'f',
-                b't',
-                b'y',
-                b'p',
-                b'a',
-                b'v',
-                b'i',
-                b'f' | b's',
-                ..,
-            ] => Self::Avif,
-            [b'G', b'I', b'F', ..] => Self::Gif,
-            _ => Self::Other,
+        // RIFF and ISO files say what they hold in their second four bytes.
+        let inner = bytes.get(4..12).unwrap_or_default();
+        if bytes.starts_with(b"\xff\xd8") {
+            Self::Jpeg
+        } else if bytes.starts_with(b"\x89PNG") {
+            Self::Png
+        } else if bytes.starts_with(b"RIFF") && inner.ends_with(b"WEBP") {
+            Self::Webp
+        } else if inner == b"ftypavif" || inner == b"ftypavis" {
+            Self::Avif
+        } else if bytes.starts_with(b"GIF") {
+            Self::Gif
+        } else {
+            Self::Other
         }
     }
 

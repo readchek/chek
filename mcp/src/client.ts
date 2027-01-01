@@ -14,7 +14,6 @@ export interface Config {
 }
 
 const signInHint = "Ask the person to run `npx -y @readchek/mcp login` in a terminal, then try again.";
-export const notSignedIn = `Not signed in to Chek. ${signInHint}`;
 
 /** How long one request may take, a whole file's download included. */
 const requestTimeoutMs = 5 * 60_000;
@@ -68,7 +67,8 @@ export function normalizeUrl(url: string): string {
  * Reads the environment first, so CI and scripts can pass credentials, then
  * the session `chek-mcp login` saved.
  */
-export async function readConfig(env: Record<string, string | undefined> = process.env): Promise<Config> {
+export async function readConfig(): Promise<Config> {
+	const { env } = process;
 	const saved = await loadSession();
 	const envUrl = env.CHEK_URL ? normalizeUrl(env.CHEK_URL) : undefined;
 	if (env.CHEK_TOKEN || (env.CHEK_NAME && env.CHEK_PASSWORD)) {
@@ -132,10 +132,7 @@ export interface Answer {
 
 /** The server refused a request. Carries the API's own `code` and `message`. */
 export class ChekError extends ToolFailure {
-	constructor(
-		readonly status: number,
-		readonly body: string,
-	) {
+	constructor(status: number, body: string) {
 		let parsed: { code?: unknown; message?: unknown; [key: string]: unknown } = {};
 		try {
 			const value: unknown = JSON.parse(body);
@@ -199,7 +196,7 @@ export async function signInWithPassword(
 export class ChekClient {
 	private config: Promise<Config> | undefined;
 
-	constructor(private readonly load: () => Promise<Config> = () => readConfig()) {}
+	constructor(private readonly load: () => Promise<Config> = readConfig) {}
 
 	private currentConfig(): Promise<Config> {
 		this.config ??= this.load().catch((error: unknown) => {
@@ -244,6 +241,11 @@ export class ChekClient {
 			bytes,
 			fileName: suggestedName(disposition),
 		};
+	}
+
+	/** Reads a JSON answer. */
+	async json<T>(path: string): Promise<T> {
+		return JSON.parse(new TextDecoder().decode((await this.fetch(path)).bytes)) as T;
 	}
 
 	/**

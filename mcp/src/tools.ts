@@ -1,10 +1,9 @@
-import { mkdir, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { checkArguments } from "./arguments.ts";
 import type { Answer, ChekClient } from "./client.ts";
 import { closest, hintFor, invalid, ToolFailure, type ToolError } from "./errors.ts";
 import { exportChapter, type ExportRequest } from "./export.ts";
+import { downloadsFolder, save } from "./files.ts";
 import { overview } from "./overview.ts";
 import { extensionFor, sniffImage } from "./images.ts";
 import { type Operation, operations, type Schema } from "./spec.ts";
@@ -196,7 +195,7 @@ const callOperationTool: Tool = {
 };
 
 /** Which operations to offer, narrowed by CHEK_MCP_READ_ONLY and CHEK_MCP_TAGS. */
-export function offeredOperations(env: Env = process.env): Operation[] {
+function offeredOperations(env: Env = process.env): Operation[] {
 	const readOnly = env.CHEK_MCP_READ_ONLY === "1" || env.CHEK_MCP_READ_ONLY === "true";
 	const tags = env.CHEK_MCP_TAGS?.split(",").map((tag) => tag.trim().toLowerCase()).filter(Boolean);
 	return operations.filter(
@@ -258,10 +257,10 @@ function stems(text: string): string[] {
  * counts most, and a word few operations mention counts more than one most
  * of them do. Keep it in step with the server's `operations.rs`.
  */
-export function findOperations(query: string, tag: string | undefined, env: Env = process.env): Operation[] {
+function findOperations(query: string, tag: string | undefined): Operation[] {
 	const asked = stems(query).filter((word) => !fillerWords.has(word));
 	const words = [...new Set(asked.flatMap((word) => [word, otherNames[word] ?? word]))];
-	const candidates = offeredOperations(env).filter(
+	const candidates = offeredOperations().filter(
 		(operation) => !tag || operation.tag.toLowerCase() === tag.toLowerCase(),
 	);
 	if (words.length === 0) return candidates;
@@ -299,14 +298,8 @@ function summaryLine(operation: Operation): string {
 	return `${operation.id}: ${operation.method} ${operation.path} (${operation.tag}). ${operation.summary}.${needs}`;
 }
 
-async function save(path: string, bytes: Uint8Array): Promise<string> {
-	await mkdir(dirname(path), { recursive: true });
-	await writeFile(path, bytes);
-	return path;
-}
-
 function defaultPath(operation: Operation, answer: Answer, args: Record<string, unknown>): string {
-	const folder = process.env.CHEK_DOWNLOADS ?? join(homedir(), "Downloads");
+	const folder = downloadsFolder();
 	if (answer.fileName) return join(folder, answer.fileName);
 	const ids = operation.parameters.filter((p) => p.in === "path").map((p) => String(args[p.name]));
 	const type = sniffImage(answer.bytes);
@@ -329,7 +322,8 @@ async function present(
 		const mimeType = type === "unknown" ? answer.mediaType : `image/${type}`;
 		return { content: [{ type: "image", data: Buffer.from(answer.bytes).toString("base64"), mimeType }] };
 	}
-	const path = await save(saveTo ?? defaultPath(operation, answer, args), answer.bytes);
+	const path = saveTo ?? defaultPath(operation, answer, args);
+	await save(path, answer.bytes);
 	return text(`Saved ${answer.bytes.length} bytes of ${answer.mediaType || "data"} to ${path}`);
 }
 
@@ -352,9 +346,9 @@ export function failure(error: ToolError): ToolResult {
 }
 
 /** The operation by that id, or a failure that names the ids that are close. */
-function offered(id: unknown, env: Env): Operation {
+function offered(id: unknown): Operation {
 	if (typeof id !== "string" || id === "") throw invalid("operationId is required, such as searchPublications.");
-	const available = offeredOperations(env);
+	const available = offeredOperations();
 	const operation = available.find((candidate) => candidate.id === id);
 	if (operation) return operation;
 	if (operations.some((candidate) => candidate.id === id)) {
@@ -380,7 +374,7 @@ async function runOperation(
 	args: unknown,
 	inlineImages: boolean,
 ): Promise<ToolResult> {
-	const operation = offered(id, process.env);
+	const operation = offered(id);
 	const checked = checkArguments(operation, args);
 	return present(operation, await client.call(operation, checked), checked, inlineImages);
 }
@@ -403,7 +397,7 @@ export async function callTool(
 				return text(found.length > 0 ? found.map(summaryLine).join("\n") : "No operation matches. Try other words.");
 			}
 			case describeTool.name: {
-				const operation = offered(args.operationId, process.env);
+				const operation = offered(args.operationId);
 				return text(`${describe(operation)}\n\nArguments (JSON Schema):\n${JSON.stringify(inputSchema(operation))}`);
 			}
 			case callOperationTool.name:
