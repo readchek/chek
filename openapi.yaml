@@ -2032,6 +2032,10 @@ paths:
         again with the revision from the conflict. The server never resolves a
         conflict by keeping the position furthest along, or by a clock.
 
+        To mark a publication as read, or finished, save its position with
+        `locations.totalProgression` set to 1. It then leaves Continue
+        Reading.
+
         Sending a save again is safe, for example when its answer was lost:
         a save of the position already stored is answered with it, whatever
         `expectedRevision` says, and keeps its revision and device. A stale save of any other position is a conflict,

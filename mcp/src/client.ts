@@ -19,6 +19,46 @@ export const notSignedIn = `Not signed in to Chek. ${signInHint}`;
 /** How long one request may take, a whole file's download included. */
 const requestTimeoutMs = 5 * 60_000;
 
+/** Names and addresses that only exist on a home network, or this computer. */
+function isAtHome(host: string): boolean {
+	return (
+		/^(127\.|10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)[\d.]+$/.test(host) ||
+		/\.(local|lan|home|internal|home\.arpa)$/i.test(host) ||
+		/^[^.:[]+$/.test(host) ||
+		/^\[(::1\]|f[cd]|fe[89ab])/i.test(host)
+	);
+}
+
+/** What a Chek server says about itself before anyone signs in. */
+interface ServerInfo {
+	version: string;
+	setupRequired: boolean;
+}
+
+/**
+ * Finds the Chek server at an address as someone typed or pasted it: with or
+ * without `https://`, and maybe with a page such as `/admin` on the end. Plain
+ * http is only tried by itself for a server at home, since a password sent to
+ * it can be read on the way.
+ */
+export async function findServer(entered: string): Promise<{ baseUrl: string; info: ServerInfo }> {
+	const typed = entered.trim();
+	const https = normalizeUrl(typed);
+	if (!URL.canParse(https)) throw new Error(`${typed} isn't an address. Give one such as https://chek.example.com`);
+	const bases = [https];
+	if (https !== typed.replace(/\/+$/, "") && isAtHome(new URL(https).hostname)) bases.push(https.replace(/^https:/, "http:"));
+	for (const base of [...bases, ...bases.map((base) => new URL(base).origin)]) {
+		const response = await fetch(`${base}/api/v1/server`, { signal: AbortSignal.timeout(10_000) }).catch(() => undefined);
+		const info = (await response?.json().catch(() => undefined)) as Partial<ServerInfo> | undefined;
+		if (response?.ok && typeof info?.version === "string") {
+			return { baseUrl: base, info: { version: info.version, setupRequired: info.setupRequired === true } };
+		}
+	}
+	const tried = bases.length > 1 ? `${https} or over http` : https;
+	const hint = /^https?:/i.test(typed) ? "" : ` If it's on plain http, give the address with http:// in front.`;
+	throw new Error(`No Chek server answered at ${tried}.${hint}`);
+}
+
 export function normalizeUrl(url: string): string {
 	const withScheme = /^https?:\/\//i.test(url) ? url : `https://${url}`;
 	return withScheme.replace(/\/+$/, "");

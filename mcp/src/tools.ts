@@ -225,23 +225,66 @@ export function listTools(env: Env = process.env): Tool[] {
 	];
 }
 
-/** Ranks operations by how many of the query's words they mention, names counting most. */
+/** Words in a question that say nothing about which operation answers it. */
+const fillerWords = new Set(
+	"a all an and any are as at be by can do does for from get how i in is it me my of on or show that the this to was what which with you your".split(" "),
+);
+
+/** What people call things, next to what the API calls them. */
+const otherNames: Record<string, string> = {
+	book: "publication",
+	comic: "publication",
+	volume: "publication",
+	people: "user",
+	person: "user",
+	error: "failure",
+	problem: "failure",
+	unread: "progres",
+	place: "progres",
+};
+
+/** The words of a text, each without the ending that tells `book` from `books`. */
+function stems(text: string): string[] {
+	return text
+		.replace(/([a-z])([A-Z])/g, "$1 $2")
+		.toLowerCase()
+		.split(/[^a-z0-9]+/)
+		.filter((word) => word.length > 1)
+		.map((word) => (word.length > 4 ? word.replace(/(ing|ed|es|s)$/, "") : word.replace(/s$/, "")));
+}
+
+/**
+ * Ranks operations by the query's words they mention. A word in the name
+ * counts most, and a word few operations mention counts more than one most
+ * of them do. Keep it in step with the server's `operations.rs`.
+ */
 export function findOperations(query: string, tag: string | undefined, env: Env = process.env): Operation[] {
-	const words = query.toLowerCase().split(/\W+/).filter((word) => word.length > 1);
+	const asked = stems(query).filter((word) => !fillerWords.has(word));
+	const words = [...new Set(asked.flatMap((word) => [word, otherNames[word] ?? word]))];
 	const candidates = offeredOperations(env).filter(
 		(operation) => !tag || operation.tag.toLowerCase() === tag.toLowerCase(),
 	);
 	if (words.length === 0) return candidates;
-	const scored = candidates.map((operation) => {
-		const name = `${operation.id} ${operation.summary}`.toLowerCase();
-		const rest = `${operation.path} ${operation.tag} ${operation.description}`.toLowerCase();
-		const score = words.reduce((sum, word) => {
-			const stem = word.replace(/(es|s)$/, "");
-			return sum + (name.includes(stem) ? 3 : 0) + (rest.includes(stem) ? 1 : 0);
-		}, 0);
-		return { operation, score };
+	const texts = candidates.map((operation) => ({
+		operation,
+		name: stems(`${operation.id} ${operation.summary}`),
+		rest: stems(`${operation.path} ${operation.tag} ${operation.description}`),
+	}));
+	// A longer word with the same start is another form of it, but not when much longer: `book` isn't `bookmark`.
+	const mentions = (text: string[], word: string) =>
+		text.some((other) => other.startsWith(word) && other.length - word.length <= 3);
+	const weights = words.map((word) => {
+		const found = texts.filter(({ name, rest }) => mentions(name, word) || mentions(rest, word)).length;
+		return Math.log(1 + texts.length / Math.max(found, 1));
 	});
-	return scored
+	return texts
+		.map(({ operation, name, rest }) => ({
+			operation,
+			score: words.reduce(
+				(sum, word, index) => sum + (weights[index] ?? 0) * ((mentions(name, word) ? 3 : 0) + (mentions(rest, word) ? 1 : 0)),
+				0,
+			),
+		}))
 		.filter((entry) => entry.score > 0)
 		.sort((a, b) => b.score - a.score)
 		.slice(0, 15)

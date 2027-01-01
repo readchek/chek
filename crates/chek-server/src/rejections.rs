@@ -68,6 +68,13 @@ fn plainly(message: &str) -> String {
         ("Invalid URL: ", "the address"),
     ] {
         if let Some(rest) = message.strip_prefix(prefix) {
+            // "Cannot parse `abc` to a `i64`"
+            if let Some((value, _)) = rest
+                .strip_prefix("Cannot parse ")
+                .and_then(|rest| rest.split_once(" to a "))
+            {
+                return format!("{kind} isn't valid: {value} should be a number");
+            }
             return format!("{kind} isn't valid: {rest}");
         }
     }
