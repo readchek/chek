@@ -86,15 +86,15 @@ pub mod content_bindings {
     });
 }
 pub use content_bindings::export_chapter_content;
-pub use content_bindings::exports::chek::source::chapter_content::{
-    Asset, Content, ContentFormat, Reading, Rights,
-};
 /// For sources whose chapters are books or other files, such as EPUBs or
 /// PDFs: implement [`ChapterContent`] and export it with
 /// [`export_chapter_content!`] beside [`export_source!`]. `formats` says
 /// what the source's chapters come in and `read` returns a chapter as a
 /// file, or as pages for a source that has both.
 pub use content_bindings::exports::chek::source::chapter_content::Guest as ChapterContent;
+pub use content_bindings::exports::chek::source::chapter_content::{
+    Asset, Content, ContentFormat, Reading, Rights,
+};
 #[doc(hidden)]
 pub mod comments_bindings {
     wit_bindgen::generate!({
@@ -107,15 +107,15 @@ pub mod comments_bindings {
     });
 }
 pub use comments_bindings::export_chapter_comments;
-pub use comments_bindings::exports::chek::source::chapter_comments::{
-    Author, Comment, CommentOrder, CommentPage, CommentSummary, Run, RunStyle,
-};
 /// For sites that show readers' comments under a chapter: implement
 /// [`ChapterComments`] and export it with [`export_chapter_comments!`]
 /// beside [`export_source!`]. `orders` says how the site sorts them, or is
 /// empty when only `summary` answers. [`runs_from_html`] turns a comment's
 /// HTML into the runs the contract carries.
 pub use comments_bindings::exports::chek::source::chapter_comments::Guest as ChapterComments;
+pub use comments_bindings::exports::chek::source::chapter_comments::{
+    Author, Comment, CommentOrder, CommentPage, CommentSummary, Run, RunStyle,
+};
 mod runs;
 pub use runs::{plain, runs_from_html};
 pub use serde_json::{self, Value};
