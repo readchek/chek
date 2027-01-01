@@ -83,7 +83,7 @@ pub async fn save_progress(
     Path(id): Path<i64>,
     body: Result<Json<SaveProgressRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
-    let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
+    let Json(body) = body?;
     if body.expected_revision < 0 {
         return Err(ApiError::bad_request(
             "expectedRevision is the revision last read, or 0 when there was none",

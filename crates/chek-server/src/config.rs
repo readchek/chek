@@ -11,8 +11,8 @@ use crate::oidc::ProviderConfig;
 
 /// Server settings, read from `CHEK_*` environment variables.
 pub struct Config {
-    /// `CHEK_BIND`, default `127.0.0.1:8080`. Loopback by default because the
-    /// first milestone has no sign-in yet.
+    /// `CHEK_BIND`, default `127.0.0.1:8080`, so a server run by hand is
+    /// reached from other machines only when asked to be.
     pub bind: SocketAddr,
     /// `CHEK_DATA_DIR`, default `./data`. Holds the SQLite database.
     pub data_dir: PathBuf,
@@ -131,32 +131,10 @@ impl Config {
             folder_scan_minutes: parse("CHEK_FOLDER_SCAN_MINUTES", "60")?,
             extension_image_cache_mb: parse("CHEK_EXTENSION_IMAGE_CACHE_MB", "2048")?,
             outbound_proxy: outbound_proxy()?,
-            browser_solver: match setting("CHEK_BROWSER_SOLVER_URL") {
-                Some(url) => {
-                    let parsed = parse::<Url>("CHEK_BROWSER_SOLVER_URL", "")?;
-                    if !matches!(parsed.scheme(), "http" | "https") {
-                        return Err(ConfigError {
-                            name: "CHEK_BROWSER_SOLVER_URL",
-                            reason: "use an http or https address".to_owned(),
-                        });
-                    }
-                    Some(url)
-                }
-                None => None,
-            },
-            public_url: match setting("CHEK_PUBLIC_URL") {
-                Some(_) => {
-                    let url = parse::<Url>("CHEK_PUBLIC_URL", "")?;
-                    if !matches!(url.scheme(), "http" | "https") {
-                        return Err(ConfigError {
-                            name: "CHEK_PUBLIC_URL",
-                            reason: "use an http or https address".to_owned(),
-                        });
-                    }
-                    Some(url)
-                }
-                None => None,
-            },
+            // Kept as written, since a `Url` adds a slash to a bare host.
+            browser_solver: web_address("CHEK_BROWSER_SOLVER_URL")?
+                .and_then(|_| setting("CHEK_BROWSER_SOLVER_URL")),
+            public_url: web_address("CHEK_PUBLIC_URL")?,
             browser_executable: env::var_os("CHEK_BROWSER_EXECUTABLE")
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from),
@@ -336,15 +314,7 @@ fn provider(id: &str) -> Result<ProviderConfig, ConfigError> {
     let url = Url::parse(&issuer).map_err(|e| invalid_issuer(&e.to_string()))?;
     // Sign-in trusts what the issuer says about who someone is, so it must
     // be reached over TLS, except on this machine for testing.
-    let loopback = match url.host_str() {
-        Some("localhost") => true,
-        Some(host) => host
-            .trim_matches(['[', ']'])
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback()),
-        None => false,
-    };
-    if url.scheme() != "https" && !(url.scheme() == "http" && loopback) {
+    if url.scheme() != "https" && !(url.scheme() == "http" && crate::oauth::is_loopback(&url)) {
         return Err(invalid_issuer("must be an https address"));
     }
     let create_users = match var("CREATE_USERS").as_deref() {
@@ -382,6 +352,21 @@ fn setting(name: &str) -> Option<String> {
         .ok()
         .map(|value| value.trim().to_owned())
         .filter(|value| !value.is_empty())
+}
+
+/// An http or https address, or `None` when the variable is unset or blank.
+fn web_address(name: &'static str) -> Result<Option<Url>, ConfigError> {
+    if setting(name).is_none() {
+        return Ok(None);
+    }
+    let url = parse::<Url>(name, "")?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(ConfigError {
+            name,
+            reason: "use an http or https address".to_owned(),
+        });
+    }
+    Ok(Some(url))
 }
 
 /// A comma-separated variable, without blanks.

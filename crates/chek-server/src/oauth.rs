@@ -31,12 +31,13 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use reqwest::Url;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sha2::{Digest, Sha256};
 
 use crate::api::AppState;
 use crate::auth;
 use crate::limit::ClientIp;
-use crate::oidc::Expiring;
+use crate::oidc::{
+    self, AuthorizeRequest, ExchangeRequest, Expiring, is_s256_challenge, s256, see_other,
+};
 
 const REQUEST_TTL: Duration = Duration::from_secs(10 * 60);
 const CODE_TTL: Duration = Duration::from_secs(60);
@@ -198,7 +199,8 @@ fn redirect_uri_allowed(uri: &str) -> bool {
     }
 }
 
-fn is_loopback(url: &Url) -> bool {
+/// Whether `url` names this machine.
+pub(crate) fn is_loopback(url: &Url) -> bool {
     match url.host_str() {
         Some("localhost") => true,
         Some(host) => host
@@ -233,7 +235,6 @@ fn redirect_matches(registered: &[String], requested: &Url) -> bool {
 struct Registration {
     redirect_uris: Vec<String>,
     client_name: Option<String>,
-    #[serde(default)]
     token_endpoint_auth_method: Option<String>,
 }
 
@@ -491,17 +492,6 @@ fn with_params(url: &Url, pairs: &[(&str, &str)]) -> Url {
     url
 }
 
-fn see_other(url: &Url) -> Response {
-    (
-        StatusCode::SEE_OTHER,
-        [
-            (header::LOCATION, url.as_str()),
-            (header::CACHE_CONTROL, "no-store"),
-        ],
-    )
-        .into_response()
-}
-
 /// Sends the browser back to the client with an error.
 fn redirect_error(request: &AuthRequest, issuer: &str, error: &str, description: &str) -> Response {
     let mut pairs = vec![
@@ -522,33 +512,20 @@ async fn authorize_page(
 ) -> Response {
     let issuer = base_url(&state, &headers);
     let Some(client_id) = query.client_id.as_deref() else {
-        return page(
-            StatusCode::BAD_REQUEST,
-            &error_page("The app didn't say who it is (no client_id)."),
-        );
+        return bad_request("The app didn't say who it is (no client_id).");
     };
     let client = match find_client(&state, client_id).await {
         Ok(client) => client,
-        Err(message) => return page(StatusCode::BAD_REQUEST, &error_page(&message)),
+        Err(message) => return bad_request(&message),
     };
     // Only once the redirect address is known good may errors go back to it.
     let redirect_uri = match query.redirect_uri.as_deref().map(Url::parse) {
         Some(Ok(url)) if redirect_matches(&client.redirect_uris, &url) => url,
         None if client.redirect_uris.len() == 1 => match Url::parse(&client.redirect_uris[0]) {
             Ok(url) => url,
-            Err(_) => {
-                return page(
-                    StatusCode::BAD_REQUEST,
-                    &error_page("The app's address is invalid."),
-                );
-            }
+            Err(_) => return bad_request("The app's address is invalid."),
         },
-        _ => {
-            return page(
-                StatusCode::BAD_REQUEST,
-                &error_page("The app asked to be sent somewhere it didn't register."),
-            );
-        }
+        _ => return bad_request("The app asked to be sent somewhere it didn't register."),
     };
     // Kept when the browser already has one, so two sign-ins open at once
     // both work.
@@ -589,21 +566,10 @@ async fn authorize_page(
         );
     }
     request.code_challenge = challenge;
-    let name = request.client.name.clone();
-    let host = request
-        .redirect_uri
-        .host_str()
-        .unwrap_or(request.redirect_uri.scheme())
-        .to_owned();
-    let key = match state.oauth.requests.insert(REQUEST_TTL, request) {
-        Ok(key) => key,
-        Err(e) => return page(StatusCode::SERVICE_UNAVAILABLE, &error_page(&e.message)),
-    };
-    let providers: Vec<(String, String)> = state.oidc.provider_names();
-    let mut response = page(
-        StatusCode::OK,
-        &sign_in_page(&name, &host, &key, &providers, None),
-    );
+    let mut response = ask_to_sign_in(&state, request, None);
+    if response.status() != StatusCode::OK {
+        return response;
+    }
     // Lax, so the cookie comes back when the provider returns the browser.
     let secure = if issuer.starts_with("https://") {
         "; Secure"
@@ -620,20 +586,27 @@ async fn authorize_page(
     response
 }
 
+/// Keeps the request and shows its sign-in page, with what went wrong the
+/// last time.
+fn ask_to_sign_in(state: &AppState, request: AuthRequest, error: Option<&str>) -> Response {
+    let client = request.client.name.clone();
+    let host = request
+        .redirect_uri
+        .host_str()
+        .unwrap_or(request.redirect_uri.scheme())
+        .to_owned();
+    match state.oauth.requests.insert(REQUEST_TTL, request) {
+        Ok(key) => page(
+            StatusCode::OK,
+            sign_in_page(&client, &host, &key, &state.oidc.provider_names(), error),
+        ),
+        Err(e) => error_page(e.status, &e.message),
+    }
+}
+
 fn resource_matches(resource: &str, issuer: &str) -> bool {
     let resource = resource.trim_end_matches('/');
     resource == format!("{issuer}/mcp") || resource == issuer
-}
-
-fn is_s256_challenge(challenge: &str) -> bool {
-    challenge.len() == 43
-        && challenge
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
-
-fn s256(verifier: &str) -> String {
-    URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
 }
 
 #[derive(Deserialize)]
@@ -652,10 +625,7 @@ async fn authorize_submit(
 ) -> Response {
     let issuer = base_url(&state, &headers);
     let Some(request) = state.oauth.requests.take(&form.request) else {
-        return page(
-            StatusCode::BAD_REQUEST,
-            &error_page("This sign-in has expired. Start again from your app."),
-        );
+        return bad_request(EXPIRED);
     };
     if form.deny.is_some() {
         return redirect_error(
@@ -671,32 +641,12 @@ async fn authorize_submit(
         Ok(user) => grant(&state, &issuer, request, Who::User(user.id)),
         Err(e) => {
             // Let them try again on the same page.
-            let (client_name, host) = (
-                request.client.name.clone(),
-                request
-                    .redirect_uri
-                    .host_str()
-                    .unwrap_or(request.redirect_uri.scheme())
-                    .to_owned(),
-            );
             let message = if e.status == StatusCode::TOO_MANY_REQUESTS {
-                e.message
+                &e.message
             } else {
-                "The name or password is wrong.".to_owned()
+                "The name or password is wrong."
             };
-            match state.oauth.requests.insert(REQUEST_TTL, request) {
-                Ok(key) => page(
-                    StatusCode::OK,
-                    &sign_in_page(
-                        &client_name,
-                        &host,
-                        &key,
-                        &state.oidc.provider_names(),
-                        Some(&message),
-                    ),
-                ),
-                Err(e) => page(StatusCode::SERVICE_UNAVAILABLE, &error_page(&e.message)),
-            }
+            ask_to_sign_in(&state, request, Some(message))
         }
     }
 }
@@ -739,49 +689,36 @@ async fn provider_start(
     Query(query): Query<ProviderQuery>,
 ) -> Response {
     let Some(mut request) = state.oauth.requests.take(&query.request) else {
-        return page(
-            StatusCode::BAD_REQUEST,
-            &error_page("This sign-in has expired. Start again from your app."),
-        );
+        return bad_request(EXPIRED);
     };
-    if !same_browser(&request, &headers, &base_url(&state, &headers)) {
-        return page(StatusCode::BAD_REQUEST, &error_page(OTHER_BROWSER));
+    let base = base_url(&state, &headers);
+    if !same_browser(&request, &headers, &base) {
+        return bad_request(OTHER_BROWSER);
     }
     let verifier = auth::random_token();
-    let challenge = s256(&verifier);
+    let code_challenge = s256(&verifier);
     request.provider_verifier = Some(verifier);
     let key = match state.oauth.requests.insert(REQUEST_TTL, request) {
         Ok(key) => key,
-        Err(e) => return page(StatusCode::SERVICE_UNAVAILABLE, &error_page(&e.message)),
+        Err(e) => return error_page(e.status, &e.message),
     };
-    let base = base_url(&state, &headers);
     let return_to = with_params(
         &Url::parse(&format!("{base}/oauth/provider-return")).expect("the base URL is a URL"),
         &[("request", &key)],
     );
-    let body = serde_json::from_value(json!({
-        "redirectUri": return_to.as_str(),
-        "codeChallenge": challenge,
-    }));
-    let Ok(body) = body else {
-        return page(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &error_page("Couldn't start signing in."),
-        );
+    let body = AuthorizeRequest {
+        redirect_uri: return_to.into(),
+        code_challenge,
     };
-    match crate::oidc::authorize(State(state.clone()), Path(id), Ok(Json(body))).await {
-        Ok(Json(answer)) => match serde_json::to_value(answer).ok().and_then(|v| {
-            v.get("url")
-                .and_then(Value::as_str)
-                .and_then(|u| Url::parse(u).ok())
-        }) {
-            Some(url) => see_other(&url),
-            None => page(
+    match oidc::authorize(State(state.clone()), Path(id), Ok(Json(body))).await {
+        Ok(Json(answer)) => match Url::parse(&answer.url) {
+            Ok(url) => see_other(&url),
+            Err(_) => error_page(
                 StatusCode::BAD_GATEWAY,
-                &error_page("The provider gave no sign-in page."),
+                "The provider gave no sign-in page.",
             ),
         },
-        Err(e) => page(e.status, &error_page(&e.message)),
+        Err(e) => error_page(e.status, &e.message),
     }
 }
 
@@ -800,47 +737,29 @@ async fn provider_return(
 ) -> Response {
     let issuer = base_url(&state, &headers);
     let Some(request) = state.oauth.requests.take(&query.request) else {
-        return page(
-            StatusCode::BAD_REQUEST,
-            &error_page("This sign-in has expired. Start again from your app."),
-        );
+        return bad_request(EXPIRED);
     };
     if !same_browser(&request, &headers, &issuer) {
-        return page(StatusCode::BAD_REQUEST, &error_page(OTHER_BROWSER));
+        return bad_request(OTHER_BROWSER);
     }
-    let (Some(code), Some(verifier)) = (query.code, request.provider_verifier.clone()) else {
+    let (Some(code), Some(code_verifier)) = (query.code, request.provider_verifier.clone()) else {
         let description = query
             .error_description
             .or(query.error)
             .unwrap_or_else(|| "the provider sent no code".to_owned());
-        return page(
-            StatusCode::BAD_REQUEST,
-            &error_page(&format!("Signing in failed: {description}")),
-        );
+        return bad_request(&format!("Signing in failed: {description}"));
     };
-    let device = format!("{} (MCP)", request.client.name);
-    let body =
-        serde_json::from_value(json!({ "code": code, "codeVerifier": verifier, "device": device }));
-    let Ok(body) = body else {
-        return page(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            &error_page("Couldn't finish signing in."),
-        );
+    let body = ExchangeRequest {
+        code,
+        code_verifier,
+        device: Some(format!("{} (MCP)", request.client.name)),
     };
-    match crate::oidc::exchange(State(state.clone()), Ok(Json(body))).await {
-        Ok(Json(answer)) => {
-            let token = serde_json::to_value(answer)
-                .ok()
-                .and_then(|v| v.get("token").and_then(Value::as_str).map(str::to_owned));
-            match token {
-                Some(token) => grant(&state, &issuer, request, Who::Session(token)),
-                None => page(
-                    StatusCode::BAD_GATEWAY,
-                    &error_page("The provider started no session."),
-                ),
-            }
-        }
-        Err(e) => page(e.status, &error_page(&e.message)),
+    match oidc::exchange(State(state.clone()), Ok(Json(body))).await {
+        Ok(Json(answer)) => match answer.token {
+            Some(token) => grant(&state, &issuer, request, Who::Session(token)),
+            None => error_page(StatusCode::BAD_GATEWAY, "The provider started no session."),
+        },
+        Err(e) => error_page(e.status, &e.message),
     }
 }
 
@@ -859,9 +778,9 @@ async fn token(
     headers: HeaderMap,
     Form(form): Form<TokenForm>,
 ) -> Response {
+    let refused = |error, description| oauth_error(StatusCode::BAD_REQUEST, error, description);
     if form.grant_type != "authorization_code" {
-        return oauth_error(
-            StatusCode::BAD_REQUEST,
+        return refused(
             "unsupported_grant_type",
             "only authorization_code is supported; sessions last 90 days from last use",
         );
@@ -872,18 +791,10 @@ async fn token(
         .as_deref()
         .and_then(|code| state.oauth.codes.take(code))
     else {
-        return oauth_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_grant",
-            "the code has expired or was already used",
-        );
+        return refused("invalid_grant", "the code has expired or was already used");
     };
     if form.client_id.as_deref() != Some(grant.client_id.as_str()) {
-        return oauth_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_grant",
-            "the code was issued to another client",
-        );
+        return refused("invalid_grant", "the code was issued to another client");
     }
     // Compared as parsed addresses, as when the sign-in began: parsing adds
     // the `/` that a client may leave off a bare host.
@@ -892,16 +803,11 @@ async fn token(
         .as_deref()
         .is_some_and(|uri| Url::parse(uri).ok().as_ref() != Some(&grant.redirect_uri))
     {
-        return oauth_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_grant",
-            "redirect_uri doesn't match the sign-in's",
-        );
+        return refused("invalid_grant", "redirect_uri doesn't match the sign-in's");
     }
     let verifier = form.code_verifier.unwrap_or_default();
     if !auth::constant_time_eq(s256(&verifier).as_bytes(), grant.code_challenge.as_bytes()) {
-        return oauth_error(
-            StatusCode::BAD_REQUEST,
+        return refused(
             "invalid_grant",
             "code_verifier doesn't match the code_challenge",
         );
@@ -909,11 +815,7 @@ async fn token(
     if let Some(resource) = &form.resource
         && !resource_matches(resource, &base_url(&state, &headers))
     {
-        return oauth_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_target",
-            "the resource must be this server's /mcp",
-        );
+        return refused("invalid_target", "the resource must be this server's /mcp");
     }
     let token = match grant.who {
         Who::Session(token) => token,
@@ -945,7 +847,7 @@ async fn token(
         .into_response()
 }
 
-fn page(status: StatusCode, html: &str) -> Response {
+fn page(status: StatusCode, html: String) -> Response {
     (
         status,
         [
@@ -953,7 +855,7 @@ fn page(status: StatusCode, html: &str) -> Response {
             (header::CACHE_CONTROL, "no-store"),
             (header::REFERRER_POLICY, "no-referrer"),
         ],
-        Html(html.to_owned()),
+        Html(html),
     )
         .into_response()
 }
@@ -1024,13 +926,20 @@ You'll go back to {host}. You can end this from your devices in Chek at any time
     )
 }
 
-fn error_page(message: &str) -> String {
-    format!(
+const EXPIRED: &str = "This sign-in has expired. Start again from your app.";
+
+fn bad_request(message: &str) -> Response {
+    error_page(StatusCode::BAD_REQUEST, message)
+}
+
+fn error_page(status: StatusCode, message: &str) -> Response {
+    let html = format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
 <meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><title>Chek</title>\
 <style>{STYLE}</style></head><body><main><h1>Couldn't sign in</h1><p>{}</p></main></body></html>",
         escape(message)
-    )
+    );
+    page(status, html)
 }
 
 #[cfg(test)]

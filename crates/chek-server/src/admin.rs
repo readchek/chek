@@ -141,7 +141,7 @@ pub async fn update_library(
     body: Result<Json<LibraryUpdateRequest>, JsonRejection>,
 ) -> Result<Json<LibraryDto>, ApiError> {
     current.require_admin()?;
-    let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
+    let Json(body) = body?;
     let name = body.name.map(|name| name.trim().to_owned());
     if name.as_deref() == Some("") {
         return Err(ApiError::bad_request("name must not be empty"));

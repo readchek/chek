@@ -283,16 +283,18 @@ impl Client {
         })
     }
 
-    /// GETs JSON, failing with the API's own message on an error.
-    async fn get_json(&self, uri: &str) -> Result<Value, Failure> {
+    /// GETs an answer, failing with the API's own message on an error.
+    async fn get(&self, uri: &str) -> Result<Answer, Failure> {
         let answer = self.send(Method::GET, uri, None).await?;
-        if !answer.status.is_success() {
-            return Err(Failure::refused(
-                answer.status.as_u16(),
-                &answer.bytes,
-                None,
-            ));
+        if answer.status.is_success() {
+            return Ok(answer);
         }
+        let status = answer.status.as_u16();
+        Err(Failure::refused(status, &answer.bytes, None))
+    }
+
+    async fn get_json(&self, uri: &str) -> Result<Value, Failure> {
+        let answer = self.get(uri).await?;
         serde_json::from_slice(&answer.bytes)
             .map_err(|e| Failure::new("failed", format!("{uri} didn't answer JSON: {e}")))
     }
@@ -782,14 +784,7 @@ async fn export(call: &Call<'_>, arguments: &Value) -> Result<Value, Failure> {
     // Books without pages, such as EPUB, are one file already.
     if page_uris.is_empty() {
         let uri = file_uri.ok_or("The chapter has no pages and no file.")?;
-        let answer = client.send(Method::GET, &uri, None).await?;
-        if !answer.status.is_success() {
-            return Err(Failure::refused(
-                answer.status.as_u16(),
-                &answer.bytes,
-                None,
-            ));
-        }
+        let answer = client.get(&uri).await?;
         let extension = match answer.media_type.as_str() {
             "application/epub+zip" => "epub",
             "application/pdf" => "pdf",
@@ -846,6 +841,11 @@ async fn export(call: &Call<'_>, arguments: &Value) -> Result<Value, Failure> {
     let count = pages.len();
 
     let pdf_title = title.clone();
+    let (extension, media_type) = if format == "pdf" {
+        ("pdf", "application/pdf")
+    } else {
+        ("cbz", "application/vnd.comicbook+zip")
+    };
     let bytes = tokio::task::spawn_blocking(move || {
         if format == "pdf" {
             chek_formats::pages_to_pdf(&pages, &pdf_title)
@@ -856,10 +856,6 @@ async fn export(call: &Call<'_>, arguments: &Value) -> Result<Value, Failure> {
     .await
     .map_err(|e| format!("making the file stopped: {e}"))?
     .map_err(|e| format!("couldn't make the file: {e}"))?;
-    let (extension, media_type) = match arguments.get("format").and_then(Value::as_str) {
-        Some("cbz") => ("cbz", "application/vnd.comicbook+zip"),
-        _ => ("pdf", "application/pdf"),
-    };
     Ok(offer(
         call,
         File {
