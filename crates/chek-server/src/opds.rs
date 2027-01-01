@@ -9,7 +9,7 @@ use std::fmt::Display;
 use axum::extract::{Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
-use axum::response::{IntoResponse, Response};
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::get;
 use axum::{Json, Router};
 use chek_catalog::{PublicationDetails, PublicationSummary, ReadingCursor};
@@ -49,6 +49,15 @@ pub fn router(state: AppState) -> Router<AppState> {
         .route("/opds/v2/publications/{id}/cover", get(api::get_cover))
         .route(AUTH_PATH, get(authentication))
         .layer(middleware::from_fn_with_state(state, challenge))
+        // What people type, having seen `/opds` work on other servers.
+        .route("/opds", get(to_catalog))
+        .route("/opds/", get(to_catalog))
+        .route("/opds/v2", get(to_catalog))
+        .route("/opds/v2/", get(to_catalog))
+}
+
+async fn to_catalog() -> Redirect {
+    Redirect::temporary("/opds/v2/catalog")
 }
 
 /// Asks for credentials on a 401 in both ways reader apps understand: a

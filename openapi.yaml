@@ -4033,6 +4033,7 @@ components:
             - unauthorized
             - forbidden
             - not_found
+            - method_not_allowed
             - unavailable
             - scan_in_progress
             - content_changed

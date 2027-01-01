@@ -139,3 +139,51 @@ async fn libraries_can_be_renamed_and_deleted() {
     .await;
     assert_eq!(me["libraryIds"], json!([]));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_refusal_has_a_code_and_a_message() {
+    let server = Server::start().await;
+    let admin = server.admin().await;
+    for (request, status, code) in [
+        (
+            server.get("/api/v1/libraries/abc"),
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+        ),
+        (
+            server.get("/api/v1/recently-added?limit=many"),
+            StatusCode::BAD_REQUEST,
+            "bad_request",
+        ),
+        (
+            server.delete("/api/v1/search"),
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method_not_allowed",
+        ),
+        (
+            server.get("/api/v1/nothing-here"),
+            StatusCode::NOT_FOUND,
+            "not_found",
+        ),
+    ] {
+        let response = request.bearer_auth(&admin).send().await.unwrap();
+        let error = assert_error(response, status, code).await;
+        assert!(!error["message"].as_str().unwrap().is_empty(), "{error}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_short_opds_addresses_lead_to_the_catalog() {
+    let server = Server::start().await;
+    server.admin().await;
+    for path in ["/opds", "/opds/", "/opds/v2"] {
+        let response = server
+            .get(path)
+            .basic_auth("admin", Some(super::PASSWORD))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK, "{path}");
+        assert!(response.url().path().ends_with("/opds/v2/catalog"));
+    }
+}
