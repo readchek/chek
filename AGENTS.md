@@ -116,6 +116,9 @@ records why the main decisions were made.
   Manga checkout without explicit authorization.
 - Inspect the working tree before editing. Preserve unrelated changes,
   untracked files and exported `.agents/` skills. Never reset or clean the checkout to make your task easier.
+- `main` only takes changes from the merge queue, which runs every CI job on the
+  result first. Press "Merge when ready" or turn on auto-merge. A direct merge or
+  push is refused.
 - Don't commit, push, deploy, publish or send external messages unless asked or
   already authorized. Use conventional commit messages.
 - Write concise, plain English. Separate facts, inference and unperformed checks.
