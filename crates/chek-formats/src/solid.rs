@@ -22,6 +22,7 @@ use compress_tools::{ArchiveContents, ArchiveIteratorBuilder};
 
 use crate::cbz::is_page;
 use crate::libarchive::{check_names_once, lossy};
+use crate::sevenz::Index;
 use crate::{MAX_ENTRY_BYTES, PageEntry};
 
 /// Archives kept open at once. Opening another closes the one that was read
@@ -313,13 +314,30 @@ impl Archive {
             self.state().unreadable = true;
             return;
         }
+        let mut index = Index::open(&self.key.path);
         loop {
             {
                 let mut state = self.state();
                 state.at = 0;
                 state.reached = None;
+                // libarchive decides what an entry is called, and counts them
+                // its own way.
+                let known = |name: &String| {
+                    index
+                        .iter()
+                        .flat_map(Index::entries)
+                        .any(|e| e.name == *name)
+                };
+                if index.is_some() && !state.outstanding().all(known) {
+                    index = None;
+                    state.places.clear();
+                }
             }
-            let next = match self.walk() {
+            let walked = match &index {
+                Some(index) => self.walk_runs(index),
+                None => self.walk(),
+            };
+            let next = match walked {
                 Next::GoOn => self.next(true),
                 next => next,
             };
@@ -341,7 +359,11 @@ impl Archive {
         let entries = ArchiveIteratorBuilder::new(file)
             .decoder(lossy)
             .filter(move |name, stat| {
-                archive.takes(name, u64::try_from(stat.st_size).unwrap_or(u64::MAX))
+                archive.takes(
+                    name,
+                    u64::try_from(stat.st_size).unwrap_or(u64::MAX),
+                    usize::MAX,
+                )
             })
             .build();
         let Ok(entries) = entries else {
@@ -389,9 +411,66 @@ impl Archive {
         Next::GoOn
     }
 
+    /// Goes through a 7-Zip archive by its index, decompressing only the runs
+    /// that hold an entry to take.
+    fn walk_runs(&self, index: &Index) -> Next {
+        let entries = index.entries();
+        let mut at = 0;
+        while at < entries.len() {
+            let run = index.run(at);
+            at = run.end;
+            let mut reader = None;
+            for place in run.clone() {
+                let entry = &entries[place];
+                if !self.takes(&entry.name, entry.size, run.end) {
+                    continue;
+                }
+                let read = match &mut reader {
+                    Some(reader) => Ok(reader),
+                    None => index
+                        .open_run(&self.key.path, place)
+                        .map(|opened| reader.insert(opened)),
+                }
+                .and_then(|reader| reader.read(entry));
+                let mut state = self.state();
+                let failed = read.is_err();
+                match read {
+                    Ok(Some(bytes)) => state.keep(entry.name.clone(), bytes),
+                    Ok(None) => {
+                        state.missing.insert(entry.name.clone());
+                    }
+                    // Nor can what follows it in this run be read.
+                    Err(_) => {
+                        for (place, entry) in run
+                            .clone()
+                            .zip(&entries[run.clone()])
+                            .skip(place - run.start)
+                        {
+                            if *state.places.entry(entry.name.clone()).or_insert(place) == place {
+                                state.missing.insert(entry.name.clone());
+                            }
+                        }
+                        state.at = run.end;
+                    }
+                }
+                drop(state);
+                self.changed.notify_all();
+                match self.next(false) {
+                    Next::GoOn => {}
+                    next => return next,
+                }
+                if failed {
+                    break;
+                }
+            }
+        }
+        Next::GoOn
+    }
+
     /// Whether to decompress an entry: one being waited for, or one of the
-    /// pages around it.
-    fn takes(&self, name: &str, size: u64) -> bool {
+    /// pages around it. Pages from before one that's waited for are only worth
+    /// having when it's read on from them, so when it comes before `run_end`.
+    fn takes(&self, name: &str, size: u64, run_end: usize) -> bool {
         let mut state = self.state();
         let place = state.at;
         state.at += 1;
@@ -427,7 +506,7 @@ impl Archive {
             just_before |= state
                 .places
                 .get(name)
-                .is_some_and(|next| (place..=place + BEHIND).contains(next));
+                .is_some_and(|next| (place..=place + BEHIND).contains(next) && *next < run_end);
         }
         // With nobody waiting, a page that is taken brings the walk to a
         // stop after it, where skipping pages would run on to the end.

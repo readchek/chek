@@ -11,12 +11,15 @@ license.workspace = true
 base64.workspace = true
 cairo-rs.workspace = true
 compress-tools.workspace = true
+crc32fast.workspace = true
 encoding_rs.workspace = true
 flate2.workspace = true
 gio.workspace = true
+liblzma.workspace = true
 libvips.workspace = true
 poppler-rs.workspace = true
 quick-xml.workspace = true
+sevenz-rust2.workspace = true
 thiserror.workspace = true
 zip.workspace = true
 
