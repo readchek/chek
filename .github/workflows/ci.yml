@@ -159,6 +159,9 @@ jobs:
           build-contexts: base=../base
           load: true
           tags: chek-ci:default
+          # The builder only has what it had to download or build for the other
+          # image, which is nothing of Chek when that came from the cache whole.
+          cache-from: type=gha,scope=amd64-default
       - name: Start the image
         run: .github/ci/start-image.sh chek-ci:default
       - name: Start the browser image
