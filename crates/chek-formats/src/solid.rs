@@ -383,6 +383,8 @@ impl Archive {
         }
         if let Some((name, ..)) = current {
             self.state().missing.insert(name);
+            // Nothing else wakes whoever waits for the entry that failed.
+            self.changed.notify_all();
         }
         Next::GoOn
     }

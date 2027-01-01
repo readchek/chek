@@ -49,3 +49,24 @@ fn pages_of_solid_archives_read_in_any_order() {
         read(3);
     }
 }
+
+/// Whoever waits for a page that fails to decompress is told so at once, not
+/// when the archive is next closed.
+#[test]
+fn a_damaged_page_of_a_solid_archive_fails_at_once() {
+    for (name, format) in [
+        ("first-page-damaged.cb7", Format::Cb7),
+        ("first-page-damaged.cbr", Format::Cbr),
+    ] {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/corpus/solid")
+            .join(name);
+        let pages = inspect(&path, format).unwrap().pages;
+        let (answer, answered) = std::sync::mpsc::channel();
+        std::thread::spawn(move || answer.send(read_page(&path, &pages[0]).is_err()));
+        // Far longer than reading takes, and far shorter than the five
+        // minutes an archive stays open.
+        let failed = answered.recv_timeout(std::time::Duration::from_secs(30));
+        assert_eq!(failed, Ok(true), "the first page of {name}");
+    }
+}
