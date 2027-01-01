@@ -20,11 +20,23 @@ or in a private GitHub repository.
 ## Publish a private repository
 
 `chek ext` takes a source from a new folder to a repository online behind a
-token, outside this repository too. It needs Rust with the `wasm32-wasip2`
-target, and Node.js for Cloudflare's `wrangler`.
+token, outside this repository too. It needs Rust 1.97 or later, installed with
+[rustup](https://rustup.rs), and Node.js for Cloudflare's `wrangler`.
+
+Each [release](https://github.com/readchek/chek/releases/latest) has the `chek`
+command ready to run. Put it in a folder on your `PATH`:
 
 ```sh
-cargo install --git https://github.com/readchek/chek chek-cli
+# macOS on Apple silicon: aarch64-apple-darwin
+# Linux: x86_64-unknown-linux-gnu or aarch64-unknown-linux-gnu
+curl -fsSL https://github.com/readchek/chek/releases/latest/download/chek-aarch64-apple-darwin.tar.gz | tar -xz -C ~/.cargo/bin
+```
+
+Anywhere else, or for what's on `main`, compile it, which takes a few minutes:
+`cargo install --locked --git https://github.com/readchek/chek chek-cli`. Release
+0.7.0 doesn't have `chek ext try` yet, so until the next one, compile it.
+
+```sh
 chek ext new my-source        # a source crate that builds as it stands
 cd my-source
 chek ext try "some title"     # builds it and runs it here, as a server would
@@ -43,8 +55,9 @@ files are in `.chek/cloudflare`.
 `chek ext try` builds the source and runs it on your computer, in the host and
 with the limits the server has. It searches, opens the first series it finds
 and that series' first chapter, and fetches the first page or the book. It
-prints each answer with the time it took, and stops at the first call that
-fails.
+prints every request with its status, each answer with the time it took, and
+stops at the first call that fails. It also prints what the source writes with
+`eprintln!` or `dbg!`, and where a panic came from, which a server doesn't.
 
 - `--series <id>` and `--chapter <id>` start further in.
 - `--source <crate>` picks a source from a workspace, when you aren't in its
@@ -58,12 +71,15 @@ server.
 ## Write a source
 
 Start with `chek ext new my-source`, which makes a crate that builds as it
-stands, against the SDK of the release your `chek` command is from. Then
-implement `Guest`:
+stands, against the SDK of the release your `chek` command is from. It reads a
+made-up JSON API, to change into your site's. For finished sources, see
+[Chek's own](https://github.com/readchek/extensions): Pepper&Carrot reads pages
+out of a site's HTML, and Project Gutenberg Classics gives books. Then implement
+`Guest`:
 
 - `manifest` names the extension's id in reverse-DNS form, its version, and
-  every host it fetches from, including image hosts. Requests anywhere else
-  fail. Add `Capability::Browser` for sites behind Cloudflare; the server's
+  every host it fetches from, including image hosts, or `*.example.org` for
+  any subdomain of `example.org`. Requests anywhere else fail. Add `Capability::Browser` for sites behind Cloudflare; the server's
   admin runs the solver that gets past the challenge.
 - `search`, `series`, `chapters` and `pages` return the source's own ids,
   and images as URLs with any headers the site needs. Chek fetches and

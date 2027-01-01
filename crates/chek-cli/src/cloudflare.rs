@@ -80,7 +80,7 @@ pub fn deploy(options: &Deploy) -> Result<(), String> {
 
     let address = url.unwrap_or_else(|| format!("https://{worker}.<your subdomain>.workers.dev"));
     println!("\nThe repository is at {address}");
-    println!("Add it in Chek: Sources, Add Repository, then that address.");
+    println!("Add that address in your server's admin panel, under Extensions.");
     if options.public {
         println!("It's public: anyone with the address can read it.");
     } else if let Some(token) = token {

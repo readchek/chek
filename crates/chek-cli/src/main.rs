@@ -18,6 +18,7 @@ const USAGE: &str = "\
 chek: work with Chek from the command line
 
 Usage:
+  chek --version                          Print this command's version
   chek ext new <name>                     Start a source crate in ./<name>
   chek ext try [words] [options]          Build a source and run it here, as a server would
   chek ext build [--out dist] [--name N]  Build every source here into a repository folder
@@ -57,6 +58,10 @@ fn run(args: &[String]) -> Result<(), String> {
             print!("{USAGE}");
             Ok(())
         }
+        Some((version, _)) if matches!(version.as_str(), "version" | "--version" | "-V") => {
+            println!("chek {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
         Some((other, _)) => Err(format!("unknown command {other:?}\n\n{USAGE}")),
     }
 }
@@ -64,6 +69,10 @@ fn run(args: &[String]) -> Result<(), String> {
 /// `chek ext …`: extension repositories.
 fn ext(args: &[String]) -> Result<(), String> {
     let (command, rest) = args.split_first().ok_or(USAGE)?;
+    if rest.iter().any(|arg| arg == "--help" || arg == "-h") {
+        print!("{USAGE}");
+        return Ok(());
+    }
     let mut options = Options::parse(rest)?;
     // Every argument is read before anything runs, so a mistyped flag
     // stops the command instead of being ignored by it.

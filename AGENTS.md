@@ -35,8 +35,9 @@ A pull request runs the CI jobs its files need, listed in
 what failed, and it fails when a job is skipped without reason or takes twice
 its time in `.github/ci-budgets.json`.
 
-A server started this way has no web app. Build it in readchek/app's
-`web/` with `bun run build:server` and set `CHEK_WEB_DIR` to its `dist-server/`.
+A server started this way has no web app. Run `bun run dev:server` in
+readchek/app's `web/` for one that reloads as you edit, or build it there with
+`bun run build:server` and set `CHEK_WEB_DIR` to its `dist-server/`.
 
 For `mcp/` (the `@readchek/mcp` package), run there:
 `bun install --frozen-lockfile && bun run typecheck && bun run build`.

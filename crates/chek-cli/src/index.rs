@@ -106,6 +106,12 @@ pub fn build(dir: &Path, name: Option<&str>) -> Result<Index, String> {
             "{} {} ({}, needs Chek {})",
             entry.id, entry.version, entry.file, entry.min_server
         );
+        if entry.id.starts_with("com.example.") {
+            println!(
+                "note: {} is the placeholder id; change it to one under a domain you own before others add it",
+                entry.id
+            );
+        }
         extensions.push(entry);
     }
     Ok(Index {
@@ -195,6 +201,10 @@ fn read_manifest(engine: &Engine, wasm: &[u8]) -> Result<Entry, String> {
         return Err("its manifest isn't a record".to_owned());
     };
     let mut entry = Entry::from_manifest(fields)?;
+    // A server refuses these when someone adds the extension, which is a bad
+    // time for its author to find out.
+    chek_sources::check_names(&entry.id, &entry.sites)
+        .map_err(|e| format!("a server would refuse its manifest: {e}"))?;
     let contract = contract(engine, &component)?;
     entry.min_server = chek_sources::first_release(&contract)
         .ok_or_else(|| {

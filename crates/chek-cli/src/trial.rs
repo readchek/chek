@@ -33,6 +33,7 @@ impl Trial {
         // A new folder each time, so nothing is answered from an earlier
         // run's cache or cookies.
         let state = tempfile::tempdir().map_err(|e| format!("couldn't make a folder: {e}"))?;
+        chek_sources::show_work();
         let host = Host::new(
             state.path(),
             &Options {
@@ -51,6 +52,11 @@ impl Trial {
         let source = host.load(&bytes, None).map_err(|e| e.to_string())?;
         let manifest = source.manifest();
         println!("{} {} ({})", manifest.name, manifest.version, manifest.id);
+        if manifest.sites.iter().any(|site| site == "example.com") {
+            println!(
+                "note: this source still reads example.com, which has nothing to read; put your site's host in `sites` and its addresses in the functions below it"
+            );
+        }
 
         let chapter = match &self.chapter {
             Some(id) => id.clone(),
@@ -144,9 +150,10 @@ impl Trial {
 
 /// Runs one call and prints how long it took, as a reader would wait.
 fn step<T>(what: &str, call: impl FnOnce() -> Result<T, Error>) -> Result<T, String> {
+    println!("\n{what}");
     let started = Instant::now();
     let answer = call();
-    println!("\n{what}  {} ms", started.elapsed().as_millis());
+    println!("  took {} ms", started.elapsed().as_millis());
     answer.map_err(|e| format!("{what}: {e}"))
 }
 
