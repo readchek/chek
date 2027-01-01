@@ -102,7 +102,8 @@ async fn volumes(Query(query): Query<Value>) -> Json<Value> {
         {
             "id": 100, "name": "1", "minNumber": 1.0,
             "chapters": [{
-                "id": 1000, "number": "0", "range": "0", "minNumber": 0.0, "pages": 2,
+                "id": 1000, "number": "-100000", "range": "-100000", "minNumber": -100000.0,
+                "pages": 2, "title": "-100000", "summary": null, "language": null,
                 "files": [file("Blue Flag v01.cbz")], "format": 1,
                 "lastModifiedUtc": "2026-01-01T00:00:00", "releaseDate": "0001-01-01T00:00:00",
             }],
@@ -119,11 +120,18 @@ async fn volumes(Query(query): Query<Value>) -> Json<Value> {
     ]))
 }
 
-async fn cover() -> Response {
+async fn cover(Query(query): Query<Value>) -> Response {
+    if query["apiKey"] != API_KEY {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     ([(CONTENT_TYPE, "image/png")], RED_PNG.to_vec()).into_response()
 }
 
 async fn image(Query(query): Query<Value>) -> Response {
+    // Kavita refuses an image without the key, even with a session token.
+    if query["apiKey"] != API_KEY {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     let page = match (query["chapterId"].as_str(), query["page"].as_str()) {
         (Some("1000"), Some("0")) => RED_PNG,
         (Some("1000"), Some("1")) => BLUE_PNG,

@@ -9,8 +9,8 @@ use std::sync::Arc;
 use chek_catalog::{Catalog, ContributorRecord, PageRecord, PublicationDetails, RemoteItem};
 use chek_formats::{MAX_FIELD_CHARS, MAX_SUMMARY_CHARS, Role};
 use chek_kavita::{
-    Chapter, Format, Kavita, LOOSE_LEAF_VOLUME, People, SPECIAL_VOLUME, Series, SeriesMetadata,
-    Volume,
+    Chapter, Format, Kavita, LOOSE_LEAF_VOLUME, NO_CHAPTER, People, SPECIAL_VOLUME, Series,
+    SeriesMetadata, Volume,
 };
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
@@ -40,10 +40,10 @@ pub(crate) async fn sync(
         let volumes = kavita.volumes(series.id).await?;
         // Fetched once per series, and only when a chapter in it changed.
         let mut metadata: Option<Arc<SeriesMetadata>> = None;
+        let mixed = mixes_volumes_and_chapters(&volumes);
         let series = Arc::new(series);
         for mut volume in volumes {
             let chapters = std::mem::take(&mut volume.chapters);
-            let volume = Arc::new(volume);
             for chapter in chapters {
                 let Some(format) = format_of(&chapter) else {
                     debug!(
@@ -55,7 +55,8 @@ pub(crate) async fn sync(
                 report.files_seen += 1;
                 let remote_id = chapter.id.to_string();
                 seen.insert(remote_id.clone());
-                let version = version_of(&series, &chapter);
+                let naming = naming(&series.name, &volume, &chapter, mixed);
+                let version = version_of(&series, &chapter, &naming);
                 if recorded.get(&remote_id) == Some(&version) {
                     report.files_unchanged += 1;
                     continue;
@@ -82,7 +83,6 @@ pub(crate) async fn sync(
                 let kavita = kavita.clone();
                 let covers_dir = covers_dir.clone();
                 let series = series.clone();
-                let volume = volume.clone();
                 tasks.spawn(async move {
                     let _permit = permit;
                     let name = format!("Kavita chapter {}", chapter.id);
@@ -95,7 +95,7 @@ pub(crate) async fn sync(
                         Placed {
                             series,
                             metadata,
-                            volume,
+                            naming,
                             chapter,
                         },
                         format,
@@ -123,7 +123,7 @@ pub(crate) async fn sync(
 struct Placed {
     series: Arc<Series>,
     metadata: Arc<SeriesMetadata>,
-    volume: Arc<Volume>,
+    naming: Naming,
     chapter: Chapter,
 }
 
@@ -175,14 +175,13 @@ fn item_for(
     let Placed {
         series,
         metadata,
-        volume,
+        naming,
         chapter,
     } = placed;
     let series_title =
         text(&series.name, MAX_FIELD_CHARS).unwrap_or_else(|| format!("Series {}", series.id));
     let series_sort =
         text(&series.sort_name, MAX_FIELD_CHARS).unwrap_or_else(|| series_title.clone());
-    let (title, number_label, sort_number) = naming(&series_title, &volume, &chapter);
     let people = if chapter.people.is_empty() {
         &metadata.people
     } else {
@@ -210,49 +209,97 @@ fn item_for(
         series_sort_title: chek_formats::natural_key(&series_sort),
         series_title,
         series_reading_direction: None,
-        sort_title: chek_formats::natural_key(&title),
-        title,
+        sort_title: chek_formats::natural_key(&naming.title),
+        title: naming.title,
         format,
         size: chapter.files.iter().map(|f| f.bytes).sum(),
         pages,
         cover,
-        number_label,
-        sort_number,
+        number_label: naming.label,
+        sort_number: naming.sort,
         details,
     }
 }
 
-/// What to call a chapter. A chapter numbered 0 inside a real volume is the
-/// whole volume's file; the rest are chapters or specials.
-fn naming(
-    series_title: &str,
-    volume: &Volume,
-    chapter: &Chapter,
-) -> (String, Option<String>, Option<f64>) {
+/// What a chapter is called, its number as shown, and where it sorts in its
+/// series.
+#[derive(Debug, PartialEq)]
+struct Naming {
+    title: String,
+    label: Option<String>,
+    sort: Option<f64>,
+}
+
+/// Where chapters in no volume sort in a series that also has volumes: after
+/// every volume and before the specials.
+const LOOSE_LEAF_SORT: f64 = 50_000.0;
+
+/// Whether a volume is a real one, rather than one of those Kavita puts loose
+/// chapters and specials in.
+fn is_real(volume: &Volume) -> bool {
+    volume.min_number > LOOSE_LEAF_VOLUME && volume.min_number < SPECIAL_VOLUME
+}
+
+/// Whether a chapter is its whole volume's file. Kavita gives such a chapter
+/// the number of no chapter, -100000, and older versions gave it 0.
+fn is_whole(volume: &Volume, chapter: &Chapter) -> bool {
+    is_real(volume) && matches!(chapter.number.trim(), "0" | NO_CHAPTER)
+}
+
+/// Whether a series has chapters that their own numbers don't put in order,
+/// such as volumes followed by the chapters that came out after them.
+fn mixes_volumes_and_chapters(volumes: &[Volume]) -> bool {
+    let chapters = || {
+        volumes
+            .iter()
+            .filter(|v| v.min_number < SPECIAL_VOLUME)
+            .flat_map(|v| v.chapters.iter().map(move |c| (v, c)))
+    };
+    chapters().any(|(v, _)| is_real(v)) && chapters().any(|(v, c)| !is_whole(v, c))
+}
+
+/// What to call a chapter, and its place in its series. In a series that is
+/// `mixed`, the volumes come first, each with its chapters, then the chapters
+/// in no volume, as Kavita reads them.
+fn naming(series_name: &str, volume: &Volume, chapter: &Chapter, mixed: bool) -> Naming {
+    let series_title = || text(series_name, MAX_FIELD_CHARS);
     let own_title = text(&chapter.title_name, MAX_FIELD_CHARS);
-    let sort_order = (chapter.sort_order != 0.0).then_some(chapter.sort_order);
-    if chapter.is_special || volume.min_number >= SPECIAL_VOLUME {
+    let number = |value: &str| text(value, MAX_FIELD_CHARS).filter(|n| n != NO_CHAPTER);
+    let special = volume.min_number >= SPECIAL_VOLUME;
+    if chapter.is_special || special {
         let title = own_title
-            .or_else(|| text(&chapter.title, MAX_FIELD_CHARS))
-            .or_else(|| text(&chapter.range, MAX_FIELD_CHARS))
-            .unwrap_or_else(|| series_title.to_owned());
-        return (title, None, sort_order.map(|order| SPECIAL_VOLUME + order));
+            .or_else(|| number(&chapter.title))
+            .or_else(|| number(&chapter.range))
+            .or_else(series_title)
+            .unwrap_or_else(|| format!("Chapter {}", chapter.id));
+        return Naming {
+            title,
+            label: None,
+            sort: special.then_some(SPECIAL_VOLUME + chapter.sort_order),
+        };
     }
-    let whole_volume = chapter.number.trim() == "0" && volume.min_number > LOOSE_LEAF_VOLUME;
-    if whole_volume {
-        let number = text(&volume.name, MAX_FIELD_CHARS).filter(|n| n != "0");
-        let title = own_title.unwrap_or_else(|| match &number {
-            Some(number) => format!("Volume {number}"),
-            None => series_title.to_owned(),
-        });
-        return (title, number, Some(volume.min_number));
-    }
-    let number = text(&chapter.range, MAX_FIELD_CHARS);
-    let title = own_title.unwrap_or_else(|| match &number {
-        Some(number) => format!("Chapter {number}"),
-        None => series_title.to_owned(),
-    });
-    (title, number, sort_order.or(Some(chapter.min_number)))
+    let (kind, label, sort) = if is_whole(volume, chapter) {
+        let label = text(&volume.name, MAX_FIELD_CHARS).filter(|n| n != "0");
+        ("Volume", label, Some(volume.min_number))
+    } else {
+        let label = number(&chapter.range);
+        let order = if chapter.sort_order != 0.0 {
+            chapter.sort_order
+        } else {
+            chapter.min_number
+        };
+        let sort = match (mixed, is_real(volume)) {
+            (false, _) => order,
+            (true, true) => volume.min_number + order / SPECIAL_VOLUME,
+            (true, false) => LOOSE_LEAF_SORT + order,
+        };
+        ("Chapter", label.clone(), label.map(|_| sort))
+    };
+    let title = own_title
+        .or_else(|| label.as_ref().map(|label| format!("{kind} {label}")))
+        .or_else(series_title)
+        .unwrap_or_else(|| format!("{kind} {}", chapter.id));
+    Naming { title, label, sort }
 }
 
 fn contributors(people: &People) -> Vec<ContributorRecord> {
@@ -281,15 +328,17 @@ fn contributors(people: &People) -> Vec<ContributorRecord> {
 }
 
 /// Changes when the chapter, its files or its series' name change in
-/// Kavita, which is when Chek reads the chapter again.
-fn version_of(series: &Series, chapter: &Chapter) -> String {
+/// Kavita, or its place in the series does, which is when Chek reads the
+/// chapter again.
+fn version_of(series: &Series, chapter: &Chapter, naming: &Naming) -> String {
     format!(
-        "{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}",
         chapter.last_modified_utc,
         chapter.files.iter().map(|f| f.bytes).sum::<u64>(),
         chapter.pages,
         series.name,
         series.sort_name,
+        naming.sort.unwrap_or_default(),
     )
 }
 
@@ -345,32 +394,77 @@ mod tests {
         .expect("a volume")
     }
 
+    fn named(title: &str, label: Option<&str>, sort: Option<f64>) -> Naming {
+        Naming {
+            title: title.to_owned(),
+            label: label.map(str::to_owned),
+            sort,
+        }
+    }
+
     #[test]
     fn names_volumes_chapters_and_specials_as_kavita_shows_them() {
-        let whole = naming("Blue Flag", &volume("3", 3.0), &chapter("0", "0"));
-        assert_eq!(
-            whole,
-            ("Volume 3".to_owned(), Some("3".to_owned()), Some(3.0))
-        );
+        let none = chapter(NO_CHAPTER, NO_CHAPTER);
+        let whole = naming("Blue Flag", &volume("3", 3.0), &none, false);
+        assert_eq!(whole, named("Volume 3", Some("3"), Some(3.0)));
+        let older = naming("Blue Flag", &volume("3", 3.0), &chapter("0", "0"), false);
+        assert_eq!(older, whole);
 
-        let loose = naming(
-            "Blue Flag",
-            &volume("-100000", LOOSE_LEAF_VOLUME),
-            &chapter("12", "12"),
-        );
-        assert_eq!(
-            loose,
-            ("Chapter 12".to_owned(), Some("12".to_owned()), Some(12.0))
-        );
+        let loose_leaf = volume(NO_CHAPTER, LOOSE_LEAF_VOLUME);
+        let loose = naming("Blue Flag", &loose_leaf, &chapter("12", "12"), false);
+        assert_eq!(loose, named("Chapter 12", Some("12"), Some(12.0)));
 
-        let mut special = chapter("0", "Omake");
+        // A file Kavita found no number in.
+        let unnumbered = naming("Blue Flag", &loose_leaf, &none, false);
+        assert_eq!(unnumbered, named("Blue Flag", None, None));
+
+        let mut special = chapter(NO_CHAPTER, "Omake");
         special.is_special = true;
         special.title = "Omake".to_owned();
-        let special = naming("Blue Flag", &volume("100000", SPECIAL_VOLUME), &special);
-        assert_eq!(special, ("Omake".to_owned(), None, None));
+        let special = naming(
+            "Blue Flag",
+            &volume("100000", SPECIAL_VOLUME),
+            &special,
+            false,
+        );
+        assert_eq!(special, named("Omake", None, Some(SPECIAL_VOLUME)));
 
         // A book is one series with one unnumbered volume and chapter.
-        let book = naming("The Hobbit", &volume("0", 0.0), &chapter("0", "0"));
-        assert_eq!(book, ("The Hobbit".to_owned(), None, Some(0.0)));
+        let book = naming("The Hobbit", &volume("0", 0.0), &chapter("0", "0"), false);
+        assert_eq!(book, named("The Hobbit", None, Some(0.0)));
+    }
+
+    #[test]
+    fn volumes_come_before_the_chapters_after_them() {
+        let with = |mut volume: Volume, chapters: &[&str]| {
+            volume.chapters = chapters.iter().map(|n| chapter(n, n)).collect();
+            volume
+        };
+        let volumes = [
+            with(volume(NO_CHAPTER, LOOSE_LEAF_VOLUME), &["7", "8"]),
+            with(volume("1", 1.0), &["1", "2"]),
+            with(volume("2", 2.0), &["3"]),
+            with(volume("3", 3.0), &[NO_CHAPTER]),
+        ];
+        assert!(mixes_volumes_and_chapters(&volumes));
+        assert!(!mixes_volumes_and_chapters(&volumes[..1]));
+        assert!(!mixes_volumes_and_chapters(&volumes[3..]));
+        let mut placed: Vec<Naming> = volumes
+            .iter()
+            .flat_map(|v| v.chapters.iter().map(|c| naming("Hana", v, c, true)))
+            .collect();
+        placed.sort_by(|a, b| a.sort.partial_cmp(&b.sort).expect("a number"));
+        let titles: Vec<&str> = placed.iter().map(|n| n.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            [
+                "Chapter 1",
+                "Chapter 2",
+                "Chapter 3",
+                "Volume 3",
+                "Chapter 7",
+                "Chapter 8"
+            ]
+        );
     }
 }

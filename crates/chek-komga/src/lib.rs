@@ -73,6 +73,8 @@ pub enum KomgaError {
     Status(StatusCode),
     #[error("the answer isn't Komga's; check the address")]
     NotKomga,
+    #[error("Chek couldn't read Komga's answer: {0}; Chek may not know this version of Komga yet")]
+    Unreadable(serde_json::Error),
     #[error("Komga's answer is larger than {0} bytes")]
     TooLarge(usize),
     #[error("Komga listed more items than Chek reads from one server")]
@@ -422,7 +424,12 @@ impl Komga {
         let request = request.header(ACCEPT, "application/json");
         let response = self.send(request, action).await?;
         let body = read_capped(response, MAX_JSON_BYTES).await?;
-        serde_json::from_slice(&body).map_err(|_| KomgaError::NotKomga)
+        serde_json::from_slice(&body).map_err(|e| match e.classify() {
+            // JSON without what Chek needs is a real answer, and a web page
+            // or the like is another address's.
+            serde_json::error::Category::Data => KomgaError::Unreadable(e),
+            _ => KomgaError::NotKomga,
+        })
     }
 }
 

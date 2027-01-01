@@ -175,7 +175,9 @@ number or a method a route doesn't take.
 - A sync lists Kavita's series, then each series' volumes and chapters, and
   records one publication per chapter: a file that is a whole volume is
   called "Volume 1", a loose chapter "Chapter 12", and a special by its
-  name, unless the file's own metadata gives a title. A chapter carries its
+  name, unless the file's own metadata gives a title. In a series with both,
+  volumes come first, each with its chapters, then the loose chapters, then
+  the specials, which is the order Kavita reads them in. A chapter carries its
   summary, release date, language and credits, falling back to the series'
   metadata, and its series' publisher. Every chapter gets a cover made from
   Kavita's cover image. A chapter is read again only when it, its files or
