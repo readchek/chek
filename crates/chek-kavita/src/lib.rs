@@ -17,7 +17,7 @@ pub use reqwest::{Client, Response};
 use reqwest::header::{ACCEPT, CONTENT_TYPE, RANGE};
 use reqwest::{Method, RequestBuilder, StatusCode, Url};
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::json;
 
 /// Series are listed this many at a time.
@@ -63,10 +63,24 @@ pub enum KavitaError {
     Status(StatusCode),
     #[error("the answer isn't Kavita's; check the address")]
     NotKavita,
+    #[error(
+        "Chek couldn't read Kavita's answer: {0}; Chek may not know this version of Kavita yet"
+    )]
+    Unreadable(serde_json::Error),
     #[error("Kavita's answer is larger than {0} bytes")]
     TooLarge(usize),
     #[error("Kavita listed more series than Chek reads from one server")]
     TooManyItems,
+}
+
+/// Reads a field Kavita sends as `null` when it has nothing for it, such as
+/// the summary of a chapter whose file carries no metadata, as its default.
+fn or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
 }
 
 /// What Kavita found a series, chapter or file to be, from its `MangaFormat`.
@@ -99,7 +113,7 @@ impl From<u8> for Format {
 #[serde(rename_all = "camelCase")]
 pub struct Library {
     pub id: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub name: String,
 }
 
@@ -108,12 +122,12 @@ pub struct Library {
 #[serde(rename_all = "camelCase")]
 pub struct Series {
     pub id: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub sort_name: String,
     pub library_id: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub format: Format,
 }
 
@@ -121,31 +135,31 @@ pub struct Series {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SeriesMetadata {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub summary: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub language: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub release_year: i32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub publishers: Vec<Person>,
     #[serde(flatten)]
     pub people: People,
 }
 
 /// A Kavita volume and its chapters. A file that is a whole volume is a
-/// chapter numbered `0` inside it; loose chapters sit in a volume numbered
+/// chapter numbered [`NO_CHAPTER`] inside it; loose chapters sit in a volume numbered
 /// [`LOOSE_LEAF_VOLUME`], and specials in one numbered [`SPECIAL_VOLUME`].
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Volume {
     pub id: i64,
     /// The volume's number as text, such as `1` or `1-2`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub min_number: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub chapters: Vec<Chapter>,
 }
 
@@ -153,6 +167,9 @@ pub struct Volume {
 pub const LOOSE_LEAF_VOLUME: f64 = -100_000.0;
 /// The number of the volume Kavita puts specials in.
 pub const SPECIAL_VOLUME: f64 = 100_000.0;
+/// The number, as text, of a chapter that has none: a file that is a whole
+/// volume, or one Kavita found no number in.
+pub const NO_CHAPTER: &str = "-100000";
 
 /// A Kavita chapter: one file, or a folder of images, that Chek serves as
 /// one publication.
@@ -161,36 +178,36 @@ pub const SPECIAL_VOLUME: f64 = 100_000.0;
 pub struct Chapter {
     pub id: i64,
     /// The chapter's number or range as text, such as `12` or `12-13`.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub range: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub number: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub min_number: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub sort_order: f64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub pages: u32,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub is_special: bool,
     /// The file's name, for specials.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub title: String,
     /// The title from the file's own metadata.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub title_name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub summary: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub language: String,
     /// A date-time; Kavita sends year 1 when there is none.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub release_date: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub last_modified_utc: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub format: Format,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub files: Vec<MangaFile>,
     #[serde(flatten)]
     pub people: People,
@@ -199,11 +216,11 @@ pub struct Chapter {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MangaFile {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub file_path: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub bytes: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub format: Format,
 }
 
@@ -211,21 +228,21 @@ pub struct MangaFile {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct People {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub writers: Vec<Person>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub pencillers: Vec<Person>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub inkers: Vec<Person>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub colorists: Vec<Person>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub letterers: Vec<Person>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub cover_artists: Vec<Person>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub editors: Vec<Person>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub translators: Vec<Person>,
 }
 
@@ -248,7 +265,7 @@ impl People {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Person {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub name: String,
 }
 
@@ -259,7 +276,7 @@ pub struct ChapterInfo {
     pub volume_id: i64,
     pub series_id: i64,
     pub library_id: i64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "or_default")]
     pub pages: u32,
 }
 
@@ -382,7 +399,8 @@ impl Kavita {
     pub async fn cover(&self, chapter_id: i64) -> Result<Vec<u8>, KavitaError> {
         let request = self
             .request(Method::GET, &["api", "Image", "chapter-cover"])?
-            .query(&[("chapterId", chapter_id)]);
+            .query(&[("chapterId", chapter_id)])
+            .query(&[self.image_key()]);
         let response = self.send(request, "read covers").await?;
         read_capped(response, MAX_IMAGE_BYTES).await
     }
@@ -392,6 +410,7 @@ impl Kavita {
         let request = self
             .request(Method::GET, &["api", "Reader", "image"])?
             .query(&[("chapterId", chapter_id), ("page", i64::from(index))])
+            .query(&[self.image_key()])
             .header(ACCEPT, "image/*");
         let response = self.send(request, "read pages").await?;
         let media_type = response
@@ -483,6 +502,12 @@ impl Kavita {
         Ok(signed.token)
     }
 
+    /// Kavita's image addresses want the key beside the session token, since
+    /// its own pages put them where no header can be sent.
+    fn image_key(&self) -> (&'static str, &str) {
+        ("apiKey", &self.api_key)
+    }
+
     fn token_key(&self) -> String {
         format!("{}\n{}", self.base, self.api_key)
     }
@@ -544,7 +569,12 @@ impl Kavita {
         let request = request.header(ACCEPT, "application/json");
         let response = self.send(request, action).await?;
         let body = read_capped(response, MAX_JSON_BYTES).await?;
-        serde_json::from_slice(&body).map_err(|_| KavitaError::NotKavita)
+        serde_json::from_slice(&body).map_err(|e| match e.classify() {
+            // JSON without what Chek needs is a real answer, and a web page
+            // or the like is another address's.
+            serde_json::error::Category::Data => KavitaError::Unreadable(e),
+            _ => KavitaError::NotKavita,
+        })
     }
 }
 
