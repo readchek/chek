@@ -97,6 +97,7 @@ pub fn cors(origins: &[String]) -> CorsLayer {
             Method::PATCH,
             Method::DELETE,
         ])
-        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
+        // Range lets the web app open a book while the rest of it downloads.
+        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::RANGE])
         .max_age(Duration::from_secs(600))
 }

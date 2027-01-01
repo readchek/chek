@@ -281,7 +281,8 @@ number or a method a route doesn't take.
   person's server from the browser. `CHEK_WEB_ORIGINS` lists the origins
   allowed to (`https://app.chek.page` by default), and only those get CORS
   headers. Requests carry a bearer token and never cookies, so another site
-  can't act for someone by sending them a link.
+  can't act for someone by sending them a link. They may carry `Range`, which
+  the app uses to open a book while the rest of its file downloads.
 - An app opens the web app signed in: it asks `POST /api/v1/me/web-link` for
   a code, puts it in the link, and the web app trades it at
   `POST /api/v1/auth/web-link` for a session of its own. Codes work once for
