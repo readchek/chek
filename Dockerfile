@@ -84,7 +84,7 @@ FROM debian:trixie-slim AS runtime
 # libarchive and liblzma read RAR and 7-Zip comics. CA certificates let Chek reach
 # Komga servers and extension repositories over HTTPS.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends libvips42t64 libpoppler-glib8t64 libcairo2 \
+    && apt-get install -y --no-install-recommends libpoppler-glib8t64 libcairo2 \
         libarchive13t64 liblzma5 ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 RUN useradd --system --uid 10001 --home-dir /data chek \
