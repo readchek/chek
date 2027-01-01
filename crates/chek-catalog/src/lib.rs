@@ -56,6 +56,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0022_extension_comments.sql"),
     include_str!("../migrations/0023_public_extension_catalog.sql"),
     include_str!("../migrations/0024_list_order.sql"),
+    include_str!("../migrations/0025_scan_failures.sql"),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -115,8 +116,22 @@ pub struct Library {
     pub scan_status: ScanStatus,
     pub scan_error: Option<String>,
     pub scanned_at: Option<String>,
+    /// How many files or source items the last scan couldn't read.
+    pub scan_failures: u64,
     pub created_at: String,
 }
+
+/// A file or source item a scan couldn't read.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScanFailure {
+    /// The file's path relative to the library folder, or a source item's
+    /// name.
+    pub path: String,
+    pub reason: String,
+}
+
+/// Reasons longer than this are cut; they are for reading, not for parsing.
+const MAX_FAILURE_REASON_CHARS: usize = 500;
 
 /// A publication as listed in a library.
 #[derive(Debug, Clone)]
@@ -367,6 +382,72 @@ impl Catalog {
             params![library_id, status.as_str(), error],
         )?;
         Ok(())
+    }
+
+    /// Replaces the list of what a library's last scan couldn't read.
+    pub fn set_scan_failures(&self, library_id: i64, failures: &[ScanFailure]) -> Result<()> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "DELETE FROM scan_failure WHERE library_id = ?1",
+            [library_id],
+        )?;
+        for failure in failures {
+            put_scan_failure(&tx, library_id, failure)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Notes one file that couldn't be read outside a scan, such as an
+    /// upload, or with `None`, that it now reads.
+    pub fn set_scan_failure(
+        &self,
+        library_id: i64,
+        path: &str,
+        reason: Option<&str>,
+    ) -> Result<()> {
+        let conn = self.conn();
+        match reason {
+            Some(reason) => put_scan_failure(
+                &conn,
+                library_id,
+                &ScanFailure {
+                    path: path.to_owned(),
+                    reason: reason.to_owned(),
+                },
+            )?,
+            None => {
+                conn.execute(
+                    "DELETE FROM scan_failure WHERE library_id = ?1 AND path = ?2",
+                    params![library_id, path],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    /// What a library's last scan couldn't read, by path, starting after
+    /// `after`.
+    pub fn scan_failures(
+        &self,
+        library_id: i64,
+        after: Option<&str>,
+        limit: u32,
+    ) -> Result<Vec<ScanFailure>> {
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT path, reason FROM scan_failure
+             WHERE library_id = ?1 AND (?2 IS NULL OR path > ?2)
+             ORDER BY path LIMIT ?3",
+        )?;
+        let rows = stmt.query_map(params![library_id, after, limit], |row| {
+            Ok(ScanFailure {
+                path: row.get(0)?,
+                reason: row.get(1)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Libraries left in `scanning` by a server that stopped mid-scan.
@@ -869,7 +950,21 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     Ok(())
 }
 
-const LIBRARY_SELECT: &str = "SELECT id, name, kind, root_path, scan_status, scan_error, scanned_at, created_at, source_config FROM library";
+const LIBRARY_SELECT: &str = "SELECT id, name, kind, root_path, scan_status, scan_error, scanned_at, created_at, source_config, (SELECT COUNT(*) FROM scan_failure f WHERE f.library_id = library.id) FROM library";
+
+fn put_scan_failure(conn: &Connection, library_id: i64, failure: &ScanFailure) -> Result<()> {
+    let reason: String = failure
+        .reason
+        .chars()
+        .take(MAX_FAILURE_REASON_CHARS)
+        .collect();
+    conn.execute(
+        "INSERT INTO scan_failure (library_id, path, reason) VALUES (?1, ?2, ?3)
+         ON CONFLICT (library_id, path) DO UPDATE SET reason = excluded.reason",
+        params![library_id, failure.path, reason],
+    )?;
+    Ok(())
+}
 
 fn library_by_id(conn: &Connection, id: i64) -> Result<Option<Library>> {
     Ok(conn
@@ -901,6 +996,7 @@ fn library_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Library> {
         scanned_at: row.get(6)?,
         created_at: row.get(7)?,
         source_config: row.get(8)?,
+        scan_failures: row.get::<_, i64>(9)? as u64,
     })
 }
 
