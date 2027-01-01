@@ -10,8 +10,8 @@ export interface SavedSession {
 }
 
 /** Where the session lives. Only its owner can read it, like gh's and Codex's credentials. */
-export function sessionPath(env: Record<string, string | undefined> = process.env): string {
-	const base = env.XDG_CONFIG_HOME ?? join(homedir(), ".config");
+export function sessionPath(): string {
+	const base = process.env.XDG_CONFIG_HOME ?? join(homedir(), ".config");
 	return join(base, "chek", "session.json");
 }
 

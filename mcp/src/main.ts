@@ -43,10 +43,6 @@ Environment (optional; they override the saved session):
   CHEK_MCP_TAGS         Offer only these groups, such as Catalog,Reading,Extensions
 `;
 
-function readStdin(): string {
-	return readFileSync(0, "utf8");
-}
-
 async function serve(): Promise<void> {
 	const client = new ChekClient();
 	const server = new Server(
@@ -137,7 +133,7 @@ async function main(argv: string[]): Promise<number> {
 				console.error(usage);
 				return 2;
 			}
-			const input = json === "-" ? readStdin() : (json ?? "{}");
+			const input = json === "-" ? readFileSync(0, "utf8") : (json ?? "{}");
 			let args: unknown;
 			try {
 				args = JSON.parse(input);

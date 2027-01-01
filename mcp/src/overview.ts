@@ -28,7 +28,7 @@ function brief(publication: Publication): Record<string, unknown> {
 export async function overview(client: ChekClient): Promise<Record<string, unknown>> {
 	const read = async <T>(path: string, shape: (value: T) => unknown): Promise<unknown> => {
 		try {
-			return shape(JSON.parse(new TextDecoder().decode((await client.fetch(path)).bytes)) as T);
+			return shape(await client.json<T>(path));
 		} catch (error) {
 			// Nothing else will work either, so say so once instead of in every part.
 			if (error instanceof ToolFailure && ["not_signed_in", "unauthorized", "unreachable"].includes(error.detail.code)) {

@@ -1,10 +1,9 @@
-import { mkdir, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { zipSync } from "fflate";
 import { PDFDocument } from "pdf-lib";
 import { type ChekClient, safeName } from "./client.ts";
 import { invalid, ToolFailure } from "./errors.ts";
+import { downloadsFolder, save } from "./files.ts";
 import { extensionFor, sniffImage, toJpeg } from "./images.ts";
 
 export interface ExportRequest {
@@ -35,15 +34,6 @@ const fileExtensions: Record<string, string> = {
 	"application/vnd.comicbook+zip": "cbz",
 };
 
-function downloadsFolder(): string {
-	return process.env.CHEK_DOWNLOADS ?? join(homedir(), "Downloads");
-}
-
-async function write(path: string, bytes: Uint8Array): Promise<void> {
-	await mkdir(dirname(path), { recursive: true });
-	await writeFile(path, bytes);
-}
-
 /** Runs `task` over `items` with at most `limit` running at once, keeping order. */
 async function mapLimited<T, R>(items: T[], limit: number, task: (item: T) => Promise<R>): Promise<R[]> {
 	const results = new Array<R>(items.length);
@@ -58,10 +48,6 @@ async function mapLimited<T, R>(items: T[], limit: number, task: (item: T) => Pr
 	return results;
 }
 
-/**
- * Saves a whole chapter or publication as one file. Pages become a PDF or CBZ;
- * a chapter that is already a file, such as an EPUB, is saved as it is.
- */
 /** The most pages one export holds, as on the server's own exportChapter. */
 const maxPages = 2000;
 
@@ -97,6 +83,10 @@ function checkRequest(request: ExportRequest): void {
 	}
 }
 
+/**
+ * Saves a whole chapter or publication as one file. Pages become a PDF or CBZ;
+ * a chapter that is already a file, such as an EPUB, is saved as it is.
+ */
 export async function exportChapter(client: ChekClient, request: ExportRequest): Promise<ExportResult> {
 	checkRequest(request);
 	const format = request.format ?? "pdf";
@@ -104,11 +94,9 @@ export async function exportChapter(client: ChekClient, request: ExportRequest):
 	let title = request.title;
 	if (!title && publicationId) {
 		// Name the file after the book, such as "Pepper & Carrot - Episode 2".
-		const publication = JSON.parse(
-			new TextDecoder().decode(
-				(await client.fetch(`api/v1/publications/${encodeURIComponent(publicationId)}`)).bytes,
-			),
-		) as { title: string; series: { title: string } | null };
+		const publication = await client.json<{ title: string; series: { title: string } | null }>(
+			`api/v1/publications/${encodeURIComponent(publicationId)}`,
+		);
 		const series = publication.series?.title;
 		title = series && !publication.title.startsWith(series) ? `${series} - ${publication.title}` : publication.title;
 	}
@@ -119,22 +107,14 @@ export async function exportChapter(client: ChekClient, request: ExportRequest):
 	let fileUrl: string | undefined;
 	if (publicationId) {
 		const id = encodeURIComponent(publicationId);
-		const pages = JSON.parse(
-			new TextDecoder().decode((await client.fetch(`api/v1/publications/${id}/pages`)).bytes),
-		) as { items: { index: number }[] };
+		const pages = await client.json<{ items: { index: number }[] }>(`api/v1/publications/${id}/pages`);
 		pageUrls = pages.items.map((page) => `api/v1/publications/${id}/pages/${page.index}`);
 		if (pageUrls.length === 0) fileUrl = `api/v1/publications/${id}/file`;
 	} else if (request.extensionId && request.chapterId) {
 		const id = encodeURIComponent(request.extensionId);
-		const content = JSON.parse(
-			new TextDecoder().decode(
-				(
-					await client.fetch(
-						`api/v1/me/extensions/${id}/content?chapterId=${encodeURIComponent(String(request.chapterId))}`,
-					)
-				).bytes,
-			),
-		) as { pages: { index: number; url: string }[] | null; file: { url: string } | null };
+		const content = await client.json<{ pages: { index: number; url: string }[] | null; file: { url: string } | null }>(
+			`api/v1/me/extensions/${id}/content?chapterId=${encodeURIComponent(String(request.chapterId))}`,
+		);
 		pageUrls = (content.pages ?? []).toSorted((a, b) => a.index - b.index).map((page) => page.url);
 		fileUrl = content.file?.url;
 	} else {
@@ -147,7 +127,7 @@ export async function exportChapter(client: ChekClient, request: ExportRequest):
 		const file = await client.fetch(fileUrl);
 		const extension = fileExtensions[file.mediaType] ?? file.fileName?.split(".").pop() ?? "bin";
 		const path = request.outputPath ?? join(downloadsFolder(), file.fileName ?? `${baseName}.${extension}`);
-		await write(path, file.bytes);
+		await save(path, file.bytes);
 		return {
 			path,
 			format: extension,
@@ -171,7 +151,7 @@ export async function exportChapter(client: ChekClient, request: ExportRequest):
 		});
 		const zip = zipSync(entries);
 		const path = target("cbz");
-		await write(path, zip);
+		await save(path, zip);
 		return { path, format: "cbz", pages: pages.length, bytes: zip.length };
 	}
 
@@ -200,7 +180,7 @@ export async function exportChapter(client: ChekClient, request: ExportRequest):
 	}
 	const bytes = await pdf.save();
 	const path = target("pdf");
-	await write(path, bytes);
+	await save(path, bytes);
 	return {
 		path,
 		format: "pdf",
