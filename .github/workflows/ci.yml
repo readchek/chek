@@ -38,7 +38,6 @@ jobs:
       e2e: ${{ steps.changes.outputs.e2e }}
       mcp: ${{ steps.changes.outputs.mcp }}
       extensions: ${{ steps.changes.outputs.extensions }}
-      opt-level: ${{ steps.changes.outputs.opt-level }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -133,6 +132,10 @@ jobs:
       DOCKER_BUILD_SUMMARY: false
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 2
+      # What this change starts from, which main has already built.
+      - run: git worktree add ../base HEAD^1
       - uses: docker/setup-buildx-action@v4
         with:
           # The machine is thrown away, so removing the builder is time lost.
@@ -144,7 +147,7 @@ jobs:
         with:
           context: .
           target: browser
-          build-args: OPT_LEVEL=${{ needs.changes.outputs.opt-level }}
+          build-contexts: base=../base
           load: true
           tags: chek-ci:browser
           cache-from: type=gha,scope=amd64-browser
@@ -153,7 +156,7 @@ jobs:
         with:
           context: .
           target: default
-          build-args: OPT_LEVEL=${{ needs.changes.outputs.opt-level }}
+          build-contexts: base=../base
           load: true
           tags: chek-ci:default
       - name: Start the image

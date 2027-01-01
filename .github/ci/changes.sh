@@ -61,14 +61,6 @@ if [[ $# -eq 0 && $GITHUB_EVENT_NAME == pull_request ]] \
 	need images
 fi
 
-# Main's cache has the dependencies already built, unless they're what changed.
-# Building those optimized takes five minutes, so a pull request that changes
-# them builds them unoptimized. The merge queue builds what gets published.
-if [[ -n $files ]] && grep -E '^(Cargo\.(toml|lock)|crates/[^/]+/Cargo\.toml)$' <<< "$files" > /dev/null; then
-	echo opt-level=0
-else
-	echo opt-level=3
-fi
 for job in "${jobs[@]}"; do
 	echo "$job=$([[ -n ${needed[$job]:-} ]] && echo true || echo false)"
 done
