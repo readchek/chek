@@ -45,12 +45,7 @@ pub struct RemoteChapter {
 impl Catalog {
     /// The source's ids of the series a library follows.
     pub fn remote_series_ids(&self, library_id: i64) -> Result<Vec<String>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT remote_id FROM series WHERE library_id = ?1 AND remote_id IS NOT NULL ORDER BY id",
-        )?;
-        let rows = stmt.query_map([library_id], |row| row.get(0))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        self.rows("SELECT remote_id FROM series WHERE library_id = ?1 AND remote_id IS NOT NULL ORDER BY id", [library_id], |row| row.get(0))
     }
 
     /// Records a followed series and its chapters, returning the series id.
@@ -174,14 +169,13 @@ impl Catalog {
     /// A chapter's stored pages in reading order, as the image requests the
     /// extension returned, in the server's JSON. Empty until it's read.
     pub fn remote_pages(&self, publication_id: i64) -> Result<Vec<String>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(
+        self.rows(
             "SELECT pg.remote_key FROM page pg JOIN content c ON c.id = pg.content_id
              WHERE c.publication_id = ?1 AND c.kind = 'remote' AND pg.remote_key IS NOT NULL
              ORDER BY pg.page_index",
-        )?;
-        let rows = stmt.query_map([publication_id], |row| row.get(0))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+            [publication_id],
+            |row| row.get(0),
+        )
     }
 
     /// Replaces a chapter's stored pages.

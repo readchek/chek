@@ -10,7 +10,6 @@
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
 
 pub use reqwest::header::HeaderValue;
 pub use reqwest::{Client, Response};
@@ -27,9 +26,6 @@ const PAGE_SIZE: u32 = 200;
 const MAX_LIST_PAGES: u32 = 10_000;
 const MAX_JSON_BYTES: usize = 64 * 1024 * 1024;
 const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
-/// How long a response may go quiet. Files stream for as long as they take.
-const READ_TIMEOUT: Duration = Duration::from_secs(60);
 /// What Chek calls itself when it signs in, shown in Kavita's logs.
 const PLUGIN_NAME: &str = "Chek";
 
@@ -71,16 +67,6 @@ pub enum KavitaError {
     TooLarge(usize),
     #[error("Kavita listed more series than Chek reads from one server")]
     TooManyItems,
-}
-
-/// A shared HTTP client for talking to Kavita servers.
-pub fn http_client() -> reqwest::Result<Client> {
-    Client::builder()
-        .user_agent(concat!("Chek/", env!("CARGO_PKG_VERSION")))
-        .connect_timeout(CONNECT_TIMEOUT)
-        .read_timeout(READ_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
 }
 
 /// What Kavita found a series, chapter or file to be, from its `MangaFormat`.
