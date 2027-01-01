@@ -15,7 +15,9 @@ need() { for job in "$@"; do needed[$job]=1; done; }
 
 if [[ $# -gt 0 ]]; then
 	files=$(printf '%s\n' "$@")
-elif [[ ${GITHUB_EVENT_NAME:?} == pull_request ]]; then
+elif [[ ${GITHUB_EVENT_NAME:?} == pull_request && ${GITHUB_BASE_REF:?} == main ]]; then
+	# A pull request into another branch runs everything: pointing it at main
+	# later starts no new run, and what it was built on would go unchecked.
 	# Without rename detection, a moved file counts at both of its paths.
 	files=$(git diff --name-only --no-renames HEAD^1 HEAD)
 else

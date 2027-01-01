@@ -2,12 +2,14 @@
 """The last job of CI: one answer for the whole run.
 
 Fails unless every job it needs succeeded. A job may only be skipped when the
-"changes" job said it isn't needed, and never in the merge queue. It also fails
-when ci.yml has a job that this one doesn't wait for.
+"changes" job said it isn't needed, and never in the merge queue. A job in
+ci.yml that "All checks" doesn't need fails it too, since nothing would notice
+it failing.
 
 It also prints what failed, from the failed jobs' own logs, so nobody has to
 open them, and compares each job's run time with .github/ci-budgets.json: over
-budget is a warning, twice the budget fails.
+budget is a warning, and twice the budget or no budget fails. When the run is
+a second try, it says which jobs failed before.
 
 Reads NEEDS (toJSON(needs)), and GitHub's own GITHUB_* variables with
 GH_TOKEN, which needs `actions: read`.
@@ -21,6 +23,7 @@ import sys
 import time
 import urllib.request
 from datetime import datetime
+from http.client import HTTPException
 
 LOG_LINES = 40
 # The last thing a step printed, for a tool whose errors aren't known here.
@@ -28,7 +31,7 @@ LAST_LINES = 12
 # Lines that say what went wrong, from the tools these jobs run.
 TELLING = re.compile(
     r"##\[error\]|\berror(\[\w+\])?:|^\(fail\)|✘|✗|✖|^not ok|FAILED|FAILURE:|panicked at|"
-    r"Expected:|Received:|^e: |^\* What went wrong|warning: unused|Diff in |"
+    r"Expected:|Received:|^\+ |^e: |^\* What went wrong|warning: unused|Diff in |"
     r"is out of date|Format issues|timed out",
 )
 ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
@@ -54,9 +57,9 @@ def verdict(needs, event):
 
 
 def unwatched(workflow, needs):
-    """The jobs in ci.yml whose failure this one wouldn't notice."""
-    jobs = re.findall(r"^  ([\w-]+):\s*$", workflow.split("\njobs:\n", 1)[1], re.MULTILINE)
-    return [f"{job} isn't in all-checks' needs, so its failure wouldn't count" for job in jobs if job not in needs and job != "all-checks"]
+    """The jobs in the workflow that "All checks" doesn't wait for."""
+    jobs = re.findall(r"^  ([^\s#][^:]*):", workflow.split("\njobs:", 1)[1], re.MULTILINE)
+    return [f"{job} isn't in all-checks' needs" for job in jobs if job != "all-checks" and job not in needs]
 
 
 def over_budget(jobs, budgets):
@@ -67,7 +70,8 @@ def over_budget(jobs, budgets):
             continue
         budget = budgets.get(re.sub(r" \(\d+/\d+\)$", "", job["name"]))
         if budget is None:
-            warnings.append(f"{job['name']} has no budget in .github/ci-budgets.json")
+            if job["name"] != "All checks":
+                failures.append(f"{job['name']} has no budget in .github/ci-budgets.json")
             continue
         began, ended = (datetime.fromisoformat(job[at].replace("Z", "+00:00")) for at in ("started_at", "completed_at"))
         took = (ended - began).total_seconds()
@@ -87,7 +91,8 @@ def telling(log):
     end = next((at for at, line in enumerate(lines) if "##[error]Process completed" in line), len(lines))
     found = [at for at in range(end) if TELLING.search(lines[at])]
     last = range(max(0, end - LAST_LINES), end)
-    return [lines[at] for at in sorted({*found[-LOG_LINES:], *last})]
+    # Some tools list every failure again at the end.
+    return list(dict.fromkeys(lines[at] for at in sorted({*found[-LOG_LINES:], *last})))
 
 
 class NoAuthRedirect(urllib.request.HTTPRedirectHandler):
@@ -120,12 +125,15 @@ def main():
     problems = verdict(needs, os.environ["GITHUB_EVENT_NAME"])
     with open(".github/workflows/ci.yml") as file:
         problems += unwatched(file.read(), needs)
+    with open(".github/ci-budgets.json") as file:
+        budgets = json.load(file)
     # Logs and timings only explain the answer, so GitHub failing to hand
     # them over is said but doesn't change it.
-    said = []
+    said, warnings = [], []
     try:
-        run = f"runs/{os.environ['GITHUB_RUN_ID']}/attempts/{os.environ['GITHUB_RUN_ATTEMPT']}"
-        jobs = json.loads(get(f"{run}/jobs?per_page=100"))["jobs"]
+        run = f"runs/{os.environ['GITHUB_RUN_ID']}/attempts"
+        this = int(os.environ["GITHUB_RUN_ATTEMPT"])
+        jobs = json.loads(get(f"{run}/{this}/jobs?per_page=100"))["jobs"]
         jobs = [job for job in jobs if job["status"] == "completed"]
         for job in jobs:
             if job["conclusion"] not in ("failure", "timed_out"):
@@ -133,13 +141,16 @@ def main():
             step = next((s["name"] for s in job["steps"] if s["conclusion"] == "failure"), "no step")
             said.append(f"--- {job['name']}, at \"{step}\" {job['html_url']}")
             said += telling(get(f"jobs/{job['id']}/logs"))
-        with open(".github/ci-budgets.json") as file:
-            warnings, failures = over_budget(jobs, json.load(file))
+        warnings, failures = over_budget(jobs, budgets)
         problems += failures
-        for warning in warnings:
-            print(f"::warning::{warning}")
-    except (OSError, KeyError, ValueError) as error:
-        print(f"::warning::Couldn't read this run's logs and timings: {error}")
+        for attempt in range(1, this):
+            for job in json.loads(get(f"{run}/{attempt}/jobs?per_page=100"))["jobs"]:
+                if job["conclusion"] in ("failure", "timed_out") and job["name"] != "All checks":
+                    warnings.append(f"{job['name']} failed on try {attempt} of {this}: {job['html_url']}")
+    except (OSError, HTTPException) as error:
+        warnings.append(f"Couldn't read this run's logs and timings: {error}")
+    for warning in warnings:
+        print(f"::warning::{warning}")
     # A log can hold anything, so nothing in it may act as a command.
     resume = secrets.token_hex(16)
     print(f"::stop-commands::{resume}")
@@ -149,6 +160,7 @@ def main():
         print(f"::error::{problem}")
     with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
         summary.write("\n".join(f"- {problem}" for problem in problems) or "Every check passed.")
+        summary.write("".join(f"\n- Warning: {warning}" for warning in warnings))
         if said:
             summary.write("\n\n```text\n" + "\n".join(said).replace("```", "'''") + "\n```\n")
     return 1 if problems else 0
