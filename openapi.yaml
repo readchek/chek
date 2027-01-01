@@ -4854,7 +4854,7 @@ components:
         progressUserId:
           type: integer
           format: int64
-          description: The Chek user whose reading progress is written back to the Komga or Kavita account. Absent when none is.
+          description: The Chek user whose reading progress is shared with the Komga or Kavita account. Absent when none is.
     NewKomgaSource:
       type: object
       additionalProperties: false
@@ -4886,9 +4886,10 @@ components:
           default: true
           description: |
             Writes your reading progress in this library back to the Komga
-            account, so Komga's own apps stay in step. Only the admin who
-            adds the library is written back, since every reader shares the
-            one Komga account.
+            account, so Komga's own apps stay in step. Each sync also takes
+            the account's place in books you have only read in Komga. Only
+            the admin who adds the library shares their progress, since every
+            reader shares the one Komga account.
     NewKavitaSource:
       type: object
       additionalProperties: false
@@ -4919,7 +4920,9 @@ components:
             account, so Kavita's own readers stay in step. Comics and PDFs
             are written as a page; a book is written only when finished,
             since Kavita keeps a book's place in a form a locator can't name.
-            Only the admin who adds the library is written back, since every
+            Each sync also takes the account's place in comics and PDFs you
+            have only read in Kavita, and the books it has finished. Only the
+            admin who adds the library shares their progress, since every
             reader shares the one Kavita account.
     Series:
       type: object

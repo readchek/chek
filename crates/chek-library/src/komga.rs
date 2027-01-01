@@ -5,9 +5,12 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
-use chek_catalog::{Catalog, ContributorRecord, PageRecord, PublicationDetails, RemoteItem};
+use chek_catalog::{
+    Catalog, ContributorRecord, PageRecord, PublicationDetails, RemoteItem, SourcePlace,
+};
 use chek_formats::{MAX_FIELD_CHARS, MAX_SUMMARY_CHARS, Role};
-use chek_komga::{Book, Komga, Series};
+use chek_komga::{Book, Komga, ReadProgress, Series};
+use serde_json::{Value, json};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use tracing::debug;
@@ -15,10 +18,15 @@ use tracing::debug;
 use crate::remote::{self, ItemError, MAX_CONTRIBUTORS, is_date, tally, text};
 use crate::{ScanError, ScanOptions, ScanReport, SourceError};
 
+/// The device a place taken from Komga is saved as.
+const SOURCE: &str = "Komga";
+const MAX_HREF_BYTES: usize = 4096;
+
 pub(crate) async fn sync(
     catalog: Arc<Catalog>,
     library_id: i64,
     komga: Komga,
+    reader: Option<i64>,
     options: ScanOptions,
 ) -> Result<ScanReport, ScanError> {
     let series: HashMap<String, Series> = komga
@@ -37,6 +45,7 @@ pub(crate) async fn sync(
     let mut seen = HashSet::with_capacity(books.len());
     let permits = Arc::new(Semaphore::new(options.workers.max(1)));
     let covers_dir = Arc::new(options.covers_dir);
+    let mut read = Vec::new();
     let mut tasks = JoinSet::new();
     for book in books {
         let Some(format) = format_of(&book.media.media_type) else {
@@ -45,6 +54,14 @@ pub(crate) async fn sync(
         };
         report.files_seen += 1;
         seen.insert(book.id.clone());
+        if let Some(progress) = &book.read_progress {
+            read.push((
+                book.id.clone(),
+                format,
+                book.media.pages_count,
+                progress.clone(),
+            ));
+        }
         let series = series.get(&book.series_id);
         let version = version_of(&book, series);
         if recorded.get(&book.id) == Some(&version) {
@@ -85,9 +102,80 @@ pub(crate) async fn sync(
         tally(&mut report, done?)?;
     }
 
-    tokio::task::spawn_blocking(move || catalog.set_remote_availability(library_id, &seen))
-        .await??;
+    {
+        let catalog = catalog.clone();
+        tokio::task::spawn_blocking(move || catalog.set_remote_availability(library_id, &seen))
+            .await??;
+    }
+    if let Some(reader) = reader {
+        take_places(&catalog, library_id, reader, &komga, read).await?;
+    }
     Ok(report)
+}
+
+/// Saves where the Komga account is in the books `reader` has read only
+/// there, so a book begun or finished in Komga isn't unread in Chek.
+async fn take_places(
+    catalog: &Arc<Catalog>,
+    library_id: i64,
+    reader: i64,
+    komga: &Komga,
+    read: Vec<(String, &'static str, u32, ReadProgress)>,
+) -> Result<(), ScanError> {
+    let following = {
+        let catalog = catalog.clone();
+        tokio::task::spawn_blocking(move || catalog.following_source(library_id, reader, SOURCE))
+            .await??
+    };
+    let mut places = Vec::new();
+    for (remote_id, format, pages, progress) in read {
+        let (Some(taken), Some(read_at)) = (
+            following.get(&remote_id),
+            remote::read_at(&progress.read_date),
+        ) else {
+            continue;
+        };
+        if taken.as_ref().is_some_and(|taken| *taken >= read_at) {
+            continue;
+        }
+        let locator = if format == "epub" && !progress.completed {
+            match komga.progression(&remote_id).await {
+                Ok(locator) => locator.as_ref().and_then(book_locator),
+                Err(e) => {
+                    debug!(book = %remote_id, error = %e, "couldn't read a place from Komga");
+                    None
+                }
+            }
+        } else {
+            remote::page_locator(format, progress.page, pages, progress.completed)
+        };
+        if let Some(locator) = locator {
+            places.push(SourcePlace {
+                remote_id,
+                locator: locator.to_string(),
+                read_at,
+            });
+        }
+    }
+    remote::take_places(catalog, library_id, reader, SOURCE, places).await?;
+    Ok(())
+}
+
+/// The parts of Komga's locator that name a place in an EPUB. `None` when it
+/// names none, as when Komga's own reader marked the book.
+fn book_locator(komga: &Value) -> Option<Value> {
+    let href = komga["href"].as_str().filter(|href| !href.is_empty())?;
+    let media_type = komga["type"].as_str().unwrap_or("application/xhtml+xml");
+    let mut locations = serde_json::Map::new();
+    for name in ["progression", "totalProgression"] {
+        if let Some(along) = komga["locations"][name].as_f64()
+            && (0.0..=1.0).contains(&along)
+        {
+            locations.insert(name.to_owned(), along.into());
+        }
+    }
+    (href.len() <= MAX_HREF_BYTES)
+        .then(|| json!({ "href": href, "type": media_type, "locations": locations }))
 }
 
 #[allow(clippy::too_many_arguments)]

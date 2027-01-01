@@ -102,7 +102,8 @@ async fn volumes(Query(query): Query<Value>) -> Json<Value> {
         {
             "id": 100, "name": "1", "minNumber": 1.0,
             "chapters": [{
-                "id": 1000, "number": "0", "range": "0", "minNumber": 0.0, "pages": 2,
+                "id": 1000, "number": "-100000", "range": "-100000", "minNumber": -100000.0,
+                "pages": 2, "title": "-100000", "summary": null, "language": null,
                 "files": [file("Blue Flag v01.cbz")], "format": 1,
                 "lastModifiedUtc": "2026-01-01T00:00:00", "releaseDate": "0001-01-01T00:00:00",
             }],
@@ -113,17 +114,25 @@ async fn volumes(Query(query): Query<Value>) -> Json<Value> {
                 "id": 1001, "number": "9", "range": "9", "minNumber": 9.0, "pages": 1,
                 "titleName": "The Ninth", "files": [file("Blue Flag c009.cbz")], "format": 1,
                 "lastModifiedUtc": "2026-01-02T00:00:00", "releaseDate": "2018-03-04T00:00:00",
+                "pagesRead": 1, "lastReadingProgressUtc": "2026-01-03T10:20:30.1234567",
                 "writers": [{ "name": "Someone Else" }],
             }],
         },
     ]))
 }
 
-async fn cover() -> Response {
+async fn cover(Query(query): Query<Value>) -> Response {
+    if query["apiKey"] != API_KEY {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     ([(CONTENT_TYPE, "image/png")], RED_PNG.to_vec()).into_response()
 }
 
 async fn image(Query(query): Query<Value>) -> Response {
+    // Kavita refuses an image without the key, even with a session token.
+    if query["apiKey"] != API_KEY {
+        return StatusCode::BAD_REQUEST.into_response();
+    }
     let page = match (query["chapterId"].as_str(), query["page"].as_str()) {
         (Some("1000"), Some("0")) => RED_PNG,
         (Some("1000"), Some("1")) => BLUE_PNG,
@@ -200,6 +209,17 @@ async fn kavita_libraries_sync_serve_and_write_back() {
             .all(|p| p["series"]["title"] == "Blue Flag" && p["format"] == "cbz"),
         "{publications:?}"
     );
+    // What the Kavita account finished is finished here, for the admin.
+    let read = server
+        .read(
+            &admin,
+            &format!("/api/v1/publications/{}/progress", publications[0]["id"]),
+        )
+        .await;
+    assert_eq!(read["device"], "Kavita");
+    assert_eq!(read["updatedAt"], "2026-01-03T10:20:30Z");
+    assert_eq!(read["locator"]["locations"]["totalProgression"], 1);
+
     let volume = &publications[1];
     assert_eq!(volume["numberLabel"], "1");
     assert_eq!(volume["pageCount"], 2);

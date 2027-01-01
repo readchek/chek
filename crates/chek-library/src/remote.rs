@@ -1,8 +1,11 @@
 //! What syncing a source library from Komga and from Kavita share.
 
 use std::path::Path;
+use std::sync::Arc;
 
-use tracing::warn;
+use chek_catalog::{Catalog, SourcePlace};
+use serde_json::{Value, json};
+use tracing::{info, warn};
 
 use crate::{ScanError, ScanReport, SourceError, save_cover};
 
@@ -66,6 +69,78 @@ pub(crate) async fn save_remote_cover(
         }
     })
     .await
+}
+
+/// Saves the places the source's account is at for `reader`, in the items they
+/// have only read there. A place that can't be saved never fails the sync.
+pub(crate) async fn take_places(
+    catalog: &Arc<Catalog>,
+    library_id: i64,
+    reader: i64,
+    source: &'static str,
+    places: Vec<SourcePlace>,
+) -> Result<(), tokio::task::JoinError> {
+    let catalog = catalog.clone();
+    let taken = tokio::task::spawn_blocking(move || {
+        catalog.take_source_places(library_id, reader, source, &places)
+    })
+    .await?;
+    match taken {
+        Ok(0) => {}
+        Ok(places) => info!(library_id, places, source, "took reading places"),
+        Err(e) => warn!(library_id, error = %e, source, "couldn't take reading places"),
+    }
+    Ok(())
+}
+
+/// The locator Chek's readers save for a page of a comic or PDF, or for the
+/// end of any book. `page` counts from one. `None` for a page in a book that
+/// has no pages of its own.
+pub(crate) fn page_locator(format: &str, page: u32, pages: u32, finished: bool) -> Option<Value> {
+    let paged = is_comic(format) || format == "pdf";
+    if finished {
+        let mut locations = json!({ "totalProgression": 1 });
+        if paged && pages > 0 {
+            locations["position"] = pages.into();
+        }
+        return Some(json!({ "href": "end", "type": "text/plain", "locations": locations }));
+    }
+    if !paged || page == 0 || page > pages {
+        return None;
+    }
+    let along = f64::from(page - 1) / f64::from(pages);
+    Some(if format == "pdf" {
+        json!({
+            "href": "publication.pdf",
+            "type": "application/pdf",
+            "locations": {
+                "fragments": [format!("page={page}")],
+                "position": page,
+                "progression": along,
+                "totalProgression": along,
+            },
+        })
+    } else {
+        json!({
+            "href": format!("pages/{page}"),
+            "type": "image/jpeg",
+            "locations": { "position": page, "progression": 0, "totalProgression": along },
+        })
+    })
+}
+
+/// A source's UTC time to the second, as the catalog writes times.
+pub(crate) fn read_at(time: &str) -> Option<String> {
+    let (date, rest) = time.split_once('T')?;
+    let clock = rest.get(..8)?;
+    let is_clock = clock.bytes().enumerate().all(|(i, c)| {
+        if i == 2 || i == 5 {
+            c == b':'
+        } else {
+            c.is_ascii_digit()
+        }
+    });
+    (is_date(date) && is_clock && !date.starts_with("0001")).then(|| format!("{date}T{clock}Z"))
 }
 
 /// Names a version of a source's item: pages are cached against it and its

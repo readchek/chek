@@ -162,6 +162,7 @@ impl Catalog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Role, SourcePlace};
 
     fn item(remote_id: &str, series: Option<&'static str>, own: Option<&str>) -> RemoteItem {
         RemoteItem {
@@ -226,5 +227,64 @@ mod tests {
             .record_remote(library, &item("a", None, None))
             .expect("recorded");
         assert_eq!(direction(&catalog, library, "a"), None);
+    }
+
+    #[test]
+    fn a_place_follows_the_source_until_the_user_has_one_in_chek() {
+        let catalog = Catalog::open_in_memory().expect("a catalog");
+        let library = catalog
+            .add_source_library("Komga", "{}")
+            .expect("a library")
+            .id;
+        let user = catalog
+            .create_user(
+                &crate::NewUser {
+                    name: "arya",
+                    password_hash: "hash",
+                    role: Role::Admin,
+                    library_ids: &[],
+                },
+                true,
+            )
+            .expect("a query")
+            .expect("the first user")
+            .id;
+        catalog
+            .record_remote(library, &item("a", None, None))
+            .expect("recorded");
+        let publication: i64 = catalog
+            .conn()
+            .query_row("SELECT id FROM publication", [], |row| row.get(0))
+            .expect("the item's publication");
+        let take = |locator: &str, read_at: &str| {
+            let place = SourcePlace {
+                remote_id: "a".to_owned(),
+                locator: locator.to_owned(),
+                read_at: read_at.to_owned(),
+            };
+            catalog
+                .take_source_places(library, user, "Komga", &[place])
+                .expect("taken")
+        };
+
+        assert_eq!(take("{\"page\":2}", "2026-01-01T00:00:00Z"), 1);
+        assert_eq!(take("{\"page\":1}", "2025-01-01T00:00:00Z"), 0, "older");
+        assert_eq!(take("{\"page\":5}", "2026-01-02T00:00:00Z"), 1);
+        let place = catalog.progress(user, publication).expect("a place");
+        assert_eq!(place.revision, 2);
+        assert_eq!(place.updated_at.as_deref(), Some("2026-01-02T00:00:00Z"));
+
+        catalog
+            .clear_progress(
+                user,
+                crate::MarkScope::Publication(publication),
+                Some("iPhone"),
+            )
+            .expect("cleared");
+        assert_eq!(take("{\"page\":9}", "2026-01-03T00:00:00Z"), 0);
+        let following = catalog
+            .following_source(library, user, "Komga")
+            .expect("a query");
+        assert!(following.is_empty());
     }
 }
