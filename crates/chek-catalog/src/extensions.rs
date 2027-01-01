@@ -59,28 +59,23 @@ impl Catalog {
     /// Repositories on the allow list, then the ones `user_id` added, each
     /// in the order they were added.
     pub fn extension_repositories(&self, user_id: i64) -> Result<Vec<ExtensionRepository>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(&format!(
-            "{SELECT} WHERE owner_id IS NULL OR owner_id = ?1
-             ORDER BY owner_id IS NOT NULL, id"
-        ))?;
-        let rows = stmt.query_map([user_id], from_row)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        self.rows(
+            &format!(
+                "{SELECT} WHERE owner_id IS NULL OR owner_id = ?1
+                 ORDER BY owner_id IS NOT NULL, id"
+            ),
+            [user_id],
+            from_row,
+        )
     }
 
     /// Every repository, everyone's, for refreshing them all.
     pub fn all_extension_repositories(&self) -> Result<Vec<ExtensionRepository>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(&format!("{SELECT} ORDER BY id"))?;
-        let rows = stmt.query_map([], from_row)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        self.rows(&format!("{SELECT} ORDER BY id"), [], from_row)
     }
 
     pub fn extension_repository(&self, id: i64) -> Result<Option<ExtensionRepository>> {
-        Ok(self
-            .conn()
-            .query_row(&format!("{SELECT} WHERE id = ?1"), [id], from_row)
-            .optional()?)
+        repository_by_id(&self.conn(), id)
     }
 
     /// Adds a repository with the index just fetched from it. Fails with
@@ -111,7 +106,7 @@ impl Catalog {
             }
             Err(e) => return Err(e.into()),
         };
-        Ok(conn.query_row(&format!("{SELECT} WHERE id = ?1"), [id], from_row)?)
+        Ok(repository_by_id(&conn, id)?.expect("the repository was just inserted"))
     }
 
     /// Records a fetch of a repository's index: the new index and name when
@@ -135,9 +130,7 @@ impl Catalog {
                 params![id, error],
             )?,
         };
-        Ok(conn
-            .query_row(&format!("{SELECT} WHERE id = ?1"), [id], from_row)
-            .optional()?)
+        repository_by_id(&conn, id)
     }
 
     /// Replaces a repository's credentials along with the index fetched
@@ -157,9 +150,7 @@ impl Catalog {
              WHERE id = ?1"#,
             params![id, credentials, name, index],
         )?;
-        Ok(conn
-            .query_row(&format!("{SELECT} WHERE id = ?1"), [id], from_row)
-            .optional()?)
+        repository_by_id(&conn, id)
     }
 
     pub fn delete_extension_repository(&self, id: i64) -> Result<bool> {
@@ -171,45 +162,38 @@ impl Catalog {
 
     /// Whether users may add repositories that aren't on the allow list.
     pub fn allow_any_repository(&self) -> Result<bool> {
-        let value: Option<String> = self
-            .conn()
-            .query_row(
-                "SELECT value FROM server_setting WHERE key = ?1",
-                [ALLOW_ANY_REPOSITORY],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(value.as_deref() == Some("true"))
+        self.is_on(ALLOW_ANY_REPOSITORY)
+    }
+
+    pub fn set_allow_any_repository(&self, allow: bool) -> Result<()> {
+        self.set_on(ALLOW_ANY_REPOSITORY, allow)
     }
 
     /// Whether extensions from server-wide repositories may show readers'
     /// comments. Off until an admin turns it on.
     pub fn extension_comments(&self) -> Result<bool> {
-        let value: Option<String> = self
-            .conn()
-            .query_row(
-                "SELECT value FROM server_setting WHERE key = ?1",
-                [EXTENSION_COMMENTS],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(value.as_deref() == Some("true"))
+        self.is_on(EXTENSION_COMMENTS)
     }
 
     pub fn set_extension_comments(&self, on: bool) -> Result<()> {
-        self.conn().execute(
-            "INSERT INTO server_setting (key, value) VALUES (?1, ?2)
-             ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-            params![EXTENSION_COMMENTS, if on { "true" } else { "false" }],
-        )?;
-        Ok(())
+        self.set_on(EXTENSION_COMMENTS, on)
     }
 
-    pub fn set_allow_any_repository(&self, allow: bool) -> Result<()> {
+    /// Whether a server setting is on. One never set is off.
+    fn is_on(&self, key: &str) -> Result<bool> {
+        let value: Option<String> = self.row(
+            "SELECT value FROM server_setting WHERE key = ?1",
+            [key],
+            |row| row.get(0),
+        )?;
+        Ok(value.as_deref() == Some("true"))
+    }
+
+    fn set_on(&self, key: &str, on: bool) -> Result<()> {
         self.conn().execute(
             "INSERT INTO server_setting (key, value) VALUES (?1, ?2)
              ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-            params![ALLOW_ANY_REPOSITORY, if allow { "true" } else { "false" }],
+            params![key, if on { "true" } else { "false" }],
         )?;
         Ok(())
     }
@@ -218,20 +202,18 @@ impl Catalog {
 impl Catalog {
     /// A user's installed extensions, by name.
     pub fn extension_installs(&self, user_id: i64) -> Result<Vec<ExtensionInstall>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(&format!(
-            "{SELECT_INSTALL} WHERE user_id = ?1 ORDER BY name COLLATE NOCASE, extension_id"
-        ))?;
-        let rows = stmt.query_map([user_id], install_from_row)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        self.rows(
+            &format!(
+                "{SELECT_INSTALL} WHERE user_id = ?1 ORDER BY name COLLATE NOCASE, extension_id"
+            ),
+            [user_id],
+            install_from_row,
+        )
     }
 
     /// Every user's installed extensions.
     pub fn all_extension_installs(&self) -> Result<Vec<ExtensionInstall>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(SELECT_INSTALL)?;
-        let rows = stmt.query_map([], install_from_row)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        self.rows(SELECT_INSTALL, [], install_from_row)
     }
 
     pub fn extension_install(
@@ -239,14 +221,11 @@ impl Catalog {
         user_id: i64,
         extension_id: &str,
     ) -> Result<Option<ExtensionInstall>> {
-        Ok(self
-            .conn()
-            .query_row(
-                &format!("{SELECT_INSTALL} WHERE user_id = ?1 AND extension_id = ?2"),
-                params![user_id, extension_id],
-                install_from_row,
-            )
-            .optional()?)
+        self.row(
+            &format!("{SELECT_INSTALL} WHERE user_id = ?1 AND extension_id = ?2"),
+            params![user_id, extension_id],
+            install_from_row,
+        )
     }
 
     /// Installs an extension, or replaces the user's install of it. Returns
@@ -339,11 +318,11 @@ impl Catalog {
     /// Digests of the components installed from a repository, so their
     /// files can be cleaned up after the repository is removed.
     pub fn repository_digests(&self, repository_id: i64) -> Result<Vec<String>> {
-        let conn = self.conn();
-        let mut stmt =
-            conn.prepare("SELECT DISTINCT sha256 FROM extension_install WHERE repository_id = ?1")?;
-        let rows = stmt.query_map([repository_id], |row| row.get(0))?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        self.rows(
+            "SELECT DISTINCT sha256 FROM extension_install WHERE repository_id = ?1",
+            [repository_id],
+            |row| row.get(0),
+        )
     }
 }
 
@@ -355,15 +334,12 @@ impl Catalog {
         extension_id: &str,
         series_id: &str,
     ) -> Result<Option<String>> {
-        Ok(self
-            .conn()
-            .query_row(
-                "SELECT release_group FROM release_group_preference
-                 WHERE user_id = ?1 AND extension_id = ?2 AND series_id = ?3",
-                params![user_id, extension_id, series_id],
-                |row| row.get(0),
-            )
-            .optional()?)
+        self.row(
+            "SELECT release_group FROM release_group_preference
+         WHERE user_id = ?1 AND extension_id = ?2 AND series_id = ?3",
+            params![user_id, extension_id, series_id],
+            |row| row.get(0),
+        )
     }
 
     /// Sets the release group `user_id` prefers for a series, or clears it.
@@ -396,14 +372,11 @@ impl Catalog {
     /// The content ratings `user_id` chose to see, comma-separated, or
     /// `None` if they never chose.
     pub fn content_rating_preference(&self, user_id: i64) -> Result<Option<String>> {
-        Ok(self
-            .conn()
-            .query_row(
-                "SELECT ratings FROM content_rating_preference WHERE user_id = ?1",
-                [user_id],
-                |row| row.get(0),
-            )
-            .optional()?)
+        self.row(
+            "SELECT ratings FROM content_rating_preference WHERE user_id = ?1",
+            [user_id],
+            |row| row.get(0),
+        )
     }
 
     /// Sets the content ratings `user_id` sees, comma-separated.
@@ -417,6 +390,12 @@ impl Catalog {
         )?;
         Ok(())
     }
+}
+
+fn repository_by_id(conn: &rusqlite::Connection, id: i64) -> Result<Option<ExtensionRepository>> {
+    Ok(conn
+        .query_row(&format!("{SELECT} WHERE id = ?1"), [id], from_row)
+        .optional()?)
 }
 
 fn digest_in_use(conn: &rusqlite::Connection, sha256: &str) -> rusqlite::Result<bool> {

@@ -131,17 +131,12 @@ impl Catalog {
 
     /// A user's linked providers, oldest first.
     pub fn identities(&self, user_id: i64) -> Result<Vec<Identity>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(
-            "SELECT provider, created_at FROM user_identity WHERE user_id = ?1 ORDER BY created_at, provider",
-        )?;
-        let rows = stmt.query_map([user_id], |row| {
-            Ok(Identity {
-                provider: row.get(0)?,
-                created_at: row.get(1)?,
+        self.rows("SELECT provider, created_at FROM user_identity WHERE user_id = ?1 ORDER BY created_at, provider", [user_id], |row| {
+                Ok(Identity {
+                    provider: row.get(0)?,
+                    created_at: row.get(1)?,
+                })
             })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Unlinks a provider from a user, unless it's the only way they can

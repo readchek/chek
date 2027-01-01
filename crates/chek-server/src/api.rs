@@ -378,11 +378,7 @@ impl From<Library> for LibraryDto {
                     },
                 }),
             scan: ScanDto {
-                status: match l.scan_status {
-                    ScanStatus::Idle => "idle",
-                    ScanStatus::Scanning => "scanning",
-                    ScanStatus::Failed => "failed",
-                },
+                status: l.scan_status.as_str(),
                 error: l.scan_error,
                 finished_at: l.scanned_at,
                 failures: l.scan_failures,

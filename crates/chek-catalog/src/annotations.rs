@@ -1,6 +1,6 @@
 //! Bookmarks and highlights: places a user marked in a publication.
 
-use rusqlite::{OptionalExtension, params};
+use rusqlite::params;
 
 use crate::{Catalog, Result};
 
@@ -70,15 +70,16 @@ impl Catalog {
     /// A user's annotations in a publication, in reading order. Annotations
     /// without a total progression come last, in the order they were made.
     pub fn annotations(&self, user_id: i64, publication_id: i64) -> Result<Vec<Annotation>> {
-        let conn = self.conn();
-        let mut stmt = conn.prepare(&format!(
-            "{SELECT}
-             WHERE user_id = ?1 AND publication_id = ?2
-             ORDER BY json_extract(locator, '$.locations.totalProgression') IS NULL,
-                      json_extract(locator, '$.locations.totalProgression'), id"
-        ))?;
-        let rows = stmt.query_map(params![user_id, publication_id], from_row)?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
+        self.rows(
+            &format!(
+                "{SELECT}
+                 WHERE user_id = ?1 AND publication_id = ?2
+                 ORDER BY json_extract(locator, '$.locations.totalProgression') IS NULL,
+                          json_extract(locator, '$.locations.totalProgression'), id"
+            ),
+            params![user_id, publication_id],
+            from_row,
+        )
     }
 
     /// How many annotations a user has in a publication.
@@ -93,14 +94,11 @@ impl Catalog {
     /// A user's annotation. `None` when it doesn't exist or belongs to
     /// someone else.
     pub fn annotation(&self, user_id: i64, id: i64) -> Result<Option<Annotation>> {
-        Ok(self
-            .conn()
-            .query_row(
-                &format!("{SELECT} WHERE user_id = ?1 AND id = ?2"),
-                params![user_id, id],
-                from_row,
-            )
-            .optional()?)
+        self.row(
+            &format!("{SELECT} WHERE user_id = ?1 AND id = ?2"),
+            params![user_id, id],
+            from_row,
+        )
     }
 
     pub fn add_annotation(
@@ -152,9 +150,9 @@ impl Catalog {
                 user_id,
                 id,
                 changes.color.is_some(),
-                changes.color.clone().flatten(),
+                changes.color.as_ref().and_then(Option::as_deref),
                 changes.note.is_some(),
-                changes.note.clone().flatten(),
+                changes.note.as_ref().and_then(Option::as_deref),
                 device
             ],
         )?;
