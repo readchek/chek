@@ -7,15 +7,13 @@ use std::sync::Arc;
 
 use chek_catalog::{Catalog, ContributorRecord, PageRecord, PublicationDetails, RemoteItem};
 use chek_formats::{MAX_FIELD_CHARS, MAX_SUMMARY_CHARS, Role};
-use chek_komga::{Book, Komga, KomgaError, Series};
+use chek_komga::{Book, Komga, Series};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
-use tracing::{debug, warn};
+use tracing::debug;
 
-use crate::{ScanError, ScanOptions, ScanReport, save_cover};
-
-/// The most contributors kept per book, as scans keep from a file.
-const MAX_CONTRIBUTORS: usize = 50;
+use crate::remote::{self, ItemError, MAX_CONTRIBUTORS, is_date, tally, text};
+use crate::{ScanError, ScanOptions, ScanReport, SourceError};
 
 pub(crate) async fn sync(
     catalog: Arc<Catalog>,
@@ -47,8 +45,8 @@ pub(crate) async fn sync(
         };
         report.files_seen += 1;
         seen.insert(book.id.clone());
-        let series = series.get(&book.series_id).cloned();
-        let version = version_of(&book, series.as_ref());
+        let series = series.get(&book.series_id);
+        let version = version_of(&book, series);
         if recorded.get(&book.id) == Some(&version) {
             report.files_unchanged += 1;
             continue;
@@ -58,24 +56,26 @@ pub(crate) async fn sync(
             .acquire_owned()
             .await
             .expect("semaphore is never closed");
+        let series = series.cloned();
         let catalog = catalog.clone();
         let komga = komga.clone();
         let covers_dir = covers_dir.clone();
         tasks.spawn(async move {
             let _permit = permit;
-            let id = book.id.clone();
+            let name = format!("Komga book {}", book.id);
             let outcome = record_book(
                 &catalog,
                 library_id,
                 &komga,
                 &covers_dir,
+                &name,
                 book,
                 series,
                 format,
                 version,
             )
             .await;
-            (id, outcome)
+            (name, outcome)
         });
         while let Some(done) = tasks.try_join_next() {
             tally(&mut report, done?)?;
@@ -90,51 +90,23 @@ pub(crate) async fn sync(
     Ok(report)
 }
 
-#[derive(Debug, thiserror::Error)]
-enum BookError {
-    #[error(transparent)]
-    Komga(#[from] KomgaError),
-    #[error(transparent)]
-    Catalog(#[from] chek_catalog::CatalogError),
-    #[error("task failed: {0}")]
-    Task(#[from] tokio::task::JoinError),
-}
-
-fn tally(
-    report: &mut ScanReport,
-    (id, outcome): (String, Result<(), BookError>),
-) -> Result<(), ScanError> {
-    match outcome {
-        Ok(()) => report.files_recorded += 1,
-        // A catalog failure would fail every later book too.
-        Err(BookError::Catalog(e)) => return Err(e.into()),
-        // A crash while handling one book, such as in an image decoder, is
-        // that book's failure. Anything else that ends a task ends the sync.
-        Err(BookError::Task(e)) if !e.is_panic() => return Err(e.into()),
-        Err(e) => {
-            warn!(book = %id, error = %e, "skipping Komga book");
-            report.fail(format!("Komga book {id}"), e);
-        }
-    }
-    Ok(())
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn record_book(
     catalog: &Arc<Catalog>,
     library_id: i64,
     komga: &Komga,
     covers_dir: &Path,
+    name: &str,
     book: Book,
     series: Option<Series>,
     format: &'static str,
     version: String,
-) -> Result<(), BookError> {
-    // Only comics are read page by page; books and PDFs are served whole.
-    let pages = if matches!(format, "cbz" | "cbr" | "cb7" | "cbt") {
+) -> Result<(), ItemError> {
+    let pages = if remote::is_comic(format) {
         komga
             .pages(&book.id)
-            .await?
+            .await
+            .map_err(SourceError::from)?
             .into_iter()
             .map(|page| PageRecord {
                 entry_name: page.file_name,
@@ -148,28 +120,9 @@ async fn record_book(
         Vec::new()
     };
 
-    let hash = blake3::hash(format!("komga\n{library_id}\n{}\n{version}", book.id).as_bytes())
-        .to_hex()[..32]
-        .to_owned();
-    let cover = match komga.thumbnail(&book.id).await {
-        Ok(image) => {
-            let covers_dir = covers_dir.to_owned();
-            let name = hash.clone();
-            tokio::task::spawn_blocking(move || match chek_formats::cover_from_image(&image) {
-                Ok(jpeg) => save_cover(&covers_dir, &name, &jpeg),
-                Err(e) => {
-                    warn!(error = %e, "could not make cover from Komga's thumbnail");
-                    None
-                }
-            })
-            .await?
-        }
-        Err(e) => {
-            warn!(book = %book.id, error = %e, "could not fetch Komga's thumbnail");
-            None
-        }
-    };
-
+    let hash = remote::item_hash("komga", library_id, &book.id, &version);
+    let thumbnail = komga.thumbnail(&book.id).await;
+    let cover = remote::save_remote_cover(covers_dir, name, &hash, thumbnail).await?;
     let item = item_for(book, series, format, version, hash, pages, cover);
     let catalog = catalog.clone();
     tokio::task::spawn_blocking(move || catalog.record_remote(library_id, &item)).await??;
@@ -311,43 +264,8 @@ fn role_of(role: &str) -> Role {
     }
 }
 
-/// Trims a field and cuts it to `max` characters; blank is `None`.
-fn text(value: &str, max: usize) -> Option<String> {
-    let value = value.trim();
-    (!value.is_empty()).then(|| value.chars().take(max).collect())
-}
-
-fn is_date(s: &str) -> bool {
-    let b = s.as_bytes();
-    b.len() == 10
-        && b.iter().enumerate().all(|(i, c)| {
-            if i == 4 || i == 7 {
-                *c == b'-'
-            } else {
-                c.is_ascii_digit()
-            }
-        })
-}
-
 #[cfg(test)]
 mod tests {
-
-    #[tokio::test]
-    async fn a_crash_on_one_book_is_that_books_failure() {
-        let crashed = tokio::task::spawn_blocking(|| panic!("decoder bug"))
-            .await
-            .unwrap_err();
-        let mut report = ScanReport::default();
-        super::tally(
-            &mut report,
-            (String::from("b1"), Err(super::BookError::Task(crashed))),
-        )
-        .expect("the sync goes on");
-        assert_eq!(report.files_recorded, 0);
-        assert_eq!(report.failures.len(), 1);
-        assert!(report.failures[0].path.starts_with("Komga book"));
-    }
-
     use super::*;
 
     #[test]

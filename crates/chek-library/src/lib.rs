@@ -24,6 +24,7 @@ use tracing::{debug, info, warn};
 
 mod kavita;
 mod komga;
+mod remote;
 
 pub use chek_kavita::{KavitaConfig, KavitaError};
 pub use chek_komga::{Client as HttpClient, KomgaAuth, KomgaConfig, KomgaError, http_client};
@@ -214,12 +215,7 @@ pub async fn scan(
     }
 
     let guard = library_lock(library_id).lock_owned().await;
-    let result = match target {
-        Target::Folder(root) => run(catalog.clone(), library_id, root, options).await,
-        Target::Komga(_) | Target::Kavita(_) => {
-            sync_source(catalog.clone(), library_id, target, options).await
-        }
-    };
+    let result = run(catalog.clone(), library_id, target, options).await;
     // A scan that failed as a whole says nothing about single files, so the
     // last list stands.
     let result = match result {
@@ -259,25 +255,23 @@ enum Target {
     Kavita(chek_kavita::Kavita),
 }
 
-async fn sync_source(
+async fn run(
     catalog: Arc<Catalog>,
     library_id: i64,
     target: Target,
     options: ScanOptions,
 ) -> Result<ScanReport, ScanError> {
-    {
-        let covers_dir = options.covers_dir.clone();
-        tokio::task::spawn_blocking(move || fs::create_dir_all(covers_dir))
-            .await?
-            .map_err(|source| ScanError::CoversDir {
-                path: options.covers_dir.clone(),
-                source,
-            })?;
-    }
+    let covers_dir = options.covers_dir.clone();
+    tokio::task::spawn_blocking(move || fs::create_dir_all(covers_dir))
+        .await?
+        .map_err(|source| ScanError::CoversDir {
+            path: options.covers_dir.clone(),
+            source,
+        })?;
     match target {
+        Target::Folder(root) => scan_folder(catalog, library_id, root, options).await,
         Target::Komga(komga) => komga::sync(catalog, library_id, komga, options).await,
         Target::Kavita(kavita) => kavita::sync(catalog, library_id, kavita, options).await,
-        Target::Folder(_) => unreachable!("folders are scanned, not synced"),
     }
 }
 
@@ -380,21 +374,12 @@ pub async fn add_file(
     .await?
 }
 
-async fn run(
+async fn scan_folder(
     catalog: Arc<Catalog>,
     library_id: i64,
     root: PathBuf,
     options: ScanOptions,
 ) -> Result<ScanReport, ScanError> {
-    {
-        let covers_dir = options.covers_dir.clone();
-        tokio::task::spawn_blocking(move || fs::create_dir_all(covers_dir))
-            .await?
-            .map_err(|source| ScanError::CoversDir {
-                path: options.covers_dir.clone(),
-                source,
-            })?;
-    }
     let (unchanged, changed, unlisted) = {
         let root = root.clone();
         let catalog = catalog.clone();
