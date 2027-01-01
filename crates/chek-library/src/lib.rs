@@ -15,7 +15,7 @@ use std::time::UNIX_EPOCH;
 
 use chek_catalog::{
     Catalog, CatalogError, ContributorRecord, FileStamp, PageRecord, PublicationDetails,
-    ScannedFile,
+    ScanFailure, ScannedFile,
 };
 use chek_formats::Format;
 use tokio::sync::Semaphore;
@@ -132,17 +132,9 @@ pub struct ScanReport {
     pub files_recorded: usize,
     pub files_unchanged: usize,
     pub files_failed: usize,
-    /// Each file or source item that couldn't be read, and why.
+    /// Each file or source item that couldn't be read, and why. The scan
+    /// stores these with the library.
     pub failures: Vec<ScanFailure>,
-}
-
-/// A file or source item a scan couldn't read.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ScanFailure {
-    /// The file's path relative to the library folder, or a source item's
-    /// name.
-    pub path: String,
-    pub reason: String,
 }
 
 impl ScanReport {
@@ -227,6 +219,19 @@ pub async fn scan(
         Target::Komga(_) | Target::Kavita(_) => {
             sync_source(catalog.clone(), library_id, target, options).await
         }
+    };
+    // A scan that failed as a whole says nothing about single files, so the
+    // last list stands.
+    let result = match result {
+        Ok(report) => {
+            let catalog = catalog.clone();
+            let failures = report.failures.clone();
+            tokio::task::spawn_blocking(move || catalog.set_scan_failures(library_id, &failures))
+                .await?
+                .map(|()| report)
+                .map_err(ScanError::from)
+        }
+        Err(e) => Err(e),
     };
     drop(guard);
     let error = result.as_ref().err().map(ToString::to_string);
@@ -347,9 +352,15 @@ pub async fn add_file(
             relative_path.clone(),
             format,
         ) {
-            Ok(outcome) => outcome,
+            Ok(outcome) => {
+                catalog.set_scan_failure(library_id, &relative_path, None)?;
+                outcome
+            }
             Err(FileError::Catalog(e)) => return Err(e.into()),
             Err(source) => {
+                // The file stays in the folder, so it is listed with the
+                // files the library's scans couldn't read.
+                catalog.set_scan_failure(library_id, &relative_path, Some(&source.to_string()))?;
                 return Err(AddFileError::File {
                     path: relative_path,
                     source,
