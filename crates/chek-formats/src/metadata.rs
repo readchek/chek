@@ -1,6 +1,6 @@
-//! Publication metadata read from the file itself: the EPUB package
-//! document, or `ComicInfo.xml` in a comic archive. PDFs are read in
-//! [`crate::pdf`].
+//! Publication metadata as every format gives it, and the two XML documents
+//! it's most often read from: the EPUB package document, and `ComicInfo.xml`
+//! in a comic archive. Other formats read theirs in their own modules.
 
 use quick_xml::Reader;
 use quick_xml::XmlVersion;
@@ -119,16 +119,14 @@ const MAX_CONTRIBUTORS: usize = 50;
 pub(crate) fn comic_info(xml: &[u8]) -> Metadata {
     let mut reader = Reader::from_reader(xml);
     let mut fields: Vec<(String, String)> = Vec::new();
-    let mut buf = Vec::new();
     let mut depth = 0;
     loop {
-        match reader.read_event_into(&mut buf) {
+        match reader.read_event() {
             // Fields are the root element's children; deeper elements such
             // as page lists are skipped.
             Ok(Event::Start(e)) if depth == 1 => {
                 let name = e.local_name().as_ref().to_owned();
-                buf.clear();
-                match element_text(&mut reader, &mut buf) {
+                match element_text(&mut reader) {
                     Some(text) => fields.push((name, text)),
                     None => break,
                 }
@@ -138,7 +136,6 @@ pub(crate) fn comic_info(xml: &[u8]) -> Metadata {
             Ok(Event::Eof) | Err(_) => break,
             _ => {}
         }
-        buf.clear();
     }
     let field = |name: &str| {
         fields
@@ -204,7 +201,6 @@ struct Creator {
 /// Reads the `<metadata>` and `<spine>` of an EPUB package document.
 pub(crate) fn epub_package(package: &[u8]) -> Metadata {
     let mut reader = Reader::from_reader(package);
-    let mut buf = Vec::new();
     let mut metadata = Metadata::default();
     let mut creators: Vec<Creator> = Vec::new();
     // `<meta refines="#id" property="...">` values, which EPUB 3 uses for
@@ -217,17 +213,13 @@ pub(crate) fn epub_package(package: &[u8]) -> Metadata {
     let mut calibre_index = None;
     let mut calibre_series = None;
     loop {
-        let event = reader.read_event_into(&mut buf);
+        let event = reader.read_event();
         let (e, has_body) = match event {
-            Ok(Event::Start(e)) => (e.into_owned(), true),
-            Ok(Event::Empty(e)) => (e.into_owned(), false),
+            Ok(Event::Start(e)) => (e, true),
+            Ok(Event::Empty(e)) => (e, false),
             Ok(Event::Eof) | Err(_) => break,
-            _ => {
-                buf.clear();
-                continue;
-            }
+            _ => continue,
         };
-        buf.clear();
         let local = e.local_name().as_ref().to_owned();
         if local == "spine" {
             metadata.reading_direction =
@@ -252,10 +244,9 @@ pub(crate) fn epub_package(package: &[u8]) -> Metadata {
         if !has_body || !(is_dublin_core(&e) || local == "meta") {
             continue;
         }
-        let Some(text) = element_text(&mut reader, &mut buf) else {
+        let Some(text) = element_text(&mut reader) else {
             break;
         };
-        buf.clear();
         match (is_dublin_core(&e), local.as_str()) {
             (true, "title") if metadata.title.is_none() => {
                 metadata.title = clean(&text, MAX_FIELD_CHARS);
@@ -406,11 +397,11 @@ pub(crate) fn date(value: &str) -> Option<String> {
 /// predefined entity references. Text inside child elements is included.
 /// `None` when the document is malformed or ends before the end tag, so a
 /// cut-off file doesn't yield half a value.
-pub(crate) fn element_text(reader: &mut Reader<&[u8]>, buf: &mut Vec<u8>) -> Option<String> {
+pub(crate) fn element_text(reader: &mut Reader<&[u8]>) -> Option<String> {
     let mut text = String::new();
     let mut depth = 0;
     loop {
-        match reader.read_event_into(buf) {
+        match reader.read_event() {
             Ok(Event::Text(t)) => text.push_str(&t.xml_content(XmlVersion::Implicit1_0)),
             Ok(Event::CData(t)) => text.push_str(&t.xml_content(XmlVersion::Implicit1_0)),
             Ok(Event::GeneralRef(r)) => {
@@ -434,7 +425,6 @@ pub(crate) fn element_text(reader: &mut Reader<&[u8]>, buf: &mut Vec<u8>) -> Opt
             Ok(Event::Eof) | Err(_) => return None,
             _ => {}
         }
-        buf.clear();
     }
 }
 

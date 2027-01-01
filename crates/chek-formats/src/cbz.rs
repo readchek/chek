@@ -6,9 +6,9 @@ use zip::CompressionMethod;
 
 use crate::epub::{MAX_XML_BYTES, read_entry};
 use crate::metadata::{self, Metadata};
-use crate::{Compression, FormatError, MAX_ARCHIVE_ENTRIES, PageEntry, natural_cmp};
-
-const IMAGE_EXTENSIONS: [&str; 7] = ["jpg", "jpeg", "png", "webp", "gif", "avif", "jxl"];
+use crate::{
+    Compression, FormatError, MAX_ARCHIVE_ENTRIES, PageEntry, natural_cmp, page_media_type,
+};
 
 /// Lists the archive's images in reading order and reads its `ComicInfo.xml`.
 /// Entries the server can't read back directly (encrypted, or compressed with
@@ -84,6 +84,5 @@ pub(crate) fn is_page(name: &str) -> bool {
     {
         return false;
     }
-    name.rsplit_once('.')
-        .is_some_and(|(_, ext)| IMAGE_EXTENSIONS.iter().any(|e| ext.eq_ignore_ascii_case(e)))
+    page_media_type(name).starts_with("image/")
 }
