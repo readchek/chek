@@ -135,6 +135,18 @@ pub struct Book {
     pub deleted: bool,
     pub media: Media,
     pub metadata: BookMetadata,
+    /// Where the account is in the book; `None` when it's unread.
+    #[serde(default)]
+    pub read_progress: Option<ReadProgress>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReadProgress {
+    /// The page the account is on, counted from one.
+    pub page: u32,
+    pub completed: bool,
+    pub read_date: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -327,6 +339,26 @@ impl Komga {
         )?;
         self.send(request, "save read progress").await?;
         Ok(())
+    }
+
+    /// The Readium locator of the account's position in an EPUB. `None` when
+    /// Komga has none.
+    pub async fn progression(&self, book_id: &str) -> Result<Option<Value>, KomgaError> {
+        #[derive(Deserialize)]
+        struct Progression {
+            locator: Value,
+        }
+        let request = self
+            .get(&["api", "v1", "books", book_id, "progression"])?
+            .header(ACCEPT, "application/vnd.readium.progression+json");
+        let response = self.send(request, "read books").await?;
+        if response.status() == StatusCode::NO_CONTENT {
+            return Ok(None);
+        }
+        let body = read_capped(response, MAX_JSON_BYTES).await?;
+        let progression: Progression =
+            serde_json::from_slice(&body).map_err(KomgaError::Unreadable)?;
+        Ok(Some(progression.locator))
     }
 
     /// Records an EPUB position as a Readium locator, which Komga checks
