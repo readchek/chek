@@ -69,8 +69,8 @@ async fn built_files_are_kept_and_the_frame_has_its_own_policy() {
     assert!(!headers.contains_key("x-frame-options"));
 }
 
-/// Over plain http, Safari before 26.5 needs the server's address in the
-/// frame's policy to load the reader's scripts. It comes from the visitor's `Host`, so nothing
+/// Some versions of Safari need the server's address in the frame's policy
+/// to load the reader's scripts, over http and https alike. It comes from the visitor's `Host`, so nothing
 /// but an address may get through.
 #[tokio::test]
 async fn the_frame_names_the_servers_address_and_nothing_else() {
@@ -91,11 +91,11 @@ async fn the_frame_names_the_servers_address_and_nothing_else() {
     };
     assert_eq!(
         scripts("nas.local:8080", None).await,
-        "script-src 'self' http://nas.local:8080"
+        "script-src 'self' http://nas.local:8080 https://nas.local:8080"
     );
     assert_eq!(
         scripts("books.example", Some("https")).await,
-        "script-src 'self'"
+        "script-src 'self' https://books.example"
     );
     for host in [
         "*",
