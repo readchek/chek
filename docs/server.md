@@ -88,10 +88,11 @@ their own repositories, and `chek ext build` builds them into a repository folde
 - Covers are JPEG thumbnails that fit within 400 by 600 pixels, made by
   libvips at scan time and stored in the data folder under `covers/`, named
   by the file's content hash. Comic covers come from the first page, EPUB covers
-  from the package's cover image and PDF covers from the first page. MOBI
-  and AZW3 covers are the image record their EXTH header marks, and FB2
-  covers the `<binary>` image its `<coverpage>` points at. Text and Markdown
-  books have no cover.
+  from the package's cover image and PDF covers from the first page. Poppler
+  draws that page straight from the file, since through libvips it would hold
+  the whole PDF in memory. MOBI and AZW3 covers are the image record their
+  EXTH header marks, and FB2 covers the `<binary>` image its `<coverpage>`
+  points at. Text and Markdown books have no cover.
 - Every folder library is rescanned at startup to catch changes made while
   the server was down, and again every `CHEK_FOLDER_SCAN_MINUTES` (60 by
   default; 0 turns the timer off) so files added while it runs show up.
@@ -408,7 +409,7 @@ number or a method a route doesn't take.
 - Scans read metadata from the file itself: the EPUB package document
   (EPUB 2 and 3, including calibre's series index) and `ComicInfo.xml` in
   comic archives. PDFs give the title, authors and subject from their document
-  information, read through libvips' poppler loader; a title that's only a
+  information, read through poppler; a title that's only a
   source file's name, such as `Microsoft Word - draft.docx`, is ignored.
   MOBI and AZW3 give their EXTH title, authors, publisher, description,
   language and date, reading only the header record. FB2 gives its

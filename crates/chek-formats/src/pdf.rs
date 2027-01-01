@@ -1,60 +1,101 @@
-//! PDF metadata from the document information dictionary, read through
-//! libvips' poppler loader, which already opens PDFs for covers.
+//! PDF metadata and first pages, read through poppler.
+//!
+//! libvips can open PDFs through poppler too, but the way it does makes
+//! poppler keep a copy of the whole file in memory, twice for a cover. Opened
+//! by its path, only the parts that are needed are read.
 
 use std::fs::File;
 use std::io::Read;
 use std::path::Path;
 
-use libvips::VipsImage;
+use cairo::{Context, Format, ImageSurface};
+use poppler::Document;
 
 use crate::FormatError;
-use crate::cover::{vips, vips_error};
 use crate::metadata::{MAX_FIELD_CHARS, Metadata, Role, clean, clean_summary, push_contributor};
+
+fn open(path: &Path) -> Result<Document, gio::glib::Error> {
+    Document::from_gfile(&gio::File::for_path(path), None, None::<&gio::Cancellable>)
+}
 
 /// Reads the title, authors and subject a PDF declares. Titles that are only
 /// the name of the file the PDF was made from, as office software writes
 /// them, are ignored.
 pub(crate) fn metadata(path: &Path) -> Result<Metadata, FormatError> {
-    let app = vips()?;
-    let Some(path) = path.to_str() else {
-        return Ok(Metadata::default());
-    };
-    // Opening reads only the header; no page is rendered.
-    let image = match VipsImage::new_from_file(path).map_err(vips_error) {
-        Ok(image) => image,
-        // Decided from the file, never from libvips' message: its error text
-        // is one buffer for the whole process, which other scan workers clear.
-        Err(_) if has_structure(Path::new(path))? => return Ok(Metadata::default()),
+    // Opening reads only the tables that lead to pages; none is rendered.
+    let document = match open(path) {
+        Ok(document) => document,
+        Err(_) if has_structure(path)? => return Ok(Metadata::default()),
         Err(_) => {
             return Err(FormatError::Invalid(
                 "the PDF can't be opened; the file may be damaged or cut short",
             ));
         }
     };
-    let field = |name: &str| match image.get_as_string(name) {
-        Ok(value) => Some(value),
-        // A missing field is normal; drop the error it leaves behind.
-        Err(_) => {
-            app.error_clear();
-            None
-        }
-    };
-
     let mut metadata = Metadata {
-        title: field("pdf-title")
+        title: document
+            .title()
             .and_then(|t| clean(&t, MAX_FIELD_CHARS))
             .filter(|t| !is_file_name(t)),
-        summary: field("pdf-subject").and_then(|s| clean_summary(&s)),
+        summary: document.subject().and_then(|s| clean_summary(&s)),
         ..Metadata::default()
     };
     // Several authors are usually separated by semicolons.
-    for name in field("pdf-author").iter().flat_map(|a| a.split(';')) {
+    for name in document.author().iter().flat_map(|a| a.split(';')) {
         push_contributor(&mut metadata.contributors, name, Role::Author);
     }
     Ok(metadata)
 }
 
-/// Whether a PDF that libvips won't open still has what a reader needs to try:
+/// A rendered page: eight bits each of red, green and blue, with no gaps
+/// between rows.
+pub(crate) struct Rendered {
+    pub width: i32,
+    pub height: i32,
+    pub rgb: Vec<u8>,
+}
+
+/// Draws the first page on white. `long_side` is given the page's size in
+/// points and answers how many pixels its longer side should have.
+pub(crate) fn first_page(
+    path: &Path,
+    long_side: impl FnOnce(f64, f64) -> Result<i32, FormatError>,
+) -> Result<Rendered, FormatError> {
+    let failed = |e: &dyn std::fmt::Display| {
+        FormatError::Image(format!("the PDF's first page can't be drawn: {e}"))
+    };
+    let document = open(path).map_err(|e| failed(&e))?;
+    let page = document.page(0).ok_or_else(|| failed(&"it has no pages"))?;
+    let (page_width, page_height) = page.size();
+    let (page_width, page_height) = (page_width.max(1.0), page_height.max(1.0));
+    let scale = f64::from(long_side(page_width, page_height)?) / page_width.max(page_height);
+    let width = ((page_width * scale).round() as i32).max(1);
+    let height = ((page_height * scale).round() as i32).max(1);
+
+    let mut surface = ImageSurface::create(Format::Rgb24, width, height).map_err(|e| failed(&e))?;
+    {
+        let context = Context::new(&surface).map_err(|e| failed(&e))?;
+        // Most pages don't paint their own background.
+        context.set_source_rgb(1.0, 1.0, 1.0);
+        context.paint().map_err(|e| failed(&e))?;
+        context.scale(scale, scale);
+        page.render(&context);
+        context.status().map_err(|e| failed(&e))?;
+    }
+    let stride = surface.stride() as usize;
+    let data = surface.data().map_err(|e| failed(&e))?;
+    let mut rgb = Vec::with_capacity(width as usize * height as usize * 3);
+    for row in data.chunks_exact(stride) {
+        // Each pixel is a 32-bit number in the machine's byte order.
+        for pixel in row.as_chunks::<4>().0.iter().take(width as usize) {
+            let [_, r, g, b] = u32::from_ne_bytes(*pixel).to_be_bytes();
+            rgb.extend([r, g, b]);
+        }
+    }
+    Ok(Rendered { width, height, rgb })
+}
+
+/// Whether a PDF that poppler won't open still has what a reader needs to try:
 /// a lock, for which the reader can ask the password, or the trailer that
 /// leads to its pages. One that was cut short, or is noise after its first
 /// bytes, has neither.
