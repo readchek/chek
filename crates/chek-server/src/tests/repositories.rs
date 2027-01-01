@@ -24,7 +24,7 @@ async fn readers_add_repositories_only_when_the_admin_allows() {
     )
     .await;
     let official = &list["items"][0];
-    assert_eq!(official["url"], "https://chek.page/extensions/index.json");
+    assert_eq!(official["url"], "https://extensions.chek.page/index.json");
     assert_eq!(official["allowListed"], true);
     assert_eq!(official["hasCredentials"], false);
     let official_url = official["url"].clone();
