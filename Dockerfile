@@ -63,6 +63,9 @@ RUN bun -e 'import { Glob } from "bun"; \
         if (gz.length < data.length) await Bun.write(`${file}.gz`, gz); \
     }'
 
+# What both images share, except Chek itself: it goes on last, so Chromium can
+# install while Chek compiles, and an update of the browser image downloads
+# Chek without downloading Chromium again.
 FROM debian:trixie-slim AS runtime
 # libvips makes cover thumbnails, and poppler and cairo draw PDF covers.
 # libarchive reads RAR and 7-Zip comics. CA certificates let Chek reach
@@ -73,8 +76,6 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 RUN useradd --system --uid 10001 --home-dir /data chek \
     && mkdir -p /data && chown chek /data
-COPY --from=build /chek /usr/local/bin/chek
-COPY --from=web /web/dist-server /usr/share/chek/web
 USER chek
 # libarchive reads entry names through the locale; without a UTF-8 one it
 # can't name entries with letters outside ASCII.
@@ -102,6 +103,8 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends chromium xvfb xauth tini fonts-liberation curl \
     && rm -rf /var/lib/apt/lists/*
 COPY --chmod=755 deploy/server/entrypoint.sh /usr/local/bin/chek-browser
+COPY --from=build /chek /usr/local/bin/chek
+COPY --from=web /web/dist-server /usr/share/chek/web
 USER chek
 # CloakBrowser's stealth Chromium is downloaded into the data volume on first
 # start, because its license doesn't allow redistributing the binary in an
@@ -113,3 +116,5 @@ ENV HOME=/data \
 ENTRYPOINT ["/usr/bin/tini", "-g", "--", "/usr/local/bin/chek-browser"]
 
 FROM runtime AS default
+COPY --from=build /chek /usr/local/bin/chek
+COPY --from=web /web/dist-server /usr/share/chek/web
