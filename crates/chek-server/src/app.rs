@@ -38,9 +38,7 @@ pub fn router(dir: &Path, public_url: Option<&Url>) -> Router<AppState> {
             .precompressed_br()
             .precompressed_gzip(),
     );
-    let public = public_url
-        .filter(|url| url.scheme() == "http")
-        .map(|url| url.origin().ascii_serialization());
+    let public = public_url.map(|url| url.origin().ascii_serialization());
     Router::new()
         .route("/api/{*rest}", axum::routing::any(missing))
         .route("/opds/{*rest}", axum::routing::any(missing))
@@ -56,34 +54,45 @@ async fn missing(request: Request) -> ApiError {
 }
 
 /// `FRAME_POLICY` with the server's own address beside `'self'` in
-/// `script-src`, when it's opened over plain http. Before Safari 26.5
-/// `'self'` in a sandboxed frame doesn't match an http address, so without
-/// it the reader's scripts don't load and books are blank. The address is
-/// `CHEK_PUBLIC_URL` when set, and what the request was sent to, since a
-/// server is often opened at home by another.
+/// `script-src`. In some versions of Safari `'self'` matches nothing in a
+/// sandboxed frame: an http address before 26.5, and any address in 26.5 on
+/// iPhone. Without the address the reader's scripts don't load there and
+/// books are blank. It's `CHEK_PUBLIC_URL` when set, and what the request
+/// was sent to, since a server is often opened at home by another.
 fn frame_policy(public: Option<&str>, headers: &HeaderMap) -> HeaderValue {
     let mut scripts = "script-src 'self'".to_owned();
-    let asked = asked_address(headers);
-    for address in public.into_iter().chain(asked.as_deref()) {
+    let asked = asked_host(headers);
+    // A proxy that serves https may not say so, and then it could be either.
+    let schemes: &[&str] = if forwarded_https(headers) {
+        &["https"]
+    } else {
+        &["http", "https"]
+    };
+    let asked = asked.iter().flat_map(|host| {
+        schemes
+            .iter()
+            .map(move |scheme| format!("{scheme}://{host}"))
+    });
+    for address in public.map(str::to_owned).into_iter().chain(asked) {
         scripts.push(' ');
-        scripts.push_str(address);
+        scripts.push_str(&address);
     }
     HeaderValue::from_str(&FRAME_POLICY.replacen("script-src 'self'", &scripts, 1))
         .unwrap_or(HeaderValue::from_static(FRAME_POLICY))
 }
 
-/// The http address in the request's `Host`, unless a proxy says the page is
-/// on https. The visitor writes that header, so one that isn't a plain host
-/// and port is left out: a space, `;` or `*` would change what the policy
-/// allows. `X-Forwarded-Host` isn't read, because a cache may keep an answer
-/// without telling two of them apart.
-fn asked_address(headers: &HeaderMap) -> Option<String> {
-    if headers
+fn forwarded_https(headers: &HeaderMap) -> bool {
+    headers
         .get("x-forwarded-proto")
         .is_some_and(|scheme| scheme == "https")
-    {
-        return None;
-    }
+}
+
+/// The host and port in the request's `Host`. The visitor writes that
+/// header, so one that isn't a plain host and port is left out: a space,
+/// `;` or `*` would change what the policy allows. `X-Forwarded-Host` isn't
+/// read, because a cache may keep an answer without telling two of them
+/// apart.
+fn asked_host(headers: &HeaderMap) -> Option<&str> {
     let host = headers.get(header::HOST)?.to_str().ok()?;
     let (name, port) = host.split_once(':').unwrap_or((host, "80"));
     let plain = !name.is_empty()
@@ -92,7 +101,7 @@ fn asked_address(headers: &HeaderMap) -> Option<String> {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.'))
         && port.bytes().all(|b| b.is_ascii_digit())
         && port.parse::<u16>().is_ok();
-    plain.then(|| format!("http://{host}"))
+    plain.then_some(host)
 }
 
 async fn headers(State(public): State<Option<String>>, request: Request, next: Next) -> Response {

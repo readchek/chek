@@ -14,6 +14,8 @@ mod metadata;
 mod mobi;
 mod natural;
 mod pdf;
+mod rar;
+mod sevenz;
 mod solid;
 mod text;
 

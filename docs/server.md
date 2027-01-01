@@ -58,8 +58,10 @@ their own repositories, and `chek ext build` builds them into a repository folde
   page and decompresses it. In a solid archive that means decompressing
   every earlier page too, so a solid RAR or a 7-Zip archive stays open for
   five minutes after its last page was read, with the next pages ready.
-  Opening one far into the book is still slow once. At most four stay open,
-  each keeping up to 16 MB of pages.
+  7-Zip usually starts its compression afresh every 64 MB, and a page is read
+  from the nearest such place. A RAR has none, so opening one far into the
+  book is slow once. At most four stay open, each keeping up to 16 MB of
+  pages.
 - Comic archives are often saved under the wrong comic extension, such as a
   ZIP named `.cbr`, so a file with any comic extension takes its format from
   its bytes.
@@ -329,11 +331,12 @@ number or a method a route doesn't take.
   do: a missing endpoint or built file answers 404.
 - The book reader shows each part of a book in a sandboxed frame from
   `/reader-frame/`, which gets its own policy: no network, only the
-  reader's scripts, and only the app may frame it. Over plain
-  http the policy also names the server's address, since `'self'` doesn't
-  match one in a sandboxed frame before Safari 26.5. The address is an http
-  `CHEK_PUBLIC_URL`, and the request's `Host` when that's a plain host and
-  port.
+  reader's scripts, and only the app may frame it. The
+  policy also names the server's address, because `'self'` matches nothing
+  in a sandboxed frame in some versions of Safari: over http before 26.5,
+  and at all in 26.5 on iPhone. The address is `CHEK_PUBLIC_URL`, and the
+  request's `Host` when that's a plain host and port, as https when a proxy
+  says so with `X-Forwarded-Proto` and as both http and https otherwise.
 - `GET /api/v1/server` answers before sign-in with the version and whether
   setup is still needed, so the panel knows to ask for the setup token.
 - `GET /api/v1/server/folders` lists an admin's choice of folder on the

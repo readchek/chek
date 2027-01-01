@@ -6,14 +6,16 @@
 
 use std::collections::VecDeque;
 use std::fs::File;
+use std::io::Cursor;
 use std::path::Path;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 use compress_tools::{ArchiveContents, ArchiveEntryInfo, ArchiveIteratorBuilder};
 
 use crate::cbz::is_page;
 use crate::epub::MAX_XML_BYTES;
 use crate::metadata::{self, Metadata};
+use crate::rar;
 use crate::solid::FileKey;
 use crate::{
     Compression, FormatError, MAX_ARCHIVE_ENTRIES, MAX_ENTRY_BYTES, PageEntry, natural_cmp,
@@ -69,7 +71,7 @@ fn is_comic_info(name: &str, size: u64) -> bool {
 
 /// The bytes of the archive's first `ComicInfo.xml`.
 fn read_comic_info(path: &Path) -> Result<Vec<u8>, FormatError> {
-    let entries = ArchiveIteratorBuilder::new(File::open(path)?)
+    let entries = ArchiveIteratorBuilder::new(open(path)?)
         .decoder(lossy)
         .filter(|name, stat| is_comic_info(name, u64::try_from(stat.st_size).unwrap_or(0)))
         .build()?;
@@ -95,7 +97,7 @@ pub(crate) fn read_entry(path: &Path, page: &PageEntry) -> Result<Vec<u8>, Forma
     // was indexed, so the names are checked on every read.
     check_names_once(&FileKey::of(path)?)?;
     let wanted = page.name.clone();
-    let entries = ArchiveIteratorBuilder::new(File::open(path)?)
+    let entries = ArchiveIteratorBuilder::new(open(path)?)
         .decoder(lossy)
         .filter(move |name, _| name == wanted)
         .build()?;
@@ -137,8 +139,9 @@ fn remember_names(key: FileKey) {
     readable.push_back(key);
 }
 
-/// [`list`]s an archive only to check its names, unless this process has
-/// already read them. Listing a solid RAR decompresses all of it.
+/// Checks an archive's names, unless this process has already read them.
+/// That takes [`list`]ing it, except for a RAR whose headers show that its
+/// names can be read, since listing a solid RAR decompresses all of it.
 pub(crate) fn check_names_once(key: &FileKey) -> Result<(), FormatError> {
     if READABLE
         .lock()
@@ -147,9 +150,24 @@ pub(crate) fn check_names_once(key: &FileKey) -> Result<(), FormatError> {
     {
         return Ok(());
     }
-    list(key.path())?;
+    let readable = rar::names(key.path())
+        .is_some_and(|names| names.iter().all(|name| name.is_ascii()) || reads_unicode_names());
+    if !readable {
+        list(key.path())?;
+    }
     remember_names(key.clone());
     Ok(())
+}
+
+/// Whether names with letters outside ASCII can be read in this process's
+/// locale, found out by listing an archive of one such name.
+fn reads_unicode_names() -> bool {
+    static READS: LazyLock<bool> = LazyLock::new(|| {
+        errno::set_errno(errno::Errno(0));
+        let archive = Cursor::new(include_bytes!("unicode-name.rar"));
+        compress_tools::list_archive_entries_with_encoding(archive, lossy).is_ok()
+    });
+    *READS
 }
 
 /// Lists the archive's entries through the wrapper's checked path.
@@ -160,7 +178,7 @@ pub(crate) fn check_names_once(key: &FileKey) -> Result<(), FormatError> {
 /// archive would crash the process on that, so the name is caught here first
 /// and the file fails with what to do.
 fn list(path: &Path) -> Result<Vec<ArchiveEntryInfo>, FormatError> {
-    match compress_tools::list_archive_entries_with_encoding(File::open(path)?, lossy) {
+    match compress_tools::list_archive_entries_with_encoding(open(path)?, lossy) {
         Ok(entries) => Ok(entries),
         Err(e) if e.to_string().contains("unreadable filename") => {
             Err(FormatError::Invalid(if locale_is_utf8() {
@@ -183,6 +201,17 @@ fn locale_is_utf8() -> bool {
             let value = value.to_ascii_lowercase();
             value.contains("utf-8") || value.contains("utf8")
         })
+}
+
+/// Opens an archive for libarchive to read.
+///
+/// For a name it can't read, libarchive looks at the thread's last error, and
+/// ends the whole process if that was running out of memory. An archive read
+/// earlier can have left that behind, so it's cleared first.
+pub(crate) fn open(path: &Path) -> std::io::Result<File> {
+    let file = File::open(path)?;
+    errno::set_errno(errno::Errno(0));
+    Ok(file)
 }
 
 /// Entry names that aren't UTF-8 are kept readable rather than failing the
