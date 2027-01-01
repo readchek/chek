@@ -183,8 +183,11 @@ impl Net {
         if url.scheme() != "https" {
             return Err(format!("`{url}` isn't HTTPS"));
         }
-        if !url.host_str().is_some_and(|host| self.sites.allows(host)) {
-            return Err(format!("`{url}` isn't on a site the extension declares"));
+        let host = url.host_str().unwrap_or_default();
+        if !self.sites.allows(host) {
+            return Err(format!(
+                "`{url}` isn't on a site the extension declares; its manifest's `sites` would need `{host}`"
+            ));
         }
         Ok(url)
     }

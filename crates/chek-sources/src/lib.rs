@@ -34,7 +34,7 @@ mod worker;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -205,6 +205,53 @@ fn describe(error: &SourceError) -> String {
 /// it half written.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Whether [`show_work`] was called.
+static SHOW_WORK: AtomicBool = AtomicBool::new(false);
+
+/// Prints extensions' requests, and what they write to standard error, such
+/// as a panic's message, to this process's own. For `chek ext try`, whose
+/// process only runs its user's extension; a server drops both.
+pub fn show_work() {
+    SHOW_WORK.store(true, Ordering::Relaxed);
+}
+
+/// Prints one request an extension made, if its author is watching.
+fn show_request(
+    method: &str,
+    url: &str,
+    started: Instant,
+    response: &Result<
+        bindings::chek::source::http::Response,
+        bindings::chek::source::http::HttpError,
+    >,
+) {
+    use bindings::chek::source::http::HttpError;
+    if !SHOW_WORK.load(Ordering::Relaxed) {
+        return;
+    }
+    let answer = match response {
+        Ok(response) => format!(
+            "{}, {} KB{}",
+            response.status,
+            response.body.len().div_ceil(1000),
+            if response.cached {
+                ", kept from before"
+            } else {
+                ""
+            }
+        ),
+        Err(HttpError::NotAllowed(reason)) => format!("refused: {reason}"),
+        Err(HttpError::TooLarge) => format!("over {} MiB", MAX_RESPONSE >> 20),
+        Err(HttpError::TooManyRequests) => format!("over {MAX_REQUESTS} requests in one call"),
+        Err(HttpError::Timeout) => "timed out".to_owned(),
+        Err(HttpError::Failed(reason)) => reason.clone(),
+    };
+    eprintln!(
+        "  {method} {url}: {answer}, {} ms",
+        started.elapsed().as_millis()
+    );
 }
 
 /// Compiles and runs extensions. Make one and share it.
@@ -1423,12 +1470,15 @@ fn new_store(
     context: Option<Arc<Context>>,
     transforming: bool,
 ) -> Result<Store<State>, Error> {
+    let mut wasi = WasiCtx::builder();
+    wasi.allow_tcp(false)
+        .allow_udp(false)
+        .allow_ip_name_lookup(false);
+    if SHOW_WORK.load(Ordering::Relaxed) {
+        wasi.inherit_stderr();
+    }
     let state = State {
-        wasi: WasiCtx::builder()
-            .allow_tcp(false)
-            .allow_udp(false)
-            .allow_ip_name_lookup(false)
-            .build(),
+        wasi: wasi.build(),
         table: ResourceTable::new(),
         limits: StoreLimitsBuilder::new().memory_size(MAX_MEMORY).build(),
         context,
@@ -1474,6 +1524,25 @@ impl bindings::chek::source::types::Host for State {}
 
 impl bindings::chek::source::http::Host for State {
     fn fetch(
+        &mut self,
+        request: bindings::chek::source::http::Request,
+    ) -> Result<bindings::chek::source::http::Response, bindings::chek::source::http::HttpError>
+    {
+        use bindings::chek::source::http::Method;
+        let method = match request.method {
+            Method::Get => "GET",
+            Method::Post => "POST",
+        };
+        let (url, started) = (request.url.clone(), Instant::now());
+        let response = self.respond(request);
+        show_request(method, &url, started, &response);
+        response
+    }
+}
+
+impl State {
+    /// Answers a request from the cache, or sends it.
+    fn respond(
         &mut self,
         request: bindings::chek::source::http::Request,
     ) -> Result<bindings::chek::source::http::Response, bindings::chek::source::http::HttpError>
@@ -1759,9 +1828,7 @@ impl bindings::chek::source::cookies::Host for State {
 fn check_manifest(mut manifest: Manifest) -> Result<Manifest, Error> {
     let id = &manifest.id;
     if !valid_id(id) {
-        return Err(Error::Manifest(format!(
-            "id `{id}` isn't in reverse-DNS form such as `org.example.comics`"
-        )));
+        return Err(Error::Manifest(bad_id(id)));
     }
     if manifest.name.trim().is_empty() {
         return Err(Error::Manifest("the name is empty".to_owned()));
@@ -1777,6 +1844,19 @@ fn check_manifest(mut manifest: Manifest) -> Result<Manifest, Error> {
         truncate(language, 35);
     }
     Ok(manifest)
+}
+
+/// Checks an id and sites as loading the extension does, for tools that
+/// publish one without loading it.
+pub fn check_names(id: &str, sites: &[String]) -> Result<(), String> {
+    if !valid_id(id) {
+        return Err(bad_id(id));
+    }
+    Sites::parse(sites).map(drop)
+}
+
+fn bad_id(id: &str) -> String {
+    format!("id `{id}` isn't in reverse-DNS form such as `org.example.comics`")
 }
 
 /// Whether an extension id is in reverse-DNS form, such as

@@ -14,9 +14,9 @@ use axum::routing::{get, patch, post, put};
 use axum::{Json, Router};
 use chek_catalog::{
     Catalog, CatalogError, Library, LibraryKind, PageRecord, PublicationFile, PublicationSummary,
-    ReadingCursor, ScanStatus, SeriesSummary,
+    ReadingCursor, RecentBy, RecentSeriesCursor, ScanStatus, SeriesSummary,
 };
-use chek_formats::{Compression, PageEntry};
+use chek_formats::{Compression, PageEntry, natural_key};
 use chek_library::{KavitaConfig, KomgaAuth, KomgaConfig, ScanOptions, SourceConfig};
 use serde::{Deserialize, Serialize};
 use tower::ServiceExt;
@@ -167,6 +167,7 @@ pub fn router(state: AppState) -> Router {
             "/api/v1/libraries/{id}/series",
             get(list_series).post(crate::source_libraries::follow_series),
         )
+        .route("/api/v1/libraries/{id}/series/letters", get(series_letters))
         .route(
             "/api/v1/series/{id}",
             get(get_series).patch(crate::edits::edit_series),
@@ -1074,23 +1075,96 @@ pub(crate) async fn search_publications(
     }
 }
 
+/// What a library's series are listed by.
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum SeriesSort {
+    #[default]
+    Title,
+    Added,
+    Read,
+}
+
+#[derive(Deserialize)]
+struct SeriesQuery {
+    cursor: Option<String>,
+    limit: Option<u32>,
+    #[serde(default)]
+    sort: SeriesSort,
+    from: Option<String>,
+}
+
 async fn list_series(
     State(state): State<AppState>,
     current: CurrentUser,
     Path(id): Path<i64>,
-    Query(query): Query<PageQuery>,
+    Query(query): Query<SeriesQuery>,
 ) -> Result<Json<Page<SeriesDto>>, ApiError> {
     readable_library(&current, id)?;
-    let after = parse_cursor(query.cursor.as_deref())?;
     let limit = page_limit(query.limit);
+    let by = match query.sort {
+        SeriesSort::Title => {
+            let after = parse_cursor(query.cursor.as_deref())?;
+            // `#` is the start of the list: it stands for all that sorts before A.
+            let from = query.from.filter(|from| from != "#");
+            if from
+                .as_ref()
+                .is_some_and(|from| from.chars().count() > MAX_QUERY_CHARS)
+            {
+                return Err(ApiError::bad_request(format!(
+                    "from is longer than {MAX_QUERY_CHARS} characters"
+                )));
+            }
+            let items = in_library(&state, &current, id, move |c, _| {
+                c.series_list(
+                    id,
+                    from.as_deref().map(natural_key).as_deref(),
+                    after,
+                    limit,
+                )
+            })
+            .await?;
+            let next_cursor = cursor_after(&items, limit, |s| s.id.to_string());
+            return Ok(Json(Page {
+                items: items.into_iter().map(Into::into).collect(),
+                next_cursor,
+            }));
+        }
+        SeriesSort::Added => RecentBy::Added,
+        SeriesSort::Read => RecentBy::Read,
+    };
+    if query.from.is_some() {
+        return Err(ApiError::bad_request(
+            "from needs the series sorted by title",
+        ));
+    }
+    let after: Option<RecentSeriesCursor> = query
+        .cursor
+        .map(|c| c.parse())
+        .transpose()
+        .map_err(|_| ApiError::bad_request("cursor is not valid"))?;
+    let user = current.user.id;
     let items = in_library(&state, &current, id, move |c, _| {
-        c.series_list(id, after, limit)
+        c.recent_series(id, user, by, after.as_ref(), limit)
     })
     .await?;
-    let next_cursor = cursor_after(&items, limit, |s| s.id.to_string());
+    let next_cursor = cursor_after(&items, limit, |(_, cursor)| cursor.to_string());
     Ok(Json(Page {
-        items: items.into_iter().map(Into::into).collect(),
+        items: items.into_iter().map(|(series, _)| series.into()).collect(),
         next_cursor,
+    }))
+}
+
+/// The letters a library's series titles start with, to jump to in its list.
+async fn series_letters(
+    State(state): State<AppState>,
+    current: CurrentUser,
+    Path(id): Path<i64>,
+) -> Result<Json<Page<String>>, ApiError> {
+    let items = in_library(&state, &current, id, move |c, _| c.series_letters(id)).await?;
+    Ok(Json(Page {
+        items,
+        next_cursor: None,
     }))
 }
 

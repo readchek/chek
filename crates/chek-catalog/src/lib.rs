@@ -17,6 +17,7 @@ mod extensions;
 mod identities;
 mod progress;
 mod remote;
+mod series_lists;
 mod sources;
 mod users;
 
@@ -26,6 +27,7 @@ pub use extensions::{ExtensionInstall, ExtensionRepository};
 pub use identities::{Identity, LinkOutcome, UnlinkOutcome};
 pub use progress::{MarkScope, Progress, ProgressSave, ReadingCursor};
 pub use remote::{RemoteContent, RemoteItem};
+pub use series_lists::{RecentBy, RecentSeriesCursor};
 pub use sources::{RemoteChapter, RemoteSeries};
 pub use users::{
     NewUser, Role, Session, SessionUser, User, UserChanges, UserUpdate, UserWithPassword,
@@ -765,10 +767,11 @@ impl Catalog {
     }
 
     /// Lists a library's series by title, starting after the series id
-    /// `after`.
+    /// `after`. With `from`, a sort key, titles before it are left out.
     pub fn series_list(
         &self,
         library_id: i64,
+        from: Option<&str>,
         after: Option<i64>,
         limit: u32,
     ) -> Result<Vec<SeriesSummary>> {
@@ -780,13 +783,26 @@ impl Catalog {
         } else {
             ""
         };
+        let start = if from.is_some() {
+            "AND s.sort_title >= ?4"
+        } else {
+            ""
+        };
         let sql = format!(
             "{SERIES_SELECT}
-             WHERE s.library_id = ?1 {cursor}
+             WHERE s.library_id = ?1 {cursor} {start}
              ORDER BY s.sort_title, s.id
              LIMIT ?3"
         );
-        self.rows(&sql, params![library_id, after, limit], series_from_row)
+        // A statement without `from` has only three parameters to bind.
+        match from {
+            Some(from) => self.rows(
+                &sql,
+                params![library_id, after, limit, from],
+                series_from_row,
+            ),
+            None => self.rows(&sql, params![library_id, after, limit], series_from_row),
+        }
     }
 
     /// Publications matching every word of `query` in their title, series,

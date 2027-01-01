@@ -236,7 +236,7 @@ async fn library(
     api::readable_library(&current, id)?;
     let after = api::parse_cursor(query.cursor.as_deref())?;
     let (library, series) = api::in_library(&state, &current, id, move |c, library| {
-        Ok((library, c.series_list(id, after, PAGE_SIZE)?))
+        Ok((library, c.series_list(id, None, after, PAGE_SIZE)?))
     })
     .await?;
 

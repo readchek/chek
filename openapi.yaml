@@ -1288,8 +1288,33 @@ paths:
       tags: [Catalog]
       operationId: listLibrarySeries
       summary: List a library's series
-      description: Series in title order, with numbers inside titles compared by value.
+      description: >-
+        Series in title order, with numbers inside titles compared by value,
+        unless `sort` asks for another order. Every order lists every series.
+        Pass the same `sort` and `from` with a `cursor` as on the first page.
+        Servers up to 0.7.0 ignore `sort` and `from`; they also have no
+        `/series/letters`, so ask for that first to tell them apart.
       parameters:
+        - name: sort
+          in: query
+          description: >-
+            `added` puts the series with the newest available publication
+            first, and `read` the one you last read from. Series you never
+            read from follow in title order.
+          schema:
+            type: string
+            enum: [title, added, read]
+            default: title
+        - name: from
+          in: query
+          description: >-
+            Start the title order here, such as at a letter from
+            `/series/letters`, leaving out the titles before it. Any start of
+            a title works. `#` is the start of the list. Only with titles in
+            order.
+          schema:
+            type: string
+            maxLength: 200
         - $ref: "#/components/parameters/Cursor"
         - $ref: "#/components/parameters/Limit"
       responses:
@@ -1481,6 +1506,37 @@ paths:
                     description: Pass as `cursor` to get the next page. Absent on the last page.
         "400":
           $ref: "#/components/responses/BadRequest"
+        "500":
+          $ref: "#/components/responses/Internal"
+  /api/v1/libraries/{libraryId}/series/letters:
+    parameters:
+      - $ref: "#/components/parameters/LibraryId"
+    get:
+      tags: [Catalog]
+      operationId: listSeriesLetters
+      summary: List the letters a library's series start with
+      description: >-
+        The first letters of the series titles, in the order the titles are
+        listed, to jump to with `from` on the library's series. `#` stands
+        for what comes before A, such as numbers.
+      responses:
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "200":
+          description: The letters. Empty when the library has no series.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      type: string
+                    example: ["#", "A", "B", "É"]
+        "404":
+          $ref: "#/components/responses/NotFound"
         "500":
           $ref: "#/components/responses/Internal"
   /api/v1/recently-added:

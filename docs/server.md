@@ -440,6 +440,15 @@ number or a method a route doesn't take.
 - The API lists a library's series in title order with a publication count
   and the publication whose cover stands for the series, and lists each
   series' publications on their own.
+- Series can also be listed by what was added last or what the user read
+  last, then the rest by title. The first walks publications from the
+  newest and stops when a page is full; the second goes through what the
+  user has read. Neither needs an index of its own. Their cursor carries
+  what placed the last series, so a book added or read between two pages
+  doesn't move where the next one starts.
+- To jump to a letter, a client asks which letters the titles start with and
+  lists the series from one of them. Titles sort by their lowercase letters,
+  so accented ones follow Z.
 
 ## Search
 

@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use std::{env, fs, process, thread};
 
-use chek_catalog::{Catalog, NewUser, Role, User};
+use chek_catalog::{Catalog, NewUser, RecentBy, RecentSeriesCursor, Role, User};
 use chek_library::ScanOptions;
 use serde_json::{Value, json};
 
@@ -247,7 +247,9 @@ fn queries(catalog: &Catalog, library: i64, admin: &User, reader: &User, items: 
     let mut series_ids = Vec::new();
     let mut after = None;
     loop {
-        let page = catalog.series_list(library, after, PAGE).expect("a page");
+        let page = catalog
+            .series_list(library, None, after, PAGE)
+            .expect("a page");
         series_ids.extend(page.iter().map(|s| s.id));
         after = page.last().map(|s| s.id);
         if page.len() < PAGE as usize {
@@ -297,14 +299,43 @@ fn queries(catalog: &Catalog, library: i64, admin: &User, reader: &User, items: 
             .len()
     });
     time("series, first page", &|| {
-        catalog.series_list(library, None, PAGE).unwrap().len()
-    });
-    time("series, middle page", &|| {
         catalog
-            .series_list(library, Some(middle_series), PAGE)
+            .series_list(library, None, None, PAGE)
             .unwrap()
             .len()
     });
+    time("series, middle page", &|| {
+        catalog
+            .series_list(library, None, Some(middle_series), PAGE)
+            .unwrap()
+            .len()
+    });
+    time("series, from a letter", &|| {
+        catalog
+            .series_list(library, Some("the s"), None, PAGE)
+            .unwrap()
+            .len()
+    });
+    time("series letters", &|| {
+        catalog.series_letters(library).unwrap().len()
+    });
+    for (name, by) in [("added", RecentBy::Added), ("read", RecentBy::Read)] {
+        let list = |after: Option<&RecentSeriesCursor>| {
+            catalog
+                .recent_series(library, reader.id, by, after, PAGE)
+                .unwrap()
+        };
+        time(&format!("series by {name}, first page"), &|| {
+            list(None).len()
+        });
+        let mut middle = None;
+        for _ in 0..series_ids.len() / PAGE as usize / 2 {
+            middle = list(middle.as_ref()).pop().map(|(_, cursor)| cursor);
+        }
+        time(&format!("series by {name}, middle page"), &|| {
+            list(middle.as_ref()).len()
+        });
+    }
     time("series publications", &|| {
         catalog
             .series_publications(series_id, None, PAGE, false)

@@ -1,0 +1,4 @@
+# With rustup, this adds the WebAssembly target the first time you build.
+[toolchain]
+channel = "stable"
+targets = ["wasm32-wasip2"]
