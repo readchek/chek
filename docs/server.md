@@ -91,6 +91,10 @@ their own repositories, and `chek ext build` builds them into a repository folde
   rather than watching the folders, because file events don't arrive from
   network shares and many container mounts.
 
+Every refusal under `/api` and `/opds` is JSON with a `code` and a `message`,
+including those the web framework makes itself, such as an id that isn't a
+number or a method a route doesn't take.
+
 ## Uploads
 
 - Admins upload a file into a folder library by path. The body streams to a
@@ -375,6 +379,8 @@ their own repositories, and `chek ext build` builds them into a repository folde
 
 ## OPDS
 
+- `/opds` and `/opds/v2` redirect to the catalog, since other servers answer
+  there.
 - `/opds/v2/catalog` lists "Continue reading", "Recently added" and the
   libraries the user may open. Each library is a navigation feed of its
   series, led by "All publications" and "Recently added" links, and each

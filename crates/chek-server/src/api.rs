@@ -284,6 +284,7 @@ pub fn router(state: AppState) -> Router {
         .merge(crate::opds::router(state.clone()))
         .merge(crate::oauth::router())
         .merge(app)
+        .layer(axum::middleware::from_fn(crate::rejections::as_api_errors))
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             crate::telemetry::trace_request,

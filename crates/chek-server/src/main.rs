@@ -19,6 +19,7 @@ mod oauth;
 mod oidc;
 mod opds;
 mod progress;
+mod rejections;
 mod releases;
 mod remote;
 mod restore;
