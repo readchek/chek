@@ -21,7 +21,7 @@ use std::time::{Duration, Instant, SystemTime};
 use compress_tools::{ArchiveContents, ArchiveIteratorBuilder};
 
 use crate::cbz::is_page;
-use crate::libarchive::{check_names_once, lossy};
+use crate::libarchive::{self, check_names_once, lossy};
 use crate::sevenz::Index;
 use crate::{MAX_ENTRY_BYTES, PageEntry};
 
@@ -350,7 +350,7 @@ impl Archive {
     /// Goes through the archive from its start. Ends with [`Next::GoOn`] at
     /// its end, or where it can't be read any further.
     fn walk(self: &Arc<Self>) -> Next {
-        let Ok(file) = File::open(&self.key.path) else {
+        let Ok(file) = libarchive::open(&self.key.path) else {
             return Next::GoOn;
         };
         // libarchive gives the filter each entry's name and size, and skips

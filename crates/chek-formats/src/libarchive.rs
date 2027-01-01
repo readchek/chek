@@ -69,7 +69,7 @@ fn is_comic_info(name: &str, size: u64) -> bool {
 
 /// The bytes of the archive's first `ComicInfo.xml`.
 fn read_comic_info(path: &Path) -> Result<Vec<u8>, FormatError> {
-    let entries = ArchiveIteratorBuilder::new(File::open(path)?)
+    let entries = ArchiveIteratorBuilder::new(open(path)?)
         .decoder(lossy)
         .filter(|name, stat| is_comic_info(name, u64::try_from(stat.st_size).unwrap_or(0)))
         .build()?;
@@ -95,7 +95,7 @@ pub(crate) fn read_entry(path: &Path, page: &PageEntry) -> Result<Vec<u8>, Forma
     // was indexed, so the names are checked on every read.
     check_names_once(&FileKey::of(path)?)?;
     let wanted = page.name.clone();
-    let entries = ArchiveIteratorBuilder::new(File::open(path)?)
+    let entries = ArchiveIteratorBuilder::new(open(path)?)
         .decoder(lossy)
         .filter(move |name, _| name == wanted)
         .build()?;
@@ -160,7 +160,7 @@ pub(crate) fn check_names_once(key: &FileKey) -> Result<(), FormatError> {
 /// archive would crash the process on that, so the name is caught here first
 /// and the file fails with what to do.
 fn list(path: &Path) -> Result<Vec<ArchiveEntryInfo>, FormatError> {
-    match compress_tools::list_archive_entries_with_encoding(File::open(path)?, lossy) {
+    match compress_tools::list_archive_entries_with_encoding(open(path)?, lossy) {
         Ok(entries) => Ok(entries),
         Err(e) if e.to_string().contains("unreadable filename") => {
             Err(FormatError::Invalid(if locale_is_utf8() {
@@ -183,6 +183,17 @@ fn locale_is_utf8() -> bool {
             let value = value.to_ascii_lowercase();
             value.contains("utf-8") || value.contains("utf8")
         })
+}
+
+/// Opens an archive for libarchive to read.
+///
+/// For a name it can't read, libarchive looks at the thread's last error, and
+/// ends the whole process if that was running out of memory. An archive read
+/// earlier can have left that behind, so it's cleared first.
+pub(crate) fn open(path: &Path) -> std::io::Result<File> {
+    let file = File::open(path)?;
+    errno::set_errno(errno::Errno(0));
+    Ok(file)
 }
 
 /// Entry names that aren't UTF-8 are kept readable rather than failing the

@@ -404,6 +404,7 @@ dependencies = [
  "compress-tools",
  "crc32fast",
  "encoding_rs",
+ "errno",
  "flate2",
  "gio",
  "liblzma",

@@ -97,3 +97,28 @@ fn a_page_past_the_damage_in_a_7_zip_comic_still_reads() {
     assert!(read_page(&damaged, &pages[0]).is_err());
     assert!(read_page(&damaged, &pages[7]).unwrap() == page(7));
 }
+
+/// libarchive ends the process over a name it can't read when the thread's
+/// last error was running out of memory, whatever caused that.
+#[test]
+fn an_unreadable_name_after_running_out_of_memory_fails_only_its_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("name.cbr");
+    let archive =
+        b"\x52\x61\x72\x21\x1a\x07\x01\x00\xc5\x1a\x33\x32\x03\x01\x00\x00\x78\x0a\xdf\x52\
+        \x18\x02\x02\x01\x04\x01\xa4\x83\x02\x83\x16\xdc\x8c\x00\x01\x09\xc3\xa9\xe6\x61\
+        \xe3\x2e\x70\x6e\x67\xd2\x19\xb2\x3a\x35\x03\x05\x00\x00";
+    std::fs::write(&path, archive).unwrap();
+    const ENOMEM: i32 = 12;
+    errno::set_errno(errno::Errno(ENOMEM));
+    let _ = inspect(&path, Format::Cbr);
+    let page = PageEntry {
+        name: "page.png".to_owned(),
+        data_offset: 0,
+        compressed_size: 1,
+        size: 1,
+        compression: Compression::Archive,
+    };
+    errno::set_errno(errno::Errno(ENOMEM));
+    assert!(read_page(&path, &page).is_err());
+}
