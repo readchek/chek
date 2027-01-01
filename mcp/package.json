@@ -1,6 +1,6 @@
 {
 	"name": "@readchek/mcp",
-	"version": "0.2.0",
+	"version": "0.3.0",
 	"description": "Use your Chek server from Claude, Codex and other MCP clients",
 	"license": "AGPL-3.0-only",
 	"repository": { "type": "git", "url": "git+https://github.com/readchek/chek.git", "directory": "mcp" },
