@@ -267,4 +267,22 @@ async fn kavita_libraries_sync_serve_and_write_back() {
             "seriesId": 10, "libraryId": 1, "bookScrollId": null,
         })]
     );
+
+    // A new key replaces the old one once Kavita accepts it, and what wasn't
+    // sent stays as it was.
+    let change = |key: &str| {
+        server
+            .patch(&format!("/api/v1/libraries/{library}"))
+            .bearer_auth(&admin)
+            .json(&json!({ "kavita": { "url": kavita, "apiKey": key } }))
+            .send()
+    };
+    let response = change("not-the-key").await.unwrap();
+    assert_error(response, StatusCode::BAD_REQUEST, "source_check_failed").await;
+    let response = change(API_KEY).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let changed = body(response).await;
+    assert_eq!(changed["name"], "Manga");
+    assert_eq!(changed["source"]["libraryIds"], json!(["1"]));
+    assert!(changed["source"]["progressUserId"].is_number(), "{changed}");
 }
