@@ -3,7 +3,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 import { hostname } from "node:os";
 import { createInterface, type Interface } from "node:readline/promises";
-import { normalizeUrl, signInWithPassword } from "./client.ts";
+import { findServer, signInWithPassword } from "./client.ts";
 import { deleteSession, loadSession, saveSession } from "./session.ts";
 
 const device = `chek-mcp on ${hostname().replace(/\.local$/, "")}`;
@@ -170,11 +170,11 @@ export interface LoginOptions {
 export async function login(options: LoginOptions): Promise<void> {
 	const saved = await loadSession();
 	const entered = options.url ?? process.env.CHEK_URL ?? (await ask(`Chek server${saved ? ` (${saved.url})` : ""}: `));
-	const baseUrl = normalizeUrl(entered || saved?.url || "");
 	if (!entered && !saved) throw new Error("Give the address of your Chek server");
-
-	const health = await fetch(`${baseUrl}/health`).catch(() => undefined);
-	if (!health?.ok) throw new Error(`No Chek server answered at ${baseUrl}`);
+	const { baseUrl, info } = await findServer(entered || saved?.url || "");
+	if (info.setupRequired) {
+		throw new Error(`The server at ${baseUrl} has no accounts yet. Open ${baseUrl}/admin in a browser to set it up, then sign in.`);
+	}
 
 	let provider = options.provider;
 	if (!provider && !options.password) {

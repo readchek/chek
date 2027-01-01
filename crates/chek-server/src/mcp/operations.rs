@@ -291,47 +291,114 @@ fn portable(node: &Value) -> Value {
     }
 }
 
-/// Ranks operations by how many of the query's words they mention, names
-/// counting most, and keeps the best 15. An empty query lists them all.
-pub fn search(query: &str, tag: Option<&str>) -> Vec<&'static Operation> {
-    let words: Vec<String> = query
-        .to_lowercase()
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| w.len() > 1)
-        .map(|w| {
-            w.strip_suffix("es")
-                .or_else(|| w.strip_suffix('s'))
-                .unwrap_or(w)
+/// Words in a question that say nothing about which operation answers it.
+const FILLER_WORDS: &[&str] = &[
+    "a", "all", "an", "and", "any", "are", "as", "at", "be", "by", "can", "do", "does", "for",
+    "from", "get", "how", "i", "in", "is", "it", "me", "my", "of", "on", "or", "show", "that",
+    "the", "this", "to", "was", "what", "which", "with", "you", "your",
+];
+
+/// What people call things, next to what the API calls them.
+const OTHER_NAMES: &[(&str, &str)] = &[
+    ("book", "publication"),
+    ("comic", "publication"),
+    ("volume", "publication"),
+    ("people", "user"),
+    ("person", "user"),
+    ("error", "failure"),
+    ("problem", "failure"),
+    ("unread", "progres"),
+    ("place", "progres"),
+];
+
+/// The words of a text, each without the ending that tells `book` from
+/// `books`. Operation ids are split where their capitals are.
+fn stems(text: &str) -> Vec<String> {
+    let mut spaced = String::with_capacity(text.len() + 8);
+    let mut previous_is_lower = false;
+    for c in text.chars() {
+        if c.is_ascii_uppercase() && previous_is_lower {
+            spaced.push(' ');
+        }
+        previous_is_lower = c.is_ascii_lowercase();
+        spaced.push(c.to_ascii_lowercase());
+    }
+    spaced
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| word.len() > 1)
+        .map(|word| {
+            let endings: &[&str] = if word.len() > 4 {
+                &["ing", "ed", "es", "s"]
+            } else {
+                &["s"]
+            };
+            endings
+                .iter()
+                .find_map(|ending| word.strip_suffix(ending))
+                .unwrap_or(word)
                 .to_owned()
         })
-        .collect();
+        .collect()
+}
+
+/// Ranks operations by the query's words they mention, and keeps the best
+/// 15. A word in the name counts most, and a word few operations mention
+/// counts more than one most of them do. An empty query lists them all.
+/// Keep it in step with `findOperations` in `mcp/src/tools.ts`.
+pub fn search(query: &str, tag: Option<&str>) -> Vec<&'static Operation> {
+    let mut words: Vec<String> = Vec::new();
+    for word in stems(query) {
+        if FILLER_WORDS.contains(&word.as_str()) {
+            continue;
+        }
+        let other = OTHER_NAMES.iter().find(|(name, _)| *name == word);
+        for word in [Some(word), other.map(|(_, name)| (*name).to_owned())]
+            .into_iter()
+            .flatten()
+        {
+            if !words.contains(&word) {
+                words.push(word);
+            }
+        }
+    }
     let candidates = OPERATIONS
         .iter()
         .filter(|o| tag.is_none_or(|t| o.tag.eq_ignore_ascii_case(t)));
     if words.is_empty() {
         return candidates.collect();
     }
-    let mut scored: Vec<(usize, &Operation)> = candidates
-        .map(|operation| {
-            let name = format!("{} {}", operation.id, operation.summary).to_lowercase();
-            let rest = format!(
-                "{} {} {}",
-                operation.path, operation.tag, operation.description
-            )
-            .to_lowercase();
-            let score = words
-                .iter()
-                .map(|w| {
-                    usize::from(name.contains(w.as_str())) * 3
-                        + usize::from(rest.contains(w.as_str()))
-                })
-                .sum();
-            (score, operation)
+    let texts: Vec<(&Operation, Vec<String>, Vec<String>)> = candidates
+        .map(|o| {
+            let name = stems(&format!("{} {}", o.id, o.summary));
+            let rest = stems(&format!("{} {} {}", o.path, o.tag, o.description));
+            (o, name, rest)
         })
-        .filter(|(score, _)| *score > 0)
         .collect();
-    scored.sort_by_key(|(score, _)| std::cmp::Reverse(*score));
-    scored.into_iter().take(15).map(|(_, o)| o).collect()
+    // A longer word with the same start is another form of it, but not when
+    // much longer: `book` isn't `bookmark`.
+    let mentions = |text: &[String], word: &str| {
+        text.iter()
+            .any(|other| other.starts_with(word) && other.len() - word.len() <= 3)
+    };
+    let mut scores = vec![0.0_f64; texts.len()];
+    for word in &words {
+        let found: Vec<(bool, bool)> = texts
+            .iter()
+            .map(|(_, name, rest)| (mentions(name, word), mentions(rest, word)))
+            .collect();
+        let count = found.iter().filter(|(name, rest)| *name || *rest).count();
+        let weight = (1.0 + texts.len() as f64 / count.max(1) as f64).ln();
+        for (score, (name, rest)) in scores.iter_mut().zip(found) {
+            *score += weight * f64::from(u8::from(name) * 3 + u8::from(rest));
+        }
+    }
+    let mut ranked: Vec<(f64, &Operation)> = scores
+        .into_iter()
+        .zip(texts.iter().map(|(operation, ..)| *operation))
+        .filter(|(score, _)| *score > 0.0)
+        .collect();
+    ranked.sort_by(|(a, _), (b, _)| b.total_cmp(a));
+    ranked.into_iter().take(15).map(|(_, o)| o).collect()
 }
 
 #[cfg(test)]
@@ -355,5 +422,24 @@ mod tests {
         );
         assert!(OPERATIONS.iter().all(|o| o.tag != "OPDS"));
         assert!(OPERATIONS.len() > 70);
+    }
+
+    /// Questions in people's own words lead to the operation that answers
+    /// them. The package's tests ask the same.
+    #[test]
+    fn finds_operations_by_what_people_ask() {
+        for (query, expected) in [
+            ("search books", "searchPublications"),
+            ("upload a book", "uploadFile"),
+            ("mark a book as read", "saveProgress"),
+            ("what am I reading", "listContinueReading"),
+            ("scan errors", "listScanFailures"),
+            ("source chapters", "listRemoteChapters"),
+            ("devices", "listSessions"),
+        ] {
+            let found = search(query, None);
+            let best: Vec<&str> = found.iter().take(3).map(|o| o.id.as_str()).collect();
+            assert!(best.contains(&expected), "{query}: {best:?}");
+        }
     }
 }
