@@ -26,6 +26,10 @@ RUN cargo chef prepare --recipe-path recipe.json
 # Cache mounts can't do this in CI: each build starts on a fresh runner, and
 # the GitHub Actions cache stores layers but not mounts.
 FROM chef AS build
+# CI lowers this on pull requests that change dependencies, to check the image
+# sooner. Published images always use 3.
+ARG OPT_LEVEL=3
+ENV CARGO_PROFILE_RELEASE_OPT_LEVEL=${OPT_LEVEL}
 COPY --from=planner /src/recipe.json recipe.json
 RUN cargo chef cook --release --locked --recipe-path recipe.json --bin chek-server
 COPY Cargo.toml Cargo.lock ./
