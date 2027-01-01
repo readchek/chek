@@ -204,3 +204,95 @@ async fn a_library_pages_through_its_series_without_gaps() {
         assert_eq!(paged, whole, "pages of {limit}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_library_lists_its_series_by_what_was_added_or_read_last_and_from_a_letter() {
+    let server = Server::start().await;
+    let admin = server.admin().await;
+    let book = cbz(&[("01.png", &RED_PNG)]);
+    let folder = server.folder(
+        "comics",
+        &[
+            ("100 Nights/01.cbz", &book),
+            ("Apple/01.cbz", &book),
+            ("Mango/01.cbz", &book),
+            ("mint/01.cbz", &book),
+            ("Élan/01.cbz", &book),
+        ],
+    );
+    let library = server.folder_library(&admin, "Comics", &folder).await;
+    let reader = server.reader(&admin, "reader", &[library]).await;
+    let path = format!("/api/v1/libraries/{library}/series");
+    // Every title a list answers, a page of two at a time.
+    let titles = async |token: &str, query: &str| {
+        let mut titles = Vec::new();
+        let mut cursor = String::new();
+        loop {
+            let page = server
+                .read(token, &format!("{path}?limit=2&{query}{cursor}"))
+                .await;
+            for series in page["items"].as_array().unwrap() {
+                titles.push(series["title"].as_str().unwrap().to_owned());
+            }
+            match page["nextCursor"].as_str() {
+                Some(next) => cursor = format!("&cursor={next}"),
+                None => return titles,
+            }
+        }
+    };
+
+    let by_title = ["100 Nights", "Apple", "Mango", "mint", "Élan"];
+    assert_eq!(titles(&reader, "").await, by_title);
+    assert_eq!(titles(&reader, "sort=title&from=%23").await, by_title);
+    assert_eq!(titles(&reader, "from=M").await, by_title[2..]);
+    assert_eq!(titles(&reader, "from=%C3%89").await, by_title[4..]);
+    let letters = server.read(&reader, &format!("{path}/letters")).await;
+    assert_eq!(letters, json!({ "items": ["#", "A", "M", "É"] }));
+
+    // A book added to a series brings it to the front.
+    std::fs::write(folder.join("Mango/02.cbz"), &book).unwrap();
+    server
+        .post(&format!("/api/v1/libraries/{library}/scan"))
+        .bearer_auth(&admin)
+        .send()
+        .await
+        .unwrap();
+    server.wait_for_scan(&admin, library).await;
+    let added = titles(&reader, "sort=added").await;
+    assert_eq!(added[0], "Mango");
+    assert_eq!(added.len(), by_title.len(), "{added:?}");
+
+    // What was read comes first, for its reader only, until it's cleared.
+    let mint = server.publications(&admin, library).await;
+    let mint = mint
+        .iter()
+        .find(|p| p["series"]["title"] == "mint")
+        .unwrap();
+    let place = format!("/api/v1/publications/{}", mint["id"]);
+    let read_first = ["mint", "100 Nights", "Apple", "Mango", "Élan"];
+    server
+        .put(&format!("{place}/finished"))
+        .bearer_auth(&reader)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(titles(&reader, "sort=read").await, read_first);
+    assert_eq!(titles(&admin, "sort=read").await, by_title);
+    server
+        .delete(&format!("{place}/progress"))
+        .bearer_auth(&reader)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(titles(&reader, "sort=read").await, by_title);
+
+    for query in ["sort=size", "sort=added&cursor=5", "sort=read&from=M"] {
+        let response = server
+            .get(&format!("{path}?{query}"))
+            .bearer_auth(&reader)
+            .send()
+            .await
+            .unwrap();
+        assert_error(response, StatusCode::BAD_REQUEST, "bad_request").await;
+    }
+}
