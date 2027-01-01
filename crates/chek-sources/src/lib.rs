@@ -16,6 +16,8 @@ mod calls;
 mod cdp;
 mod cookies;
 mod http;
+#[cfg(feature = "image-worker")]
+mod image_worker;
 mod images;
 mod installed;
 mod order;
@@ -43,8 +45,9 @@ use wasmtime::{Cache, CacheConfig, Config, Engine, Store, StoreLimits, StoreLimi
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
 pub use crate::cdp::browser_worker;
+#[cfg(feature = "image-worker")]
+pub use crate::image_worker::image_worker;
 pub use crate::installed::Extensions;
-pub use crate::transform::image_worker;
 
 use crate::browser::{Browser, FlareSolverr};
 use crate::cookies::Jar;
@@ -113,13 +116,21 @@ pub const CONTRACT_VERSION: &str = "0.6.0";
 /// that release as the component's `minServer`, so servers too old for a
 /// build skip it instead of failing to link it. When `source.wit` changes
 /// in a way older servers can't run, bump its package version and add a
-/// row naming the release the change ships in, here and in chek-cli's copy.
-pub const CONTRACTS: &[(&str, &str)] = &[
+/// row naming the release the change ships in.
+const CONTRACTS: &[(&str, &str)] = &[
     // 0.6.0 has been the package version since Chek 0.2.0, and grew until
     // 0.5.3 added comments. Servers before 0.5.3 ignore `minServer`
     // anyway, so the row names the release whose contract matches.
     ("0.6.0", "0.5.3"),
 ];
+
+/// The first Chek release that runs components built against `contract`.
+pub fn first_release(contract: &str) -> Option<&'static str> {
+    CONTRACTS
+        .iter()
+        .find(|(version, _)| *version == contract)
+        .map(|(_, release)| *release)
+}
 
 /// Memory one instance may grow to.
 const MAX_MEMORY: usize = 64 << 20;
@@ -317,7 +328,7 @@ impl Host {
     /// Compiles an extension and reads its manifest. Compiling takes a
     /// moment, so keep the returned source rather than loading it per call.
     /// With a `user`, its cookies and cache are theirs alone.
-    pub(crate) fn load(&self, wasm: &[u8], user: Option<i64>) -> Result<Source, Error> {
+    pub fn load(&self, wasm: &[u8], user: Option<i64>) -> Result<Source, Error> {
         let digest = repository::sha256_hex(wasm);
         let compiled = lock(&self.components).get(&digest).cloned();
         let component = match compiled {

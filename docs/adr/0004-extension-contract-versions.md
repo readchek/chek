@@ -10,4 +10,4 @@ table. Servers skip builds they can't run. Repositories keep old builds in
 `previous/`.
 
 **Consequences.** A breaking contract change costs a version bump, a table row
-in two crates, and a rebuild by each repository.
+(in two crates until `chek ext try` made the command use `chek-sources`), and a rebuild by each repository.

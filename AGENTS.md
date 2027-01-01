@@ -77,7 +77,7 @@ records why the main decisions were made.
   counted in `PRAGMA user_version`. Add a new file at the end of `MIGRATIONS`;
   never edit, reorder or remove a shipped one.
 - A change to `source.wit` that older servers can't run bumps its package
-  version and adds a `CONTRACTS` row in both `chek-sources` and `chek-cli`.
+  version and adds a `CONTRACTS` row in `chek-sources`.
 - Library grants hide: anything outside a reader's grants answers as not found.
 - `unsafe` code is forbidden across the workspace.
 - Every listener sets `TCP_NODELAY`.

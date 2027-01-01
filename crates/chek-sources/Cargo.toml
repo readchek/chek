@@ -7,11 +7,17 @@ rust-version.workspace = true
 repository.workspace = true
 license.workspace = true
 
+[features]
+default = ["image-worker"]
+# `image_worker`, which needs libvips. The `chek` command does without, so it
+# runs on computers that don't have it.
+image-worker = ["dep:libvips"]
+
 [dependencies]
 base64.workspace = true
 cookie_store.workspace = true
 command-group.workspace = true
-libvips.workspace = true
+libvips = { workspace = true, optional = true }
 reqwest.workspace = true
 rusqlite.workspace = true
 serde.workspace = true

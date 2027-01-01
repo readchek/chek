@@ -12,11 +12,6 @@ use wasmtime::component::{Component, Linker, ResourceTable, Val};
 use wasmtime::{Engine, Store};
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 
-/// A copy of `chek_sources::CONTRACTS`, which a test keeps the same: each
-/// contract version with the first Chek release that runs it. Copied so
-/// installing the CLI doesn't build the server's sources crate and libvips.
-const CONTRACTS: &[(&str, &str)] = &[("0.6.0", "0.5.3")];
-
 /// Orders release versions by number, as servers compare `minServer`.
 fn compare_versions(a: &str, b: &str) -> Ordering {
     let numbers = |v: &str| -> Option<Vec<u64>> {
@@ -201,10 +196,7 @@ fn read_manifest(engine: &Engine, wasm: &[u8]) -> Result<Entry, String> {
     };
     let mut entry = Entry::from_manifest(fields)?;
     let contract = contract(engine, &component)?;
-    entry.min_server = CONTRACTS
-        .iter()
-        .find(|(version, _)| *version == contract)
-        .map(|(_, release)| *release)
+    entry.min_server = chek_sources::first_release(&contract)
         .ok_or_else(|| {
             format!(
                 "it's built against version {contract} of Chek's source contract, which this chek doesn't know; update chek-cli"
@@ -361,11 +353,6 @@ mod tests {
             read.extensions[0].comments.as_deref(),
             Some(&["top".to_owned(), "newest".to_owned()][..])
         );
-    }
-
-    #[test]
-    fn contracts_match_the_server() {
-        assert_eq!(CONTRACTS, chek_sources::CONTRACTS);
     }
 
     /// Servers take the newest build they run, so a build is kept only for

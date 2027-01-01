@@ -9,6 +9,7 @@ mod cloudflare;
 mod compile;
 mod index;
 mod scaffold;
+mod trial;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -18,9 +19,15 @@ chek: work with Chek from the command line
 
 Usage:
   chek ext new <name>                     Start a source crate in ./<name>
+  chek ext try [words] [options]          Build a source and run it here, as a server would
   chek ext build [--out dist] [--name N]  Build every source here into a repository folder
   chek ext index <folder> [--name N]      Write index.json for a folder of components
   chek ext deploy cloudflare [options]    Put the folder on Cloudflare Workers
+
+Try options:
+  --source <crate>   Which source, in a workspace of several
+  --series <id>      Start from this series instead of a search
+  --chapter <id>     Only read this chapter
 
 Deploy options:
   --dir <folder>     The repository folder (default dist)
@@ -64,6 +71,15 @@ fn ext(args: &[String]) -> Result<(), String> {
         "new" => {
             let name = options.positional(0, "a name for the source")?;
             Box::new(move || scaffold::new(&name))
+        }
+        "try" => {
+            let source = options.value("--source");
+            let trial = trial::Trial {
+                query: options.positional(0, "").unwrap_or_default(),
+                series: options.value("--series"),
+                chapter: options.value("--chapter"),
+            };
+            Box::new(move || trial.run(&compile::build_one(source.as_deref())?))
         }
         "build" => {
             let out = options.path("--out", "dist");
@@ -116,7 +132,15 @@ struct Options {
 }
 
 /// Options that take a value; anything else starting with `--` is a flag.
-const VALUED: &[&str] = &["--out", "--name", "--dir", "--worker"];
+const VALUED: &[&str] = &[
+    "--out",
+    "--name",
+    "--dir",
+    "--worker",
+    "--source",
+    "--series",
+    "--chapter",
+];
 
 impl Options {
     fn parse(args: &[String]) -> Result<Self, String> {

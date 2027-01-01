@@ -27,6 +27,7 @@ target, and Node.js for Cloudflare's `wrangler`.
 cargo install --git https://github.com/readchek/chek chek-cli
 chek ext new my-source        # a source crate that builds as it stands
 cd my-source
+chek ext try "some title"     # builds it and runs it here, as a server would
 chek ext build                # dist/: the component and index.json
 chek ext deploy cloudflare    # a Worker that serves dist/ to whoever has the token
 ```
@@ -36,6 +37,23 @@ prints it once with the address. Add both in the admin panel under Extensions,
 or in the app under Sites. Deploying again publishes an update and keeps the token;
 `--rotate-token` replaces it and `--public` serves without one. The Worker's
 files are in `.chek/cloudflare`.
+
+## Try a source
+
+`chek ext try` builds the source and runs it on your computer, in the host and
+with the limits the server has. It searches, opens the first series it finds
+and that series' first chapter, and fetches the first page or the book. It
+prints each answer with the time it took, and stops at the first call that
+fails.
+
+- `--series <id>` and `--chapter <id>` start further in.
+- `--source <crate>` picks a source from a workspace, when you aren't in its
+  folder.
+- For sources behind Cloudflare, set `CHEK_BROWSER_SOLVER_URL` as for the
+  server.
+
+Nothing is kept between runs. Browser sessions and image transforms need a
+server.
 
 ## Write a source
 
