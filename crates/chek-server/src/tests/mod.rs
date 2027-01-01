@@ -123,7 +123,7 @@ impl Server {
             public_url: None,
             oauth: Arc::default(),
         };
-        auth::prepare_setup(&state, Some(SETUP_TOKEN.to_owned()))
+        auth::prepare_setup(&state, Some(SETUP_TOKEN.to_owned()), "http://localhost")
             .await
             .expect("the setup token");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

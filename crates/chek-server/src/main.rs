@@ -153,7 +153,14 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(callback) = state.oidc.callback_url() {
         info!(%callback, "sign-in providers send people back to this address; register it with each provider");
     }
-    auth::prepare_setup(&state, config.setup_token).await?;
+    let address = match &state.public_url {
+        Some(url) => url.as_str().trim_end_matches('/').to_owned(),
+        None if config.bind.ip().is_loopback() || config.bind.ip().is_unspecified() => {
+            format!("http://localhost:{}", config.bind.port())
+        }
+        None => format!("http://{}", config.bind),
+    };
+    auth::prepare_setup(&state, config.setup_token, &address).await?;
     // Unchanged files are skipped by size and modification time, so this is
     // cheap, and it catches whatever changed while the server was down.
     // Sources are synced the same way, and then on a timer, since nothing
