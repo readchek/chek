@@ -23,6 +23,9 @@ use tower::ServiceExt;
 
 use crate::auth::{self, CurrentUser};
 use crate::{annotations, browse, extensions, installs, oidc, progress};
+use tower_http::CompressionLevel;
+use tower_http::compression::CompressionLayer;
+use tower_http::compression::predicate::{Predicate, SizeAbove};
 use tower_http::services::ServeFile;
 use tracing::error;
 
@@ -289,6 +292,11 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             crate::telemetry::trace_request,
         ))
+        .layer(
+            CompressionLayer::new()
+                .quality(CompressionLevel::Fastest)
+                .compress_when(SizeAbove::new(1024).and(is_json)),
+        )
         .layer(crate::web::cors(&state.web_origins))
         .with_state(state.clone());
     // MCP tool calls go through the API's own routes, so every rule they
@@ -298,6 +306,20 @@ pub fn router(state: AppState) -> Router {
     );
     // Merged ahead of the app, whose fallback would otherwise answer /mcp.
     mcp.merge(api)
+}
+
+/// Whether an answer is one of the API's or OPDS's own. Pages, covers and
+/// books are compressed already, and a book's file is read by byte ranges.
+fn is_json(
+    _: StatusCode,
+    _: axum::http::Version,
+    headers: &HeaderMap,
+    _: &axum::http::Extensions,
+) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|t| t.starts_with("application/json") || t.starts_with("application/opds"))
 }
 
 const DEFAULT_PAGE_SIZE: u32 = 50;

@@ -90,6 +90,9 @@ their own repositories, and `chek ext build` builds them into a repository folde
   Unchanged files are skipped by size and modification time. A timer
   rather than watching the folders, because file events don't arrive from
   network shares and many container mounts.
+- The API's and OPDS's own answers over 1 KB are sent with gzip to clients
+  that accept it, which makes a list about a tenth of its size. Pages,
+  covers and books are sent as they are.
 
 Every refusal under `/api` and `/opds` is JSON with a `code` and a `message`,
 including those the web framework makes itself, such as an id that isn't a
