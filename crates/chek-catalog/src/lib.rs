@@ -578,16 +578,19 @@ impl Catalog {
         // The cursor is the last publication's id; comparing whole sort keys
         // against that row's keeps pages stable and complete as long as the
         // row exists, and publications are never deleted, only marked
-        // unavailable. The series comparison says nothing the whole key
+        // unavailable. A cursor from outside the scope names no row here, so
+        // it lists nothing, the same as an id that doesn't exist. The series comparison says nothing the whole key
         // doesn't, but it is the part SQLite can seek the `series_order`
         // index with, so a page deep in a library starts at its series
         // rather than walking there from the first one.
         let cursor = if after.is_some() {
             format!(
                 "AND (s.sort_title, s.id) {past_or_same} (
-                     SELECT s.sort_title, s.id FROM publication p JOIN series s ON s.id = p.series_id WHERE p.id = ?2)
+                     SELECT s.sort_title, s.id FROM publication p JOIN series s ON s.id = p.series_id
+                     WHERE p.id = ?2 AND {scope} = ?1)
                  AND ({ORDER_KEY}) {past} (
-                     SELECT {ORDER_KEY} FROM publication p JOIN series s ON s.id = p.series_id WHERE p.id = ?2)"
+                     SELECT {ORDER_KEY} FROM publication p JOIN series s ON s.id = p.series_id
+                     WHERE p.id = ?2 AND {scope} = ?1)"
             )
         } else {
             String::new()
@@ -615,7 +618,8 @@ impl Catalog {
         // Without a cursor the comparison is left out rather than switched
         // off inside the statement, so SQLite can seek the index with it.
         let cursor = if after.is_some() {
-            "AND (s.sort_title, s.id) > (SELECT sort_title, id FROM series WHERE id = ?2)"
+            "AND (s.sort_title, s.id) > (
+                 SELECT sort_title, id FROM series WHERE id = ?2 AND library_id = ?1)"
         } else {
             ""
         };
