@@ -30,6 +30,7 @@ cookie_store = { version = "0.22.1", features = ["serde_json"] }
 cairo-rs = "0.22.11"
 command-group = { version = "5.0.1", default-features = false }
 crc32fast = "1.5"
+errno = "0.3.14"
 flate2 = "1.1.10"
 getrandom = "0.4.3"
 gio = "0.22"

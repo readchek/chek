@@ -13,6 +13,7 @@ cairo-rs.workspace = true
 compress-tools.workspace = true
 crc32fast.workspace = true
 encoding_rs.workspace = true
+errno.workspace = true
 flate2.workspace = true
 gio.workspace = true
 liblzma.workspace = true
