@@ -233,6 +233,7 @@ async fn library(
     Path(id): Path<i64>,
     Query(query): Query<FeedQuery>,
 ) -> Result<Response, ApiError> {
+    api::readable_library(&current, id)?;
     let after = api::parse_cursor(query.cursor.as_deref())?;
     let (library, series) = api::in_library(&state, &current, id, move |c, library| {
         Ok((library, c.series_list(id, after, PAGE_SIZE)?))
@@ -282,6 +283,7 @@ async fn library_publications(
     Path(id): Path<i64>,
     Query(query): Query<FeedQuery>,
 ) -> Result<Response, ApiError> {
+    api::readable_library(&current, id)?;
     let after = api::parse_cursor(query.cursor.as_deref())?;
     let (library, entries) = api::in_library(&state, &current, id, move |c, library| {
         let entries = with_details(c, c.publications(id, after, PAGE_SIZE)?)?;
