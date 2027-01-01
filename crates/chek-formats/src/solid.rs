@@ -23,7 +23,7 @@ use compress_tools::{ArchiveContents, ArchiveIteratorBuilder};
 use crate::cbz::is_page;
 use crate::libarchive::{self, check_names_once, lossy};
 use crate::sevenz::Index;
-use crate::{MAX_ENTRY_BYTES, PageEntry};
+use crate::{MAX_ENTRY_BYTES, PageEntry, rar};
 
 /// Archives kept open at once. Opening another closes the one that was read
 /// least recently.
@@ -174,18 +174,8 @@ fn is_plain_rar(start: &[u8]) -> Option<bool> {
         // RAR 5: a checksum, then numbers of seven bits a byte. The header's
         // size, type (1 for the archive's own) and flags, the size of its
         // extra area when the first flag is set, and the archive's flags.
-        let mut bytes = rest.get(4..)?.iter();
-        let mut number = || {
-            let mut value = 0u64;
-            for shift in (0..64).step_by(7) {
-                let byte = bytes.next()?;
-                value |= u64::from(byte & 0x7f) << shift;
-                if byte & 0x80 == 0 {
-                    return Some(value);
-                }
-            }
-            None
-        };
+        let mut bytes = rest.get(4..)?;
+        let mut number = || rar::number(&mut bytes);
         let (_size, kind, flags) = (number()?, number()?, number()?);
         if flags & 1 != 0 {
             number()?;
