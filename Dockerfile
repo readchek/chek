@@ -78,6 +78,10 @@ ENV LC_ALL=C.UTF-8 \
     CHEK_WEB_DIR=/usr/share/chek/web
 VOLUME ["/data"]
 EXPOSE 8080
+# The start period covers a database upgrade, which runs before the server
+# listens.
+HEALTHCHECK --interval=30s --timeout=10s --start-period=120s \
+    CMD ["/usr/local/bin/chek", "healthcheck"]
 ENTRYPOINT ["/usr/local/bin/chek"]
 
 # Opt-in browser runtime. The default image below stays lightweight.

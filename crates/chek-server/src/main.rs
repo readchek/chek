@@ -6,6 +6,7 @@ mod api;
 mod app;
 mod auth;
 mod browse;
+mod commands;
 mod comments;
 mod config;
 mod content_ratings;
@@ -31,6 +32,8 @@ mod web;
 mod tests;
 
 use std::net::SocketAddr;
+use std::path::Path;
+use std::process::ExitCode;
 use std::sync::Arc;
 
 use axum::serve::ListenerExt;
@@ -40,33 +43,62 @@ use tracing::{error, info, warn};
 
 use crate::config::Config;
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
-    if std::env::args().nth(1).as_deref() == Some("--extension-image-worker") {
-        return chek_sources::image_worker().map_err(Into::into);
+fn main() -> ExitCode {
+    if let Some(result) = extension_worker() {
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        };
     }
-    if std::env::args().nth(1).as_deref() == Some("--extension-browser-worker") {
-        let executable = std::env::args_os()
-            .nth(2)
-            .ok_or("browser executable is missing")?;
-        return chek_sources::browser_worker(std::path::Path::new(&executable)).map_err(Into::into);
+    let args: Vec<String> = std::env::args_os()
+        .skip(1)
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    commands::run(&args).unwrap_or_else(server_main)
+}
+
+/// The extension host starts this same binary again for work it keeps out of
+/// the server's process.
+fn extension_worker() -> Option<Result<(), Box<dyn std::error::Error>>> {
+    match std::env::args_os().nth(1)?.to_str()? {
+        "--extension-image-worker" => Some(chek_sources::image_worker().map_err(Into::into)),
+        "--extension-browser-worker" => Some(match std::env::args_os().nth(2) {
+            Some(executable) => {
+                chek_sources::browser_worker(Path::new(&executable)).map_err(Into::into)
+            }
+            None => Err("browser executable is missing".into()),
+        }),
+        _ => None,
     }
-    server_main()
 }
 
 #[tokio::main]
-async fn server_main() -> Result<(), Box<dyn std::error::Error>> {
-    let telemetry = telemetry::init()?;
+async fn server_main() -> ExitCode {
+    let telemetry = match telemetry::init() {
+        Ok(telemetry) => telemetry,
+        Err(e) => {
+            eprintln!("could not set up logging: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     let result = run().await;
     if let Err(e) = &result {
-        error!(error = %e, "server stopped");
+        error!("server stopped: {e}");
     }
     telemetry.shutdown();
-    result
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(_) => ExitCode::FAILURE,
+    }
 }
 
 async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let config = Config::from_env()?;
-    std::fs::create_dir_all(&config.data_dir)?;
+    config::warn_about_unknown_settings(&config.oidc_providers);
+    prepare_data_dir(&config.data_dir)?;
     let catalog = Arc::new(Catalog::open(&config.data_dir.join("chek.db"))?);
     let interrupted = catalog.reset_interrupted_scans()?;
     if interrupted > 0 {
@@ -148,7 +180,13 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     // Without TCP_NODELAY, small responses wait on Nagle's algorithm and
     // delayed ACKs; the latency spike measured p99 at 84 ms instead of 50.
     let listener = tokio::net::TcpListener::bind(config.bind)
-        .await?
+        .await
+        .map_err(|e| {
+            format!(
+                "can't listen on {}: {e}; set CHEK_BIND to a free address and port",
+                config.bind
+            )
+        })?
         .tap_io(|tcp| {
             if let Err(e) = tcp.set_nodelay(true) {
                 warn!(error = %e, "could not set TCP_NODELAY");
@@ -163,6 +201,23 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     .with_graceful_shutdown(shutdown_signal())
     .await?;
     Ok(())
+}
+
+/// Makes the data folder and checks it can be written to, since SQLite only
+/// says it can't open the file.
+fn prepare_data_dir(dir: &Path) -> Result<(), String> {
+    let probe = dir.join(".chek-write-test");
+    std::fs::create_dir_all(dir)
+        .and_then(|()| std::fs::write(&probe, []))
+        .and_then(|()| std::fs::remove_file(&probe))
+        .map_err(|e| {
+            format!(
+                "can't write to the data folder {}: {e}; give the user the server runs as \
+                 write access to it (uid 10001 in the Docker image), or set CHEK_DATA_DIR \
+                 to another folder",
+                dir.display()
+            )
+        })
 }
 
 async fn shutdown_signal() {
