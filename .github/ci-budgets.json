@@ -1,0 +1,10 @@
+{
+	"Changes": 20,
+	"Lint": 90,
+	"Tests": 150,
+	"OpenAPI": 30,
+	"Docker images": 400,
+	"End to end": 130,
+	"MCP": 45,
+	"Extension SDK": 90
+}

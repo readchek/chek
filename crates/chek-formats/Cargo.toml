@@ -9,10 +9,13 @@ license.workspace = true
 
 [dependencies]
 base64.workspace = true
+cairo-rs.workspace = true
 compress-tools.workspace = true
 encoding_rs.workspace = true
 flate2.workspace = true
+gio.workspace = true
 libvips.workspace = true
+poppler-rs.workspace = true
 quick-xml.workspace = true
 thiserror.workspace = true
 zip.workspace = true

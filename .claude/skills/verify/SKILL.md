@@ -15,13 +15,14 @@ bunx @redocly/cli@2.64.1 lint openapi.yaml
 If `mcp/` or `openapi.yaml` changed, also run in `mcp/`:
 
 ```sh
-bun install --frozen-lockfile && bun run typecheck && bun run build
+bun install --frozen-lockfile && bun run typecheck && bun test && bun run build
 node dist/chek-mcp.js tools
 ```
 
 If `extensions/` changed, run in `extensions/`:
 
 ```sh
+cargo fmt --all --check
 cargo test --locked
 cargo clippy --locked --target wasm32-wasip2   # generated bindings warn
 ```

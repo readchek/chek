@@ -1,17 +1,23 @@
 name: CI
 
+# A pull request runs the jobs its changes need, picked by
+# .github/ci/changes.sh. The merge queue and main run them all. "All checks"
+# at the end is the one check a merge waits for.
 on:
   pull_request:
+  merge_group:
   push:
     branches: [main]
 
 permissions:
   contents: read
 
+# A new push to a pull request stops its older run. Every other run has a group
+# of its own: GitHub keeps one waiting run for each group and cancels the rest,
+# which left some merges to main with no result.
 concurrency:
-  group: ci-${{ github.ref }}
-  # Main keeps every run, so each merge gets a finished build.
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
@@ -20,8 +26,33 @@ env:
   CARGO_PROFILE_DEV_DEBUG: 0
 
 jobs:
+  changes:
+    name: Changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      lint: ${{ steps.changes.outputs.lint }}
+      test: ${{ steps.changes.outputs.test }}
+      openapi: ${{ steps.changes.outputs.openapi }}
+      images: ${{ steps.changes.outputs.images }}
+      e2e: ${{ steps.changes.outputs.e2e }}
+      mcp: ${{ steps.changes.outputs.mcp }}
+      extensions: ${{ steps.changes.outputs.extensions }}
+      opt-level: ${{ steps.changes.outputs.opt-level }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # The pull request's merge commit and its base.
+          fetch-depth: 2
+      # Named, because only then does a failure before the pipe count.
+      - id: changes
+        shell: bash
+        run: .github/ci/changes.sh | tee -a "$GITHUB_OUTPUT"
+
   lint:
     name: Lint
+    needs: changes
+    if: needs.changes.outputs.lint == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -45,6 +76,8 @@ jobs:
 
   test:
     name: Tests
+    needs: changes
+    if: needs.changes.outputs.test == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -71,22 +104,26 @@ jobs:
 
   openapi:
     name: OpenAPI
+    needs: changes
+    if: needs.changes.outputs.openapi == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
       - uses: oven-sh/setup-bun@v2
       - run: bunx @redocly/cli@2.64.1 lint openapi.yaml
 
-  # Pushes to main skip the images: publish.yml builds, starts and pushes the
-  # same four on every push, so building them here too only doubled the work.
+  # Runs when the build's inputs change, and for everything in the merge queue.
+  # On main, publish.yml builds and starts the same images.
   #
   # Both images build in one job, because they share everything but Chromium.
   # Nothing here writes to GitHub's cache: a pull request's entries are
   # invisible to every other branch, and at 2 GB each they pushed out the ones
   # main's builds need.
-  docker:
+  images:
     name: Docker images
-    if: github.event_name == 'pull_request'
+    needs: changes
+    if: needs.changes.outputs.images == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     env:
@@ -96,53 +133,138 @@ jobs:
       DOCKER_BUILD_SUMMARY: false
     steps:
       - uses: actions/checkout@v7
-        with:
-          # The pull request merge commit and its base parent, to list changed files.
-          fetch-depth: 2
-      # The Rust job already checks the code, so pull requests build the images
-      # only when the build inputs change. The job still reports success when it
-      # skips, so it can stay a required check.
-      - name: Check for image changes
-        id: changes
-        run: |
-          changed=$(git diff --name-only HEAD^1 HEAD)
-          if grep -qE '^(Dockerfile|\.dockerignore|deploy/server/.*|Cargo\.(toml|lock)|crates/[^/]+/(Cargo\.toml|build\.rs)|\.github/(workflows/ci\.yml|ci/start-image\.sh))$' <<< "$changed"; then
-            echo build=true >> "$GITHUB_OUTPUT"
-          else
-            echo "No Dockerfile, dependency or workflow changes; skipping the image build."
-          fi
-          # Main's cache has the dependencies already built, unless they're what
-          # changed. Building those optimized takes five minutes, so a pull
-          # request that changes them builds them unoptimized, and publish.yml
-          # builds the real ones.
-          if grep -qE '^(Cargo\.(toml|lock)|crates/[^/]+/Cargo\.toml)$' <<< "$changed"; then
-            echo opt-level=0 >> "$GITHUB_OUTPUT"
-          fi
       - uses: docker/setup-buildx-action@v4
-        if: steps.changes.outputs.build == 'true'
       - name: Build the image
-        if: steps.changes.outputs.build == 'true'
         uses: docker/build-push-action@v7
         with:
           context: .
           target: default
-          build-args: OPT_LEVEL=${{ steps.changes.outputs.opt-level || 3 }}
+          build-args: OPT_LEVEL=${{ needs.changes.outputs.opt-level }}
           load: true
           tags: chek-ci:default
           cache-from: type=gha,scope=amd64-default
       - name: Start the image
-        if: steps.changes.outputs.build == 'true'
         run: .github/ci/start-image.sh chek-ci:default
       - name: Build the browser image
-        if: steps.changes.outputs.build == 'true'
         uses: docker/build-push-action@v7
         with:
           context: .
           target: browser
-          build-args: OPT_LEVEL=${{ steps.changes.outputs.opt-level || 3 }}
+          build-args: OPT_LEVEL=${{ needs.changes.outputs.opt-level }}
           load: true
           tags: chek-ci:browser
           cache-from: type=gha,scope=amd64-browser
       - name: Start the browser image
-        if: steps.changes.outputs.build == 'true'
         run: .github/ci/start-image.sh chek-ci:browser
+
+  # Runs e2e/: the real server with the web app the image bundles, in the
+  # runner's own Chrome.
+  e2e:
+    name: End to end
+    needs: changes
+    if: needs.changes.outputs.e2e == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.97
+      # Only main saves, since every pull request can read main's cache and
+      # GitHub drops the oldest ones past its limit for a repository.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - uses: awalsh128/cache-apt-pkgs-action@v2
+        with:
+          packages: libvips-dev libarchive-dev
+          version: 1
+      - uses: oven-sh/setup-bun@v2
+      # Chrome takes ten seconds to load from the runner's disk the first time,
+      # so it starts once while the server builds.
+      - name: Build the server
+        run: |
+          google-chrome --headless --dump-dom about:blank > /dev/null 2>&1 &
+          cargo build --locked -p chek-server
+      # Built once for each commit the Dockerfile names.
+      - name: Find the web app's commit
+        id: web
+        run: sed -n 's/^ARG CHEK_WEB_REF=/ref=/p' Dockerfile >> "$GITHUB_OUTPUT"
+      - uses: actions/cache@v6
+        with:
+          path: e2e/.web/*/web/dist-server
+          key: e2e-web-${{ steps.web.outputs.ref }}
+      - run: bun install --frozen-lockfile
+        working-directory: e2e
+      - run: bun run web
+        working-directory: e2e
+      - run: bun run typecheck
+        working-directory: e2e
+      - run: bun run test
+        working-directory: e2e
+
+  # The npm package in mcp/, which is built from the API contract. mcp.yml runs
+  # the same checks before it publishes.
+  mcp:
+    name: MCP
+    needs: changes
+    if: needs.changes.outputs.mcp == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    defaults:
+      run:
+        working-directory: mcp
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+      - run: bun install --frozen-lockfile
+      - run: bun run typecheck
+      - run: bun test
+      - run: bun run build
+      # The published bundle runs on Node, so start it there.
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - run: node dist/chek-mcp.js tools
+
+  # The SDK extension authors build with. It's a workspace of its own, so the
+  # Rust job doesn't see it.
+  extensions:
+    name: Extension SDK
+    needs: changes
+    if: needs.changes.outputs.extensions == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: extensions
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.97
+        with:
+          targets: wasm32-wasip2
+          components: rustfmt, clippy
+      - run: cargo fmt --all --check
+      # The bindings wit-bindgen generates have warnings, so they don't fail it.
+      - run: cargo clippy --locked --target wasm32-wasip2
+        env:
+          RUSTFLAGS: ""
+      - run: cargo test --locked
+        env:
+          RUSTFLAGS: ""
+
+  # The one check a merge waits for. It runs even when a job fails or is
+  # skipped, because GitHub counts a skipped check as passed.
+  all-checks:
+    name: All checks
+    if: always()
+    needs: [changes, lint, test, openapi, images, e2e, mcp, extensions]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v7
+      - run: python3 .github/scripts/all_checks.py
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          GH_TOKEN: ${{ github.token }}

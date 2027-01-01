@@ -27,9 +27,13 @@ bunx @redocly/cli@2.64.1 lint openapi.yaml
 cargo run --bin chek-server   # data in ./data
 ```
 
-Run the first four before pushing; CI runs them too. CI doesn't build or test
-`extensions/`. To run one test, pass its name:
-`cargo test --locked -p chek-server <name>`.
+Run the first four before pushing; CI runs them too. To run one test, pass its
+name: `cargo test --locked -p chek-server <name>`.
+
+A pull request runs the CI jobs its files need, listed in
+`.github/ci/changes.sh`. "All checks" is the one result that counts: it prints
+what failed, and it fails when a job is skipped without reason or takes twice
+its time in `.github/ci-budgets.json`.
 
 A server started this way has no web app. Build it in readchek/app's
 `web/` with `bun run build:server` and set `CHEK_WEB_DIR` to its `dist-server/`.

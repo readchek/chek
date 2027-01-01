@@ -27,15 +27,18 @@ encoding_rs = "0.8.35"
 # Links the system libarchive, which reads RAR and 7-Zip comics.
 compress-tools = { version = "0.16.1", default-features = false }
 cookie_store = { version = "0.22.1", features = ["serde_json"] }
+cairo-rs = "0.22.11"
 command-group = { version = "5.0.1", default-features = false }
 flate2 = "1.1.10"
 getrandom = "0.4.3"
+gio = "0.22"
 http-body-util = "0.1.5"
 libvips = "2.3.0"
 opentelemetry = "0.33.1"
 opentelemetry-appender-tracing = "0.33.1"
 opentelemetry-otlp = { version = "0.33.1", default-features = false, features = ["http-proto", "reqwest-blocking-client", "trace", "logs"] }
 opentelemetry_sdk = "0.33.1"
+poppler-rs = "0.26.0"
 quick-xml = "0.42.0"
 reqwest = { version = "0.13.5", default-features = false, features = ["blocking", "brotli", "cookies", "deflate", "gzip", "http2", "json", "query", "rustls", "stream", "zstd"] }
 rusqlite = { version = "0.41.0", features = ["bundled"] }
