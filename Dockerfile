@@ -58,7 +58,7 @@ RUN cargo build --release --locked --bin chek-server \
 # same app; raise it to ship a newer one. It's plain files, so it builds once
 # on the build machine's platform for every image.
 FROM --platform=$BUILDPLATFORM oven/bun:1.4.3-slim AS web
-ARG CHEK_WEB_REF=c3c42a1ec624e09cbd2761965242fbaecce52f65
+ARG CHEK_WEB_REF=35f9697fd725c2a99d9a691025bd805f20fbe8c8
 ADD https://github.com/readchek/app.git#${CHEK_WEB_REF}:web /web
 WORKDIR /web
 RUN bun install --frozen-lockfile && bun run build:server
