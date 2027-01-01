@@ -55,6 +55,7 @@ const MIGRATIONS: &[&str] = &[
     include_str!("../migrations/0021_extension_formats.sql"),
     include_str!("../migrations/0022_extension_comments.sql"),
     include_str!("../migrations/0023_public_extension_catalog.sql"),
+    include_str!("../migrations/0024_list_order.sql"),
 ];
 
 #[derive(Debug, thiserror::Error)]
