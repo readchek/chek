@@ -162,6 +162,18 @@ docker exec chek chek reset-password admin
 It prints a new password and signs the account out everywhere. From source, run
 `cargo run --bin chek-server reset-password admin`.
 
+### Back up
+
+Accounts, libraries, reading positions, highlights and settings are in one
+database. This copies it while the server runs:
+
+```sh
+docker exec chek chek backup > chek-backup.db
+```
+
+To restore, [replace the server's `chek.db`](https://docs.chek.page/self-hosting/updating-and-backups/#restore-a-backup)
+with the copy while the server is stopped.
+
 ## Configuration
 
 Everything is set with environment variables. All of them are optional, and a

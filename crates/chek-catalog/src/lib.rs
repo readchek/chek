@@ -6,8 +6,10 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
+use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension, Params, Row, Transaction, params};
+use rusqlite::backup::Backup;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, Params, Row, Transaction, params};
 
 mod annotations;
 mod edits;
@@ -292,6 +294,20 @@ impl Catalog {
     /// Opens or creates the database at `path` and applies pending migrations.
     pub fn open(path: &Path) -> Result<Self> {
         Self::init(Connection::open(path)?)
+    }
+
+    /// Copies the database at `database` to `copy`, whole, even while a
+    /// server is writing to it. Neither is upgraded.
+    pub fn back_up(database: &Path, copy: &Path) -> Result<()> {
+        let from = Connection::open_with_flags(database, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        let mut to = Connection::open(copy)?;
+        // All in one step: readers don't hold up writers in WAL mode.
+        Backup::new(&from, &mut to)?.run_to_completion(
+            i32::MAX,
+            Duration::from_millis(50),
+            None,
+        )?;
+        Ok(())
     }
 
     pub fn open_in_memory() -> Result<Self> {
