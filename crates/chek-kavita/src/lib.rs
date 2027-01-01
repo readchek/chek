@@ -188,6 +188,13 @@ pub struct Chapter {
     pub sort_order: f64,
     #[serde(default, deserialize_with = "or_default")]
     pub pages: u32,
+    /// The page the account is on, counted from zero, so also how many it
+    /// has read; all of them once the chapter is finished.
+    #[serde(default, deserialize_with = "or_default")]
+    pub pages_read: u32,
+    /// When the account last read it, in UTC; year 1 when it never did.
+    #[serde(default, deserialize_with = "or_default")]
+    pub last_reading_progress_utc: String,
     #[serde(default, deserialize_with = "or_default")]
     pub is_special: bool,
     /// The file's name, for specials.

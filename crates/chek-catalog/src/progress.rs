@@ -43,6 +43,17 @@ impl Progress {
     };
 }
 
+/// Where the account behind a source library is in one of its items.
+#[derive(Debug, Clone)]
+pub struct SourcePlace {
+    /// The item's id in its source.
+    pub remote_id: String,
+    /// A Readium Locator as JSON.
+    pub locator: String,
+    /// When it was read there, as `2026-12-31T18:30:00Z`.
+    pub read_at: String,
+}
+
 /// Where a page of [`Catalog::continue_reading`] ended: when the last
 /// publication on it was read, and its id. Written as `<time>_<id>`.
 ///
@@ -242,6 +253,73 @@ impl Catalog {
             params![user_id, id, device],
             |row| row.get(0),
         )
+    }
+
+    /// The items of a source library whose place a user takes from the source,
+    /// by remote id, with when the last place taken was read. Those are the
+    /// ones the user has never opened or marked in Chek: a place saved from
+    /// the source carries the source's name as its device, and anything
+    /// done in Chek replaces it with another.
+    pub fn following_source(
+        &self,
+        library_id: i64,
+        user_id: i64,
+        source: &str,
+    ) -> Result<HashMap<String, Option<String>>> {
+        self.rows(
+            "SELECT c.remote_id, pr.updated_at FROM content c
+             LEFT JOIN progress pr ON pr.publication_id = c.publication_id AND pr.user_id = ?2
+             WHERE c.library_id = ?1 AND c.kind = 'remote' AND c.remote_id IS NOT NULL
+               AND (pr.publication_id IS NULL OR pr.device = ?3)",
+            params![library_id, user_id, source],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+    }
+
+    /// Saves the places a user's source account is at, for the items
+    /// [`Self::following_source`] lists. Returns how many moved.
+    pub fn take_source_places(
+        &self,
+        library_id: i64,
+        user_id: i64,
+        source: &str,
+        places: &[SourcePlace],
+    ) -> Result<usize> {
+        let mut conn = self.conn();
+        let tx = conn.transaction()?;
+        let mut moved = 0;
+        {
+            // The conditions are checked again here, since the user may have
+            // opened an item since it was listed. A source's clock that runs
+            // ahead can't put a book at the front of Continue reading.
+            let mut save = tx.prepare(
+                "INSERT INTO progress
+                     (user_id, publication_id, locator, revision, device, updated_at)
+                 SELECT u.id, c.publication_id, ?4, 1, ?5,
+                        min(?6, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+                 FROM content c JOIN user u ON u.id = ?2
+                 WHERE c.library_id = ?1 AND c.kind = 'remote' AND c.remote_id = ?3
+                 ON CONFLICT (user_id, publication_id) DO UPDATE SET
+                     locator = excluded.locator,
+                     revision = progress.revision + 1,
+                     updated_at = excluded.updated_at
+                 WHERE progress.device = excluded.device
+                   AND progress.updated_at < excluded.updated_at
+                   AND progress.locator <> excluded.locator",
+            )?;
+            for place in places {
+                moved += save.execute(params![
+                    library_id,
+                    user_id,
+                    place.remote_id,
+                    place.locator,
+                    source,
+                    place.read_at
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(moved)
     }
 
     /// The user's place in each of `publication_ids`, by publication id.

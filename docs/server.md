@@ -159,6 +159,12 @@ number or a method a route doesn't take.
   `totalProgression` of 1 marks the book read. Writes happen after the save
   answers, one at a time so Komga ends at the newest position, and a write
   Komga refuses is logged, not retried.
+- A sync takes the account's place the other way, for that same user, in books
+  they have never opened or marked in Chek, so books begun or finished in Komga
+  before the library was added aren't unread. Such a place names Komga as its
+  device and keeps the time it was read there. It follows Komga until the user
+  reads or marks the book in Chek. From then on Chek's place stands: choosing
+  between two places is the reader's, and a sync has nobody to ask.
 - Komga's books are matched to publications by Komga's book id, so a book
   moved to another series in Komga keeps its publication.
 
@@ -190,7 +196,8 @@ number or a method a route doesn't take.
   reaching the last page or a `totalProgression` of 1 marks the chapter
   read, as Kavita's own reader does. Kavita keeps a book's place as a point
   in its own layout, which a Readium locator can't name, so a book is
-  written back only when it's finished. Everything else works as for Komga:
+  written back, or taken from Kavita, only when it's finished. Everything else
+  works as for Komga:
   one Chek user is written back, after the save answers, one write at a
   time.
 

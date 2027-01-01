@@ -114,6 +114,7 @@ async fn volumes(Query(query): Query<Value>) -> Json<Value> {
                 "id": 1001, "number": "9", "range": "9", "minNumber": 9.0, "pages": 1,
                 "titleName": "The Ninth", "files": [file("Blue Flag c009.cbz")], "format": 1,
                 "lastModifiedUtc": "2026-01-02T00:00:00", "releaseDate": "2018-03-04T00:00:00",
+                "pagesRead": 1, "lastReadingProgressUtc": "2026-01-03T10:20:30.1234567",
                 "writers": [{ "name": "Someone Else" }],
             }],
         },
@@ -208,6 +209,17 @@ async fn kavita_libraries_sync_serve_and_write_back() {
             .all(|p| p["series"]["title"] == "Blue Flag" && p["format"] == "cbz"),
         "{publications:?}"
     );
+    // What the Kavita account finished is finished here, for the admin.
+    let read = server
+        .read(
+            &admin,
+            &format!("/api/v1/publications/{}/progress", publications[0]["id"]),
+        )
+        .await;
+    assert_eq!(read["device"], "Kavita");
+    assert_eq!(read["updatedAt"], "2026-01-03T10:20:30Z");
+    assert_eq!(read["locator"]["locations"]["totalProgression"], 1);
+
     let volume = &publications[1];
     assert_eq!(volume["numberLabel"], "1");
     assert_eq!(volume["pageCount"], 2);

@@ -6,7 +6,9 @@ use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
-use chek_catalog::{Catalog, ContributorRecord, PageRecord, PublicationDetails, RemoteItem};
+use chek_catalog::{
+    Catalog, ContributorRecord, PageRecord, PublicationDetails, RemoteItem, SourcePlace,
+};
 use chek_formats::{MAX_FIELD_CHARS, MAX_SUMMARY_CHARS, Role};
 use chek_kavita::{
     Chapter, Format, Kavita, LOOSE_LEAF_VOLUME, NO_CHAPTER, People, SPECIAL_VOLUME, Series,
@@ -19,10 +21,14 @@ use tracing::{debug, warn};
 use crate::remote::{self, ItemError, MAX_CONTRIBUTORS, is_date, tally, text};
 use crate::{ScanError, ScanOptions, ScanReport};
 
+/// The device a place taken from Kavita is saved as.
+const SOURCE: &str = "Kavita";
+
 pub(crate) async fn sync(
     catalog: Arc<Catalog>,
     library_id: i64,
     kavita: Kavita,
+    reader: Option<i64>,
     options: ScanOptions,
 ) -> Result<ScanReport, ScanError> {
     let series = kavita.series().await?;
@@ -35,6 +41,7 @@ pub(crate) async fn sync(
     let mut seen = HashSet::new();
     let permits = Arc::new(Semaphore::new(options.workers.max(1)));
     let covers_dir = Arc::new(options.covers_dir);
+    let mut places = Vec::new();
     let mut tasks = JoinSet::new();
     for series in series {
         let volumes = kavita.volumes(series.id).await?;
@@ -55,6 +62,7 @@ pub(crate) async fn sync(
                 report.files_seen += 1;
                 let remote_id = chapter.id.to_string();
                 seen.insert(remote_id.clone());
+                places.extend(place_of(&remote_id, format, &chapter));
                 let naming = naming(&series.name, &volume, &chapter, mixed);
                 let version = version_of(&series, &chapter, &naming);
                 if recorded.get(&remote_id) == Some(&version) {
@@ -114,9 +122,31 @@ pub(crate) async fn sync(
         tally(&mut report, done?)?;
     }
 
-    tokio::task::spawn_blocking(move || catalog.set_remote_availability(library_id, &seen))
-        .await??;
+    {
+        let catalog = catalog.clone();
+        tokio::task::spawn_blocking(move || catalog.set_remote_availability(library_id, &seen))
+            .await??;
+    }
+    if let Some(reader) = reader {
+        remote::take_places(&catalog, library_id, reader, SOURCE, places).await?;
+    }
     Ok(report)
+}
+
+/// Where the Kavita account is in a chapter. `None` when it's unread, and for
+/// a book that isn't finished: Kavita's place in one is a point in its own
+/// layout.
+fn place_of(remote_id: &str, format: &str, chapter: &Chapter) -> Option<SourcePlace> {
+    if chapter.pages_read == 0 {
+        return None;
+    }
+    let finished = chapter.pages_read >= chapter.pages;
+    let locator = remote::page_locator(format, chapter.pages_read + 1, chapter.pages, finished)?;
+    Some(SourcePlace {
+        remote_id: remote_id.to_owned(),
+        locator: locator.to_string(),
+        read_at: remote::read_at(&chapter.last_reading_progress_utc)?,
+    })
 }
 
 /// A chapter with everything around it that its record needs.
