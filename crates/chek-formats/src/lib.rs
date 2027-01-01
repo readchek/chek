@@ -14,6 +14,7 @@ mod metadata;
 mod mobi;
 mod natural;
 mod pdf;
+mod solid;
 mod text;
 
 use std::fs::File;
@@ -267,9 +268,23 @@ fn described(metadata: Result<Metadata, FormatError>) -> Result<Metadata, Format
     }
 }
 
-/// Reads one page's image bytes straight from its offset in the archive,
-/// without reopening the archive's directory.
+/// Reads one page's image bytes for someone reading the comic. A solid RAR
+/// or a 7-Zip archive stays open for a while afterwards, with the next pages
+/// ready, since starting over for each page can take seconds.
 pub fn read_page(path: &Path, page: &PageEntry) -> Result<Vec<u8>, FormatError> {
+    if page.compression == Compression::Archive
+        && page.size <= MAX_ENTRY_BYTES
+        && let Some(bytes) = solid::read(path, page)
+    {
+        return Ok(bytes);
+    }
+    read_page_once(path, page)
+}
+
+/// Reads one page's image bytes straight from its offset in the archive,
+/// without reopening the archive's directory. Nothing is kept for the next
+/// page.
+pub(crate) fn read_page_once(path: &Path, page: &PageEntry) -> Result<Vec<u8>, FormatError> {
     if page.size > MAX_ENTRY_BYTES || page.compressed_size > MAX_ENTRY_BYTES {
         return Err(FormatError::EntryTooLarge {
             limit: MAX_ENTRY_BYTES,

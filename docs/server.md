@@ -56,7 +56,10 @@ their own repositories, and `chek ext build` builds them into a repository folde
   Their entries are compressed, often as one solid stream, so they have no
   offsets to serve from: a page request walks the archive's headers to the
   page and decompresses it. In a solid archive that means decompressing
-  every earlier page too, so late pages of large solid archives are slower.
+  every earlier page too, so a solid RAR or a 7-Zip archive stays open for
+  five minutes after its last page was read, with the next pages ready.
+  Opening one far into the book is still slow once. At most four stay open,
+  each keeping up to 16 MB of pages.
 - Comic archives are often saved under the wrong comic extension, such as a
   ZIP named `.cbr`, so a file with any comic extension takes its format from
   its bytes.

@@ -1,18 +1,20 @@
 //! CBR and CB7: comics in RAR or 7-Zip archives, read through libarchive.
 //! Their entries are compressed, often as one solid stream, so a page can't be
 //! read from an offset the way CBZ and CBT pages are. Each page is found by
-//! walking the archive's headers to its entry instead.
+//! walking the archive to its entry instead, which `solid` keeps from
+//! happening for every page.
 
-use std::cell::RefCell;
+use std::collections::VecDeque;
 use std::fs::File;
 use std::path::Path;
-use std::rc::Rc;
+use std::sync::{Mutex, PoisonError};
 
-use compress_tools::{ArchiveContents, ArchiveIteratorBuilder};
+use compress_tools::{ArchiveContents, ArchiveEntryInfo, ArchiveIteratorBuilder};
 
 use crate::cbz::is_page;
 use crate::epub::MAX_XML_BYTES;
 use crate::metadata::{self, Metadata};
+use crate::solid::FileKey;
 use crate::{
     Compression, FormatError, MAX_ARCHIVE_ENTRIES, MAX_ENTRY_BYTES, PageEntry, natural_cmp,
 };
@@ -28,61 +30,29 @@ pub(crate) fn is_7z(magic: &[u8]) -> bool {
 
 /// Lists the archive's images in reading order and reads its `ComicInfo.xml`.
 pub(crate) fn inspect(path: &Path) -> Result<(Vec<PageEntry>, Metadata), FormatError> {
-    check_names(path)?;
-    // libarchive reports each header to the filter, which keeps the names and
-    // lets only `ComicInfo.xml` through to be decompressed.
-    let listed = Rc::new(RefCell::new(Vec::new()));
-    let seen = Rc::clone(&listed);
-    let entries = ArchiveIteratorBuilder::new(File::open(path)?)
-        .decoder(lossy)
-        .filter(move |name, stat| {
-            let size = u64::try_from(stat.st_size).unwrap_or(0);
-            let mut seen = seen.borrow_mut();
-            if seen.len() <= MAX_ARCHIVE_ENTRIES {
-                seen.push((name.to_owned(), size));
-            }
-            name.eq_ignore_ascii_case("ComicInfo.xml") && size <= MAX_XML_BYTES
-        })
-        .build()?;
-
-    // Only the first ComicInfo.xml counts. A second one's bytes must not run
-    // on from the first's.
-    let mut comic_info: Option<Vec<u8>> = None;
-    let mut matches = 0usize;
-    for content in entries {
-        match content {
-            ArchiveContents::StartOfEntry(..) => {
-                matches += 1;
-                if matches == 1 {
-                    comic_info = Some(Vec::new());
-                }
-            }
-            ArchiveContents::DataChunk(chunk) if matches == 1 => {
-                if let Some(xml) = &mut comic_info
-                    && xml.len() + chunk.len() <= MAX_XML_BYTES as usize
-                {
-                    xml.extend_from_slice(&chunk);
-                }
-            }
-            ArchiveContents::Err(e) => return Err(e.into()),
-            _ => {}
-        }
-    }
-
-    let listed = listed.take();
+    let key = FileKey::of(path)?;
+    let listed = list(path)?;
+    remember_names(key);
     if listed.len() > MAX_ARCHIVE_ENTRIES {
         return Err(FormatError::TooManyEntries {
             limit: MAX_ARCHIVE_ENTRIES,
         });
     }
+    // Only the first ComicInfo.xml counts. Most comics have none, and then
+    // the archive isn't walked again to find out.
+    let comic_info = if listed.iter().any(|e| is_comic_info(&e.path, e.size)) {
+        Some(read_comic_info(path)?)
+    } else {
+        None
+    };
     let mut pages: Vec<PageEntry> = listed
         .into_iter()
-        .filter(|(name, size)| *size > 0 && is_page(name))
-        .map(|(name, size)| PageEntry {
-            name,
+        .filter(|entry| entry.size > 0 && is_page(&entry.path))
+        .map(|entry| PageEntry {
+            name: entry.path,
             data_offset: 0,
-            compressed_size: size,
-            size,
+            compressed_size: entry.size,
+            size: entry.size,
             compression: Compression::Archive,
         })
         .collect();
@@ -93,11 +63,37 @@ pub(crate) fn inspect(path: &Path) -> Result<(Vec<PageEntry>, Metadata), FormatE
     Ok((pages, metadata))
 }
 
+fn is_comic_info(name: &str, size: u64) -> bool {
+    name.eq_ignore_ascii_case("ComicInfo.xml") && size <= MAX_XML_BYTES
+}
+
+/// The bytes of the archive's first `ComicInfo.xml`.
+fn read_comic_info(path: &Path) -> Result<Vec<u8>, FormatError> {
+    let entries = ArchiveIteratorBuilder::new(File::open(path)?)
+        .decoder(lossy)
+        .filter(|name, stat| is_comic_info(name, u64::try_from(stat.st_size).unwrap_or(0)))
+        .build()?;
+    let mut xml = Vec::new();
+    for content in entries {
+        match content {
+            ArchiveContents::DataChunk(chunk) => {
+                if xml.len() + chunk.len() <= MAX_XML_BYTES as usize {
+                    xml.extend_from_slice(&chunk);
+                }
+            }
+            ArchiveContents::EndOfEntry => break,
+            ArchiveContents::Err(e) => return Err(e.into()),
+            ArchiveContents::StartOfEntry(..) => {}
+        }
+    }
+    Ok(xml)
+}
+
 /// Reads one entry by name, walking the archive up to it.
 pub(crate) fn read_entry(path: &Path, page: &PageEntry) -> Result<Vec<u8>, FormatError> {
     // The server may have been restarted in another locale since the file
     // was indexed, so the names are checked on every read.
-    check_names(path)?;
+    check_names_once(&FileKey::of(path)?)?;
     let wanted = page.name.clone();
     let entries = ArchiveIteratorBuilder::new(File::open(path)?)
         .decoder(lossy)
@@ -127,16 +123,45 @@ pub(crate) fn read_entry(path: &Path, page: &PageEntry) -> Result<Vec<u8>, Forma
     }
 }
 
-/// Walks the archive's headers once through the wrapper's checked path.
+/// How many files' names are remembered as readable.
+const MAX_REMEMBERED: usize = 1024;
+
+/// Files whose names this process, and so this locale, has read.
+static READABLE: Mutex<VecDeque<FileKey>> = Mutex::new(VecDeque::new());
+
+fn remember_names(key: FileKey) {
+    let mut readable = READABLE.lock().unwrap_or_else(PoisonError::into_inner);
+    if readable.len() >= MAX_REMEMBERED {
+        readable.pop_front();
+    }
+    readable.push_back(key);
+}
+
+/// [`list`]s an archive only to check its names, unless this process has
+/// already read them. Listing a solid RAR decompresses all of it.
+pub(crate) fn check_names_once(key: &FileKey) -> Result<(), FormatError> {
+    if READABLE
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .contains(key)
+    {
+        return Ok(());
+    }
+    list(key.path())?;
+    remember_names(key.clone());
+    Ok(())
+}
+
+/// Lists the archive's entries through the wrapper's checked path.
 /// libarchive converts entry names through the process's locale; in one that
 /// isn't UTF-8, such as the "C" locale of a bare container, it has no name to
 /// give for an entry with letters outside ASCII. In any locale it has none
 /// for a name that isn't Unicode at all. The iterator used to read the
 /// archive would crash the process on that, so the name is caught here first
 /// and the file fails with what to do.
-fn check_names(path: &Path) -> Result<(), FormatError> {
-    match compress_tools::list_archive_files_with_encoding(File::open(path)?, lossy) {
-        Ok(_) => Ok(()),
+fn list(path: &Path) -> Result<Vec<ArchiveEntryInfo>, FormatError> {
+    match compress_tools::list_archive_entries_with_encoding(File::open(path)?, lossy) {
+        Ok(entries) => Ok(entries),
         Err(e) if e.to_string().contains("unreadable filename") => {
             Err(FormatError::Invalid(if locale_is_utf8() {
                 "an entry's name isn't valid Unicode, so the archive can't be read; pack it again"
@@ -162,6 +187,6 @@ fn locale_is_utf8() -> bool {
 
 /// Entry names that aren't UTF-8 are kept readable rather than failing the
 /// archive; reading a page decodes names the same way, so lookups still match.
-fn lossy(bytes: &[u8]) -> compress_tools::Result<String> {
+pub(crate) fn lossy(bytes: &[u8]) -> compress_tools::Result<String> {
     Ok(String::from_utf8_lossy(bytes).into_owned())
 }
