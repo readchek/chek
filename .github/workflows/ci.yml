@@ -134,17 +134,11 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: docker/setup-buildx-action@v4
-      - name: Build the image
-        uses: docker/build-push-action@v7
         with:
-          context: .
-          target: default
-          build-args: OPT_LEVEL=${{ needs.changes.outputs.opt-level }}
-          load: true
-          tags: chek-ci:default
-          cache-from: type=gha,scope=amd64-default
-      - name: Start the image
-        run: .github/ci/start-image.sh chek-ci:default
+          # The machine is thrown away, so removing the builder is time lost.
+          cleanup: false
+      # First, because it has all of the other one and installs Chromium while
+      # Chek compiles.
       - name: Build the browser image
         uses: docker/build-push-action@v7
         with:
@@ -154,6 +148,16 @@ jobs:
           load: true
           tags: chek-ci:browser
           cache-from: type=gha,scope=amd64-browser
+      - name: Build the image
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          target: default
+          build-args: OPT_LEVEL=${{ needs.changes.outputs.opt-level }}
+          load: true
+          tags: chek-ci:default
+      - name: Start the image
+        run: .github/ci/start-image.sh chek-ci:default
       - name: Start the browser image
         run: .github/ci/start-image.sh chek-ci:browser
 
