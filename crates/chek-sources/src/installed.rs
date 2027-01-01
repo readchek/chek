@@ -8,8 +8,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::repository::{IndexEntry, sha256_hex};
-use crate::{Capability, Error, Host, Options, Source, format_name, order_name};
+use crate::repository::{IndexEntry, is_digest, sha256_hex};
+use crate::{Capability, Error, Host, Options, Source, format_name, lock, order_name};
 
 pub struct Extensions {
     host: Host,
@@ -39,8 +39,7 @@ impl Extensions {
     /// version and sites, so a repository can't show users one set of sites
     /// and ship another.
     pub fn install(&self, bytes: &[u8], entry: &IndexEntry) -> Result<Arc<Source>, Error> {
-        let digest = sha256_hex(bytes);
-        let source = self.host.load(bytes)?;
+        let source = self.host.load(bytes, None)?;
         let manifest = source.manifest();
         let mut declared = manifest.sites.clone();
         let mut listed = entry.sites.clone();
@@ -105,11 +104,10 @@ impl Extensions {
             )));
         }
         std::fs::create_dir_all(&self.dir).map_err(storage)?;
-        if !self.is_whole(&digest) {
-            self.store(&digest, bytes)?;
+        if !self.is_whole(source.digest()) {
+            self.store(source.digest(), bytes)?;
         }
-        let source = Arc::new(source);
-        Ok(source)
+        Ok(Arc::new(source))
     }
 
     /// The installed component with this digest, compiled the first time
@@ -123,8 +121,8 @@ impl Extensions {
         // Two simultaneous requests must not create separate browser
         // sessions for the same owner, so they share a slot. Loading holds
         // only that slot, leaving other users and extensions unblocked.
-        let slot = Arc::clone(self.cache().entry(key).or_default());
-        let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+        let slot = Arc::clone(lock(&self.loaded).entry(key).or_default());
+        let mut slot = lock(&slot);
         if let Some(source) = slot.as_ref() {
             return Ok(Arc::clone(source));
         }
@@ -138,8 +136,8 @@ impl Extensions {
             return Err(Error::Missing);
         }
         // Someone may have put a damaged file back by hand.
-        self.damaged().remove(digest);
-        let source = Arc::new(self.host.load_for_user(&bytes, Some(user_id))?);
+        lock(&self.damaged).remove(digest);
+        let source = Arc::new(self.host.load(&bytes, Some(user_id))?);
         *slot = Some(Arc::clone(&source));
         Ok(source)
     }
@@ -147,7 +145,7 @@ impl Extensions {
     /// Whether the data folder has a file for this component that isn't known
     /// to be damaged. Cheap enough for every listing; see [`Self::is_whole`].
     pub fn is_stored(&self, digest: &str) -> bool {
-        is_digest(digest) && !self.damaged().contains(digest) && self.path(digest).is_file()
+        is_digest(digest) && !lock(&self.damaged).contains(digest) && self.path(digest).is_file()
     }
 
     /// Whether the data folder has this component's file with every byte as
@@ -157,7 +155,7 @@ impl Extensions {
             return false;
         }
         // Held while reading, so a good copy stored meanwhile isn't marked.
-        let mut damaged = self.damaged();
+        let mut damaged = lock(&self.damaged);
         let Ok(bytes) = std::fs::read(self.path(digest)) else {
             return false;
         };
@@ -178,7 +176,7 @@ impl Extensions {
         let write = WRITES.fetch_add(1, Ordering::Relaxed);
         let partial = self.dir.join(format!("{digest}.{write}.partial"));
         let stored = std::fs::write(&partial, bytes).and_then(|()| {
-            let mut damaged = self.damaged();
+            let mut damaged = lock(&self.damaged);
             std::fs::rename(&partial, self.path(digest))?;
             damaged.remove(digest);
             Ok(())
@@ -191,8 +189,7 @@ impl Extensions {
 
     /// Deletes a component no install uses any more.
     pub fn remove(&self, digest: &str) -> Result<(), Error> {
-        self.cache()
-            .retain(|key, _| !key.starts_with(&format!("{digest}:")));
+        lock(&self.loaded).retain(|key, _| !key.starts_with(&format!("{digest}:")));
         self.host.forget(digest);
         if !is_digest(digest) {
             return Ok(());
@@ -207,23 +204,6 @@ impl Extensions {
     fn path(&self, digest: &str) -> PathBuf {
         self.dir.join(format!("{digest}.wasm"))
     }
-
-    fn damaged(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
-        self.damaged.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn cache(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<Slot>>> {
-        // The map is only ever inserted into or removed from whole, so a
-        // panic elsewhere can't leave it inconsistent.
-        self.loaded.lock().unwrap_or_else(|e| e.into_inner())
-    }
-}
-
-fn is_digest(digest: &str) -> bool {
-    digest.len() == 64
-        && digest
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn storage(error: std::io::Error) -> Error {

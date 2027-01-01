@@ -13,6 +13,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::lock;
+
 /// The largest value one entry may hold.
 pub(crate) const MAX_ENTRY: usize = 4 << 20;
 /// The most an extension's entries may hold together. The oldest are
@@ -85,12 +87,6 @@ impl Store {
         })
     }
 
-    fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {
-        // A panic while holding the lock leaves SQLite consistent, so the
-        // connection stays usable.
-        self.conn.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
     /// An unexpired entry's metadata and value.
     pub(crate) fn get(
         &self,
@@ -98,7 +94,7 @@ impl Store {
         namespace: Namespace,
         key: &str,
     ) -> Option<(Option<String>, Vec<u8>)> {
-        self.conn()
+        lock(&self.conn)
             .query_row(
                 "SELECT meta, value FROM entry
                  WHERE extension_id = ?1 AND namespace = ?2 AND key = ?3 AND expires_at > ?4",
@@ -126,7 +122,7 @@ impl Store {
         }
         let now = now();
         let size = (value.len() + key.len() + meta.map_or(0, str::len)) as i64;
-        let conn = self.conn();
+        let conn = lock(&self.conn);
         conn.execute(
             "INSERT OR REPLACE INTO entry
                  (extension_id, namespace, key, meta, value, size, stored_at, expires_at)
@@ -163,7 +159,7 @@ impl Store {
     }
 
     pub(crate) fn delete(&self, extension_id: &str, namespace: Namespace, key: &str) {
-        let _ = self.conn().execute(
+        let _ = lock(&self.conn).execute(
             "DELETE FROM entry WHERE extension_id = ?1 AND namespace = ?2 AND key = ?3",
             params![extension_id, namespace.as_str(), key],
         );
@@ -171,7 +167,7 @@ impl Store {
 
     /// The extension's saved cookie jar, as `cookie_store` JSON.
     pub(crate) fn cookie_jar(&self, extension_id: &str) -> Option<String> {
-        self.conn()
+        lock(&self.conn)
             .query_row(
                 "SELECT jar FROM cookie_jar WHERE extension_id = ?1",
                 [extension_id],
@@ -183,7 +179,7 @@ impl Store {
     }
 
     pub(crate) fn save_cookie_jar(&self, extension_id: &str, jar: &str) -> Result<(), String> {
-        self.conn()
+        lock(&self.conn)
             .execute(
                 "INSERT OR REPLACE INTO cookie_jar (extension_id, jar) VALUES (?1, ?2)",
                 params![extension_id, jar],

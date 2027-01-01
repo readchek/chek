@@ -148,10 +148,6 @@ impl Reader {
             self.close(&name);
             return;
         }
-        let block = matches!(
-            name.as_str(),
-            "p" | "div" | "blockquote" | "li" | "ul" | "ol" | "pre" | "details" | "summary"
-        );
         match name.as_str() {
             "br" => return self.line_break(true),
             "script" | "style" => {
@@ -168,7 +164,7 @@ impl Reader {
             "img" | "hr" | "input" | "meta" | "link" | "source" | "wbr" => return,
             _ => {}
         }
-        if block {
+        if is_block(&name) {
             self.line_break(false);
         }
         let mut style = match name.as_str() {
@@ -206,10 +202,7 @@ impl Reader {
                 self.skipping = self.skipping.saturating_sub(1);
             }
         }
-        if matches!(
-            name,
-            "p" | "div" | "blockquote" | "li" | "ul" | "ol" | "pre" | "details" | "summary"
-        ) {
+        if is_block(name) {
             self.line_break(false);
         }
     }
@@ -226,6 +219,14 @@ impl Reader {
         self.runs.retain(|run| !run.text.is_empty());
         self.runs
     }
+}
+
+/// Whether a tag starts and ends on a line of its own.
+fn is_block(name: &str) -> bool {
+    matches!(
+        name,
+        "p" | "div" | "blockquote" | "li" | "ul" | "ol" | "pre" | "details" | "summary"
+    )
 }
 
 /// The value of attribute `name`, quoted or not.

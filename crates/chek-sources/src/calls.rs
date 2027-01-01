@@ -2,6 +2,8 @@
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::lock;
+
 /// Calls one extension may run at once. Each waits mostly on the network, so
 /// a few overlap well.
 const PARALLEL: usize = 4;
@@ -22,18 +24,15 @@ pub(crate) struct Verification(Mutex<Option<Instant>>);
 impl Verification {
     /// The person's browser is open until `until`.
     pub(crate) fn start(&self, until: Instant) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(until);
+        *lock(&self.0) = Some(until);
     }
 
     pub(crate) fn end(&self) {
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *lock(&self.0) = None;
     }
 
     pub(crate) fn pending(&self) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_some_and(|until| Instant::now() < until)
+        lock(&self.0).is_some_and(|until| Instant::now() < until)
     }
 }
 
@@ -65,7 +64,7 @@ impl Calls {
     }
 
     pub(crate) fn lock(&self, reader: bool) -> Call<'_> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = lock(&self.state);
         if reader {
             state.readers += 1;
         } else {
@@ -90,7 +89,7 @@ impl Calls {
 
     /// The only call running, for the verification browser.
     pub(crate) fn try_lock(&self) -> Result<Call<'_>, ()> {
-        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = lock(&self.state);
         if state.active > 0 || state.readers > 0 || state.catalog > 0 {
             return Err(());
         }
@@ -102,11 +101,7 @@ impl Calls {
 
 impl Drop for Call<'_> {
     fn drop(&mut self) {
-        self.0
-            .state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .active -= 1;
+        lock(&self.0.state).active -= 1;
         self.0.ready.notify_all();
     }
 }
@@ -125,7 +120,7 @@ impl Browsers {
     /// Waits up to `wait` for the browser to be free and takes it.
     pub(crate) fn take(&self, wait: Duration) -> Result<(), String> {
         let deadline = Instant::now() + wait;
-        let mut open = self.open.lock().unwrap_or_else(|e| e.into_inner());
+        let mut open = lock(&self.open);
         while *open {
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
@@ -142,7 +137,7 @@ impl Browsers {
     }
 
     pub(crate) fn give_back(&self) {
-        *self.open.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        *lock(&self.open) = false;
         self.closed.notify_one();
     }
 }

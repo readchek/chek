@@ -53,7 +53,9 @@ pub fn deploy(options: &Deploy) -> Result<(), String> {
     std::fs::write(&config, json)
         .map_err(|e| format!("couldn't write {}: {e}", config.display()))?;
 
-    let config_arg = path_str(&config)?;
+    let config_arg = config
+        .to_str()
+        .ok_or_else(|| format!("{} isn't UTF-8", config.display()))?;
     let output = wrangler(&["deploy", "--config", config_arg], Input::None, Echo::Yes)?;
     let url = output
         .split_whitespace()
@@ -205,9 +207,4 @@ fn default_worker_name() -> Result<String, String> {
         return Err("name the Worker with --worker".to_owned());
     }
     Ok(format!("{name}-chek"))
-}
-
-fn path_str(path: &Path) -> Result<&str, String> {
-    path.to_str()
-        .ok_or_else(|| format!("{} isn't UTF-8", path.display()))
 }

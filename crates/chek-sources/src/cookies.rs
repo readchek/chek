@@ -3,7 +3,7 @@
 //! and challenge clearances carry over between calls. It's saved after each
 //! change and survives restarts.
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex};
 
 use cookie_store::{CookieDomain, CookieExpiration, CookieStore};
 use reqwest::Url;
@@ -11,6 +11,7 @@ use reqwest::header::HeaderValue;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
 
+use crate::lock;
 use crate::store::Store;
 
 /// The most cookies a jar keeps. Past this, new cookies are refused, so a
@@ -25,7 +26,7 @@ pub(crate) struct Jar {
 
 impl Jar {
     pub(crate) fn browser_cookies(&self) -> Vec<BrowserCookie> {
-        Self::snapshot(&self.lock())
+        Self::snapshot(&lock(&self.cookies))
     }
 
     fn snapshot(cookies: &CookieStore) -> Vec<BrowserCookie> {
@@ -76,7 +77,7 @@ impl Jar {
                 warn!(extension = self.extension_id, %error, "dropped a cookie from the browser");
             }
         }
-        let mut cookies = self.lock();
+        let mut cookies = lock(&self.cookies);
         let current = Self::snapshot(&cookies);
         for cookie in before {
             if current.contains(cookie)
@@ -113,15 +114,9 @@ impl Jar {
         }
     }
 
-    fn lock(&self) -> MutexGuard<'_, CookieStore> {
-        // Cookie inserts are whole, so a panic can't leave the jar half
-        // changed.
-        self.cookies.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
     /// The cookies a request to `url` would carry, as name and value pairs.
     pub(crate) fn get(&self, url: &Url) -> Vec<(String, String)> {
-        self.lock()
+        lock(&self.cookies)
             .get_request_values(url)
             .map(|(name, value)| (name.to_owned(), value.to_owned()))
             .collect()
@@ -134,7 +129,7 @@ impl Jar {
         url: &Url,
         set_cookies: impl IntoIterator<Item = &'a str>,
     ) -> Result<(), String> {
-        let mut cookies = self.lock();
+        let mut cookies = lock(&self.cookies);
         let mut changed = false;
         let mut refused = None;
         for set_cookie in set_cookies {
@@ -155,7 +150,7 @@ impl Jar {
 
     /// Removes every cookie.
     pub(crate) fn clear(&self) {
-        let mut cookies = self.lock();
+        let mut cookies = lock(&self.cookies);
         cookies.clear();
         self.save(&cookies);
     }
