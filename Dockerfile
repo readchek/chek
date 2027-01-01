@@ -3,11 +3,12 @@
 # and linux/arm64 with buildx.
 
 FROM rust:1.97-slim-trixie AS chef
+# Before the libraries, so a change to those doesn't compile it again.
+RUN cargo install cargo-chef --locked --version 0.1.79
 RUN apt-get update \
     && apt-get install -y --no-install-recommends libvips-dev libpoppler-glib-dev \
         libarchive-dev liblzma-dev pkg-config \
     && rm -rf /var/lib/apt/lists/*
-RUN cargo install cargo-chef --locked --version 0.1.79
 # The release profile keeps line tables for local debugging, but the image
 # strips debug info from the binary anyway. Leaving it out of the build too
 # makes the dependency layer CI caches a fifth smaller (2.3 GB to 1.8 GB)
@@ -15,23 +16,35 @@ RUN cargo install cargo-chef --locked --version 0.1.79
 ENV CARGO_PROFILE_RELEASE_DEBUG=false
 WORKDIR /src
 
-# The recipe lists the workspace's manifests and lockfile but none of its
-# code, so it only changes when dependencies or crate versions do.
-FROM chef AS planner
+# The source whose dependencies build first. It's this one, unless CI names
+# the code a pull request starts from with `--build-context base=<path>`.
+FROM scratch AS base
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
-RUN cargo chef prepare --recipe-path recipe.json
+
+# A recipe lists a workspace's manifests and lockfile but none of its code, so
+# it only changes when dependencies, crate versions or targets do.
+FROM chef AS planner
+COPY --from=base Cargo.toml Cargo.lock base/
+COPY --from=base crates base/crates
+COPY Cargo.toml Cargo.lock head/
+COPY crates head/crates
+RUN for from in base head; do \
+        (cd $from && cargo chef prepare --recipe-path ../$from.json) || exit 1; \
+    done
 
 # Dependencies build in a layer of their own, keyed by the recipe, so CI's
 # layer cache keeps them and a code change only rebuilds Chek's own crates.
 # Cache mounts can't do this in CI: each build starts on a fresh runner, and
 # the GitHub Actions cache stores layers but not mounts.
+#
+# One changed dependency would still compile all of them again. So main's
+# build first, from the cache, and then only what differs from them.
 FROM chef AS build
-# CI lowers this on pull requests that change dependencies, to check the image
-# sooner. Published images always use 3.
-ARG OPT_LEVEL=3
-ENV CARGO_PROFILE_RELEASE_OPT_LEVEL=${OPT_LEVEL}
-COPY --from=planner /src/recipe.json recipe.json
+COPY --from=planner /src/base.json recipe.json
+RUN cargo chef cook --release --locked --recipe-path recipe.json --bin chek-server \
+    && rm -rf Cargo.toml Cargo.lock crates
+COPY --from=planner /src/head.json recipe.json
 RUN cargo chef cook --release --locked --recipe-path recipe.json --bin chek-server
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
