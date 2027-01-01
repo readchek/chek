@@ -1,5 +1,6 @@
 //! Reading progress: where each user is in each publication.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::str::FromStr;
 
@@ -169,6 +170,26 @@ impl Catalog {
         Ok(ProgressSave::Saved(saved))
     }
 
+    /// The user's place in each of `publication_ids`, by publication id.
+    /// Publications without a saved place are left out.
+    pub fn progress_in(
+        &self,
+        user_id: i64,
+        publication_ids: &[i64],
+    ) -> Result<HashMap<i64, Progress>> {
+        // A slice of numbers prints as the JSON array `json_each` reads.
+        let ids = format!("{publication_ids:?}");
+        let conn = self.conn();
+        let mut stmt = conn.prepare(
+            "SELECT locator, revision, device, updated_at, publication_id FROM progress
+             WHERE user_id = ?1 AND publication_id IN (SELECT value FROM json_each(?2))",
+        )?;
+        let rows = stmt.query_map(params![user_id, ids], |row| {
+            Ok((row.get(4)?, progress_from_row(row)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     /// Publications `user` has started and not finished, most recently read
     /// first, starting after `after`. A position at the very end of a
     /// publication counts as finished; one without a total progression counts
@@ -226,15 +247,19 @@ fn progress(conn: &rusqlite::Connection, user_id: i64, publication_id: i64) -> R
             "SELECT locator, revision, device, updated_at FROM progress
              WHERE user_id = ?1 AND publication_id = ?2",
             params![user_id, publication_id],
-            |row| {
-                Ok(Progress {
-                    locator: row.get(0)?,
-                    revision: row.get(1)?,
-                    device: row.get(2)?,
-                    updated_at: row.get(3)?,
-                })
-            },
+            progress_from_row,
         )
         .optional()?;
     Ok(found.unwrap_or(Progress::NONE))
+}
+
+/// Reads a place from a row that starts with its locator, revision, device
+/// and time.
+fn progress_from_row(row: &rusqlite::Row) -> rusqlite::Result<Progress> {
+    Ok(Progress {
+        locator: row.get(0)?,
+        revision: row.get(1)?,
+        device: row.get(2)?,
+        updated_at: row.get(3)?,
+    })
 }

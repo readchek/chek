@@ -470,6 +470,8 @@ their own repositories, and `chek ext build` builds them into a repository folde
   saved first. Recently added lists publications by id, newest first, since
   ids grow as scans find new files; a file changed in place keeps its place.
   Both leave out unavailable publications and libraries the user can't read.
+- A series' publications are listed with the reader's position in each, so
+  an app can mark finished ones and offer the next with one request.
 
 ## Bookmarks and highlights
 

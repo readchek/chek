@@ -575,3 +575,39 @@ async fn continue_reading_pages_hold_still_while_a_book_is_read() {
         assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{wrong}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_series_lists_each_readers_own_place_in_every_book() {
+    let server = Server::start().await;
+    let admin = server.admin().await;
+    let book = cbz(&[("01.png", &RED_PNG), ("02.png", &RED_PNG)]);
+    let folder = server.folder(
+        "library",
+        &[("Saga/Saga 01.cbz", &book), ("Saga/Saga 02.cbz", &book)],
+    );
+    let library = server.folder_library(&admin, "Library", &folder).await;
+    let books = server.publications(&admin, library).await;
+    let series = books[0]["series"]["id"].as_i64().unwrap();
+    let list = format!("/api/v1/series/{series}/publications");
+    let mut finished = locator(2);
+    finished["locations"]["totalProgression"] = json!(1.0);
+    let id = books[0]["id"].as_i64().unwrap();
+    let response = server
+        .put(&format!("/api/v1/publications/{id}/progress"))
+        .bearer_auth(&admin)
+        .json(&json!({ "expectedRevision": 0, "locator": finished }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let listed = body(server.get(&list).bearer_auth(&admin).send().await.unwrap()).await;
+    assert_eq!(listed["items"][0]["id"], id);
+    assert_eq!(listed["items"][0]["progress"]["revision"], 1);
+    assert_eq!(listed["items"][0]["progress"]["locator"], finished);
+    assert_eq!(listed["items"][1]["progress"], Value::Null);
+
+    let reader = server.reader(&admin, "reader", &[library]).await;
+    let listed = body(server.get(&list).bearer_auth(&reader).send().await.unwrap()).await;
+    assert_eq!(listed["items"][0]["progress"], Value::Null);
+}
