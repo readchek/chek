@@ -6,14 +6,16 @@
 
 use std::collections::VecDeque;
 use std::fs::File;
+use std::io::Cursor;
 use std::path::Path;
-use std::sync::{Mutex, PoisonError};
+use std::sync::{LazyLock, Mutex, PoisonError};
 
 use compress_tools::{ArchiveContents, ArchiveEntryInfo, ArchiveIteratorBuilder};
 
 use crate::cbz::is_page;
 use crate::epub::MAX_XML_BYTES;
 use crate::metadata::{self, Metadata};
+use crate::rar;
 use crate::solid::FileKey;
 use crate::{
     Compression, FormatError, MAX_ARCHIVE_ENTRIES, MAX_ENTRY_BYTES, PageEntry, natural_cmp,
@@ -137,8 +139,9 @@ fn remember_names(key: FileKey) {
     readable.push_back(key);
 }
 
-/// [`list`]s an archive only to check its names, unless this process has
-/// already read them. Listing a solid RAR decompresses all of it.
+/// Checks an archive's names, unless this process has already read them.
+/// That takes [`list`]ing it, except for a RAR whose headers show that its
+/// names can be read, since listing a solid RAR decompresses all of it.
 pub(crate) fn check_names_once(key: &FileKey) -> Result<(), FormatError> {
     if READABLE
         .lock()
@@ -147,9 +150,24 @@ pub(crate) fn check_names_once(key: &FileKey) -> Result<(), FormatError> {
     {
         return Ok(());
     }
-    list(key.path())?;
+    let readable = rar::names(key.path())
+        .is_some_and(|names| names.iter().all(|name| name.is_ascii()) || reads_unicode_names());
+    if !readable {
+        list(key.path())?;
+    }
     remember_names(key.clone());
     Ok(())
+}
+
+/// Whether names with letters outside ASCII can be read in this process's
+/// locale, found out by listing an archive of one such name.
+fn reads_unicode_names() -> bool {
+    static READS: LazyLock<bool> = LazyLock::new(|| {
+        errno::set_errno(errno::Errno(0));
+        let archive = Cursor::new(include_bytes!("unicode-name.rar"));
+        compress_tools::list_archive_entries_with_encoding(archive, lossy).is_ok()
+    });
+    *READS
 }
 
 /// Lists the archive's entries through the wrapper's checked path.
