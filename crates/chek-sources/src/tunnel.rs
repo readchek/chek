@@ -41,12 +41,7 @@ fn connect(
     proxy: Option<&crate::OutboundProxy>,
 ) -> std::io::Result<()> {
     configure(&client)?;
-    let mut header = Vec::new();
-    while !header.ends_with(b"\r\n\r\n") && header.len() < 8192 {
-        let mut byte = [0];
-        client.read_exact(&mut byte)?;
-        header.push(byte[0]);
-    }
+    let header = read_header(&mut client)?;
     let request = String::from_utf8_lossy(&header);
     let mut parts = request.lines().next().unwrap_or("").split_whitespace();
     let method = parts.next();
@@ -109,12 +104,7 @@ fn via_proxy(
         write!(stream, "Proxy-Authorization: Basic {auth}\r\n")?;
     }
     stream.write_all(b"\r\n")?;
-    let mut header = Vec::new();
-    while !header.ends_with(b"\r\n\r\n") && header.len() < 8192 {
-        let mut byte = [0];
-        stream.read_exact(&mut byte)?;
-        header.push(byte[0]);
-    }
+    let header = read_header(&mut stream)?;
     let response = String::from_utf8_lossy(&header);
     if !header.ends_with(b"\r\n\r\n")
         || response
@@ -126,6 +116,18 @@ fn via_proxy(
         return Err(std::io::Error::other("outbound proxy rejected the tunnel"));
     }
     Ok(stream)
+}
+
+/// Reads up to the blank line that ends the headers, or 8 KiB. A byte at a
+/// time, so nothing of what follows is taken from the stream.
+fn read_header(stream: &mut TcpStream) -> std::io::Result<Vec<u8>> {
+    let mut header = Vec::new();
+    while !header.ends_with(b"\r\n\r\n") && header.len() < 8192 {
+        let mut byte = [0];
+        stream.read_exact(&mut byte)?;
+        header.push(byte[0]);
+    }
+    Ok(header)
 }
 
 fn configure(stream: &TcpStream) -> std::io::Result<()> {

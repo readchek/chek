@@ -25,55 +25,41 @@ pub fn cover_thumbnail(
     // Only the operations' required arguments are passed. This crate's
     // `_with_opts` calls set every option of the newest libvips, which fails on
     // older ones, so sizing is computed here and saving takes a suffix string.
-    let source = match format {
+    let image = match format {
         Format::Cbz | Format::Cbt | Format::Cbr | Format::Cb7 => {
             let Some(first) = pages.first() else {
                 return Ok(None);
             };
-            Source::Bytes(read_page_once(path, first)?)
+            Some(read_page_once(path, first)?)
         }
-        Format::Epub => match epub::cover_image(path)? {
-            Some(bytes) => Source::Bytes(bytes),
-            None => return Ok(None),
-        },
-        Format::Mobi | Format::Azw3 => match mobi::cover_image(path)? {
-            Some(bytes) => Source::Bytes(bytes),
-            None => return Ok(None),
-        },
-        Format::Fb2 => match fb2::cover_image(path)? {
-            Some(bytes) => Source::Bytes(bytes),
-            None => return Ok(None),
-        },
-        Format::Txt | Format::Markdown => return Ok(None),
+        Format::Epub => epub::cover_image(path)?,
+        Format::Mobi | Format::Azw3 => mobi::cover_image(path)?,
+        Format::Fb2 => fb2::cover_image(path)?,
+        Format::Txt | Format::Markdown => None,
         // libvips renders the first page of a PDF through poppler.
-        Format::Pdf => match path.to_str() {
-            Some(path) => Source::File(path),
-            None => return Ok(None),
-        },
-    };
-    // libvips decodes lazily, reading the source while the JPEG is written, so
-    // `source` has to outlive the save below.
-    let image = match &source {
-        Source::Bytes(bytes) => thumbnail_of_bytes(bytes)?,
-        Source::File(path) => {
+        Format::Pdf => {
+            let Some(path) = path.to_str() else {
+                return Ok(None);
+            };
             let header = VipsImage::new_from_file(path).map_err(vips_error)?;
-            ops::thumbnail(path, target_size(&header)?).map_err(vips_error)?
+            let image = ops::thumbnail(path, target_size(&header)?).map_err(vips_error)?;
+            return jpeg(&image).map(Some);
         }
     };
-    let jpeg = image
-        .image_write_to_buffer(&format!(".jpg[Q={COVER_QUALITY},strip,optimize-coding]"))
-        .map_err(vips_error)?;
-    drop(image);
-    drop(source);
-    Ok(Some(jpeg))
+    image.map(|bytes| cover_from_image(&bytes)).transpose()
 }
 
 /// Makes a JPEG cover thumbnail from an image, such as a thumbnail another
 /// server made.
 pub fn cover_from_image(bytes: &[u8]) -> Result<Vec<u8>, FormatError> {
     vips()?;
-    let image = thumbnail_of_bytes(bytes)?;
-    image
+    jpeg(&thumbnail_of_bytes(bytes)?)
+}
+
+/// Saves a thumbnail. libvips decodes lazily, reading the source while the
+/// JPEG is written, so the source's bytes have to outlive this.
+fn jpeg(thumbnail: &VipsImage) -> Result<Vec<u8>, FormatError> {
+    thumbnail
         .image_write_to_buffer(&format!(".jpg[Q={COVER_QUALITY},strip,optimize-coding]"))
         .map_err(vips_error)
 }
@@ -99,11 +85,6 @@ fn thumbnail_of_bytes(bytes: &[u8]) -> Result<VipsImage, FormatError> {
         ops::thumbnail_buffer(bytes, size)
     }
     .map_err(vips_error)
-}
-
-enum Source<'a> {
-    Bytes(Vec<u8>),
-    File(&'a str),
 }
 
 /// The size to pass to libvips' thumbnail, which fits the image in a square of

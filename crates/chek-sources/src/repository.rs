@@ -463,12 +463,7 @@ pub fn parse_index(bytes: &[u8]) -> Result<Index, RepositoryError> {
                 entry.id
             )));
         }
-        let digest_ok = entry.sha256.len() == 64
-            && entry
-                .sha256
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-        if !digest_ok {
+        if !is_digest(&entry.sha256) {
             return Err(RepositoryError::Invalid(format!(
                 "`{}` has no lowercase hex SHA-256 digest",
                 entry.id
@@ -517,6 +512,13 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
         .iter()
         .map(|b| format!("{b:02x}"))
         .collect()
+}
+
+pub(crate) fn is_digest(digest: &str) -> bool {
+    digest.len() == 64
+        && digest
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// Sends a GET over HTTPS and reads at most `max` bytes. Credentials go
@@ -757,7 +759,10 @@ mod tests {
     /// `chek ext index` can't write `minServer` for a contract without a row.
     #[test]
     fn the_linked_contract_names_its_first_release() {
-        let release = crate::first_release(crate::CONTRACT_VERSION).unwrap();
+        let (_, release) = crate::CONTRACTS
+            .iter()
+            .find(|(version, _)| *version == crate::CONTRACT_VERSION)
+            .unwrap();
         assert!(parse_version(release).is_some());
     }
 

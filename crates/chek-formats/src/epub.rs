@@ -104,9 +104,8 @@ fn cover_href(package: &[u8]) -> Option<String> {
     let mut reader = Reader::from_reader(package);
     let mut items = Vec::new();
     let mut cover_id = None;
-    let mut buf = Vec::new();
     loop {
-        match reader.read_event_into(&mut buf) {
+        match reader.read_event() {
             Ok(Event::Start(e) | Event::Empty(e)) => match e.local_name().as_ref() {
                 "item" => items.push(Item {
                     id: attribute(&e, "id").unwrap_or_default(),
@@ -122,7 +121,6 @@ fn cover_href(package: &[u8]) -> Option<String> {
             Ok(Event::Eof) | Err(_) => break,
             _ => {}
         }
-        buf.clear();
     }
 
     let is_image = |item: &&Item| item.media_type.starts_with("image/");
@@ -149,16 +147,14 @@ fn cover_href(package: &[u8]) -> Option<String> {
 
 fn first_attribute(xml: &[u8], element: &str, name: &str) -> Option<String> {
     let mut reader = Reader::from_reader(xml);
-    let mut buf = Vec::new();
     loop {
-        match reader.read_event_into(&mut buf) {
+        match reader.read_event() {
             Ok(Event::Start(e) | Event::Empty(e)) if e.local_name().as_ref() == element => {
                 return attribute(&e, name);
             }
             Ok(Event::Eof) | Err(_) => return None,
             _ => {}
         }
-        buf.clear();
     }
 }
 

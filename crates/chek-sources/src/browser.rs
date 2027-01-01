@@ -1,13 +1,11 @@
 //! A real browser for extensions whose sites need one, such as sites behind
 //! a Cloudflare challenge. The host doesn't run a browser itself: it asks a
 //! solver service the admin runs, and keeps what the browser earned, its
-//! cookies and user agent, so later requests pass without it.
-//!
-//! The solver is a trait so services other than FlareSolverr can be added;
-//! FlareSolverr's API is also what most alternatives speak.
+//! cookies and user agent, so later requests pass without it. The solver
+//! speaks FlareSolverr's API, as most alternatives to it also do.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use reqwest::Url;
@@ -17,6 +15,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::cookies::Jar;
+use crate::lock;
 use crate::store::{MAX_TTL, Namespace, Store};
 
 /// How long a solver may take; challenges can take several seconds, and
@@ -34,11 +33,6 @@ pub(crate) struct Solution {
     /// the page's URL.
     pub(crate) set_cookies: Vec<String>,
     pub(crate) user_agent: Option<String>,
-}
-
-/// Something that loads a page in a real browser.
-pub(crate) trait Solver: Send + Sync {
-    fn solve(&self, url: &Url) -> Result<Solution, String>;
 }
 
 /// A FlareSolverr-compatible service, such as `http://flaresolverr:8191/v1`.
@@ -76,6 +70,44 @@ impl FlareSolverr {
             .build()
             .map_err(|e| e.to_string())?;
         Ok(self.client.get_or_init(|| client))
+    }
+
+    /// Loads `url` in the service's browser.
+    fn solve(&self, url: &Url) -> Result<Solution, String> {
+        let mut request = json!({
+            "cmd": "request.get",
+            "url": url.as_str(),
+            "maxTimeout": BROWSER_TIMEOUT_MS,
+        });
+        if let Some(proxy) = &self.proxy {
+            request["proxy"] = proxy.solver();
+        }
+        let answer: Answer = self
+            .client()?
+            .post(self.endpoint.clone())
+            .json(&request)
+            .send()
+            .and_then(|r| r.json())
+            .map_err(|e| format!("the browser solver failed: {}", crate::http::describe(&e)))?;
+        let solution = match (answer.status.as_str(), answer.solution) {
+            ("ok", Some(solution)) => solution,
+            _ => {
+                return Err(format!(
+                    "the browser solver couldn't load the page: {}",
+                    answer.message
+                ));
+            }
+        };
+        Ok(Solution {
+            status: solution.status,
+            html: solution.response,
+            set_cookies: solution
+                .cookies
+                .iter()
+                .map(AnswerCookie::set_cookie)
+                .collect(),
+            user_agent: solution.user_agent,
+        })
     }
 }
 
@@ -141,48 +173,9 @@ impl AnswerCookie {
     }
 }
 
-impl Solver for FlareSolverr {
-    fn solve(&self, url: &Url) -> Result<Solution, String> {
-        let mut request = json!({
-            "cmd": "request.get",
-            "url": url.as_str(),
-            "maxTimeout": BROWSER_TIMEOUT_MS,
-        });
-        if let Some(proxy) = &self.proxy {
-            request["proxy"] = proxy.solver();
-        }
-        let answer: Answer = self
-            .client()?
-            .post(self.endpoint.clone())
-            .json(&request)
-            .send()
-            .and_then(|r| r.json())
-            .map_err(|e| format!("the browser solver failed: {}", crate::http::describe(&e)))?;
-        let solution = match (answer.status.as_str(), answer.solution) {
-            ("ok", Some(solution)) => solution,
-            _ => {
-                return Err(format!(
-                    "the browser solver couldn't load the page: {}",
-                    answer.message
-                ));
-            }
-        };
-        Ok(Solution {
-            status: solution.status,
-            html: solution.response,
-            set_cookies: solution
-                .cookies
-                .iter()
-                .map(AnswerCookie::set_cookie)
-                .collect(),
-            user_agent: solution.user_agent,
-        })
-    }
-}
-
 /// One extension's use of the solver.
 pub(crate) struct Browser {
-    solver: Option<Arc<dyn Solver>>,
+    solver: Option<Arc<FlareSolverr>>,
     jar: Arc<Jar>,
     store: Arc<Store>,
     scope: String,
@@ -199,7 +192,7 @@ pub(crate) struct Browser {
 
 impl Browser {
     pub(crate) fn new(
-        solver: Option<Arc<dyn Solver>>,
+        solver: Option<Arc<FlareSolverr>>,
         jar: Arc<Jar>,
         store: Arc<Store>,
         scope: String,
@@ -229,12 +222,12 @@ impl Browser {
     /// Loads `url` in the browser and keeps its cookies and user agent.
     /// When another request finished a solve since `seen` was read, returns
     /// without solving, since its clearance is likely good for this one too.
-    pub(crate) fn clear(&self, url: &Url, seen: u64) -> Result<Option<Solution>, String> {
+    pub(crate) fn clear(&self, url: &Url, seen: u64) -> Result<(), String> {
         let _solving = lock(&self.solving);
-        if self.solves() != seen {
-            return Ok(None);
+        if self.solves() == seen {
+            self.load(url)?;
         }
-        self.load(url).map(Some)
+        Ok(())
     }
 
     /// Loads `url` in the browser, keeping what it earned.
@@ -286,10 +279,4 @@ pub(crate) fn is_challenge(status: u16, headers: &HeaderMap, body: &[u8]) -> boo
     let page = String::from_utf8_lossy(&body[..body.len().min(64 << 10)]);
     cloudflare
         && (page.contains("challenge-platform") || page.contains("<title>Just a moment...</title>"))
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    // Both guarded values are replaced whole, so a panic can't leave either
-    // half written.
-    mutex.lock().unwrap_or_else(|e| e.into_inner())
 }

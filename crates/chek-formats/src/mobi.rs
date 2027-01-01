@@ -89,7 +89,9 @@ fn read(path: &Path) -> Result<Book, FormatError> {
         if utf8 {
             String::from_utf8_lossy(bytes).into_owned()
         } else {
-            bytes.iter().map(|&b| cp1252(b)).collect()
+            // What older books are written in.
+            let (text, _) = encoding_rs::WINDOWS_1252.decode_without_bom_handling(bytes);
+            text.into_owned()
         }
     };
     let version = u32_at(36).unwrap_or(0);
@@ -128,9 +130,6 @@ fn read(path: &Path) -> Result<Book, FormatError> {
                 503 => updated_title = clean(&decode(data), MAX_FIELD_CHARS),
                 524 => metadata.language = clean(&decode(data), MAX_FIELD_CHARS),
                 _ => {}
-            }
-            if len < 8 {
-                break;
             }
             at += len;
         }
@@ -196,18 +195,4 @@ fn strip_tags(html: &str) -> String {
         .replace("&#39;", "'")
         .replace("&nbsp;", " ")
         .replace("&amp;", "&")
-}
-
-/// Windows-1252, the encoding of older MOBI books. It matches Latin-1 except
-/// for 0x80 to 0x9F.
-fn cp1252(b: u8) -> char {
-    const HIGH: [char; 32] = [
-        '€', '\u{81}', '‚', 'ƒ', '„', '…', '†', '‡', 'ˆ', '‰', 'Š', '‹', 'Œ', '\u{8d}', 'Ž',
-        '\u{8f}', '\u{90}', '‘', '’', '“', '”', '•', '–', '—', '˜', '™', 'š', '›', 'œ', '\u{9d}',
-        'ž', 'Ÿ',
-    ];
-    match b {
-        0x80..=0x9f => HIGH[usize::from(b - 0x80)],
-        b => char::from(b),
-    }
 }

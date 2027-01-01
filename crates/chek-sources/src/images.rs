@@ -11,6 +11,8 @@ use std::time::SystemTime;
 
 use tracing::warn;
 
+use crate::{Fetched, lock};
+
 /// Deleting down to this share of the cap leaves room, so the folder isn't
 /// scanned again on the next write.
 const EVICT_TO_PERCENT: u64 = 90;
@@ -25,20 +27,16 @@ pub(crate) struct ImageCache {
 impl ImageCache {
     /// Caches up to `max_bytes` in `dir`, or nothing when it's 0.
     pub(crate) fn open(dir: PathBuf, max_bytes: u64) -> Self {
-        let total = if max_bytes == 0 {
-            0
-        } else {
-            entries(&dir).iter().map(|e| e.size).sum()
-        };
         let cache = Self {
             dir,
             max_bytes,
-            total: Mutex::new(total),
+            total: Mutex::default(),
         };
         if max_bytes == 0 {
             // Turning the cache off frees what it held.
             let _ = fs::remove_dir_all(&cache.dir);
         } else {
+            // Counts what the folder holds, too.
             cache.evict();
         }
         cache
@@ -54,9 +52,9 @@ impl ImageCache {
         self.enabled() && self.path(key).is_file()
     }
 
-    /// A cached image's content type and bytes.
-    pub(crate) fn get(&self, key: &str) -> Option<(Option<String>, Vec<u8>)> {
-        if self.max_bytes == 0 {
+    /// A cached image.
+    pub(crate) fn get(&self, key: &str) -> Option<Fetched> {
+        if !self.enabled() {
             return None;
         }
         let path = self.path(key);
@@ -70,7 +68,10 @@ impl ImageCache {
             .ok()
             .filter(|t| !t.is_empty())
             .map(str::to_owned);
-        Some((content_type, data[newline + 1..].to_vec()))
+        Some(Fetched {
+            content_type,
+            bytes: data[newline + 1..].to_vec(),
+        })
     }
 
     /// Stores an image. Failing to only means the next read fetches it again.
@@ -97,7 +98,7 @@ impl ImageCache {
         }
         let size = (content_type.len() + 1 + bytes.len()) as u64;
         let over = {
-            let mut total = self.lock();
+            let mut total = lock(&self.total);
             *total += size;
             *total > self.max_bytes
         };
@@ -123,15 +124,11 @@ impl ImageCache {
                 }
             }
         }
-        *self.lock() = total;
+        *lock(&self.total) = total;
     }
 
     fn path(&self, key: &str) -> PathBuf {
         self.dir.join(key)
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, u64> {
-        self.total.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 

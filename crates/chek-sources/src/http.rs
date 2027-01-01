@@ -39,6 +39,17 @@ pub(crate) enum FetchError {
     Failed(String),
 }
 
+impl FetchError {
+    /// What went wrong, for a body limited to `max_body` bytes.
+    pub(crate) fn describe(self, max_body: u64) -> String {
+        match self {
+            FetchError::NotAllowed(reason) | FetchError::Failed(reason) => reason,
+            FetchError::TooLarge => format!("larger than {max_body} bytes"),
+            FetchError::Timeout => "timed out".to_owned(),
+        }
+    }
+}
+
 impl Net {
     /// Sends and fills `jar` on every request, and passes challenges through
     /// `browser` when there is one.

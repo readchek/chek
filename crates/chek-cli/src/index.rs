@@ -91,14 +91,13 @@ pub fn build(dir: &Path, name: Option<&str>) -> Result<Index, String> {
     if files.is_empty() {
         return Err(format!("{} has no .wasm components", dir.display()));
     }
-    let reader = ManifestReader::new()?;
+    let engine = Engine::default();
     let mut extensions = Vec::new();
     for path in files {
         let bytes =
             std::fs::read(&path).map_err(|e| format!("couldn't read {}: {e}", path.display()))?;
-        let mut entry = reader
-            .read(&bytes)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
+        let mut entry =
+            read_manifest(&engine, &bytes).map_err(|e| format!("{}: {e}", path.display()))?;
         entry.file = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -154,13 +153,6 @@ fn newest_first(entries: Vec<Entry>) -> Vec<Entry> {
         .collect()
 }
 
-/// Instantiates components just to call their `manifest` export. Chek's
-/// own imports trap, which is safe because the contract calls `manifest`
-/// before anything else and without network access.
-struct ManifestReader {
-    engine: Engine,
-}
-
 struct State {
     wasi: WasiCtx,
     table: ResourceTable,
@@ -175,100 +167,92 @@ impl WasiView for State {
     }
 }
 
-impl ManifestReader {
-    fn new() -> Result<Self, String> {
-        Ok(Self {
-            engine: Engine::default(),
-        })
-    }
-
-    fn read(&self, wasm: &[u8]) -> Result<Entry, String> {
-        let component = Component::new(&self.engine, wasm)
-            .map_err(|e| format!("isn't a WebAssembly component: {e}"))?;
-        let mut linker = Linker::<State>::new(&self.engine);
-        wasmtime_wasi::p2::add_to_linker_sync(&mut linker).map_err(|e| e.to_string())?;
-        linker
-            .define_unknown_imports_as_traps(&component)
-            .map_err(|e| e.to_string())?;
-        let mut store = Store::new(
-            &self.engine,
-            State {
-                wasi: WasiCtx::builder().build(),
-                table: ResourceTable::new(),
-            },
-        );
-        let instance = linker
-            .instantiate(&mut store, &component)
-            .map_err(|e| format!("couldn't start it: {e}"))?;
-        let manifest = instance
-            .get_func(&mut store, "manifest")
-            .ok_or("it doesn't export `manifest`; is it built with chek-extension?")?;
-        let mut results = [Val::Bool(false)];
-        manifest
-            .call(&mut store, &[], &mut results)
-            .map_err(|e| format!("its manifest failed: {e}"))?;
-        let [Val::Record(fields)] = results else {
-            return Err("its manifest isn't a record".to_owned());
+/// Instantiates a component just to call its `manifest` export, and those
+/// that name its formats and comment orders. Chek's own imports trap, which
+/// is safe because the contract calls these before anything else and without
+/// network access.
+fn read_manifest(engine: &Engine, wasm: &[u8]) -> Result<Entry, String> {
+    let component =
+        Component::new(engine, wasm).map_err(|e| format!("isn't a WebAssembly component: {e}"))?;
+    let mut linker = Linker::<State>::new(engine);
+    wasmtime_wasi::p2::add_to_linker_sync(&mut linker).map_err(|e| e.to_string())?;
+    linker
+        .define_unknown_imports_as_traps(&component)
+        .map_err(|e| e.to_string())?;
+    let mut store = Store::new(
+        engine,
+        State {
+            wasi: WasiCtx::builder().build(),
+            table: ResourceTable::new(),
+        },
+    );
+    let instance = linker
+        .instantiate(&mut store, &component)
+        .map_err(|e| format!("couldn't start it: {e}"))?;
+    let manifest = instance
+        .get_func(&mut store, "manifest")
+        .ok_or("it doesn't export `manifest`; is it built with chek-extension?")?;
+    let mut results = [Val::Bool(false)];
+    manifest
+        .call(&mut store, &[], &mut results)
+        .map_err(|e| format!("its manifest failed: {e}"))?;
+    let [Val::Record(fields)] = results else {
+        return Err("its manifest isn't a record".to_owned());
+    };
+    let mut entry = Entry::from_manifest(fields)?;
+    let contract = contract(engine, &component)?;
+    entry.min_server = CONTRACTS
+        .iter()
+        .find(|(version, _)| *version == contract)
+        .map(|(_, release)| *release)
+        .ok_or_else(|| {
+            format!(
+                "it's built against version {contract} of Chek's source contract, which this chek doesn't know; update chek-cli"
+            )
+        })?
+        .to_owned();
+    // Names one list an optional interface of the contract exports.
+    let mut listed = |interface: &str, export: &str, what: &str| {
+        let list = instance
+            .get_export_index(&mut store, None, interface)
+            .and_then(|interface| instance.get_export_index(&mut store, Some(&interface), export))
+            .and_then(|index| instance.get_func(&mut store, index));
+        let Some(list) = list else {
+            return Ok(None);
         };
-        let mut entry = Entry::from_manifest(fields)?;
-        let contract = contract(&self.engine, &component)?;
-        entry.min_server = CONTRACTS
-            .iter()
-            .find(|(version, _)| *version == contract)
-            .map(|(_, release)| *release)
-            .ok_or_else(|| {
-                format!(
-                    "it's built against version {contract} of Chek's source contract, which this chek doesn't know; update chek-cli"
-                )
-            })?
-            .to_owned();
-        // Formats come from the optional chapter content export; a source
-        // without it reads images.
-        let formats = instance
-            .get_export_index(&mut store, None, "chek:source/chapter-content@0.6.0")
-            .and_then(|interface| {
-                instance.get_export_index(&mut store, Some(&interface), "formats")
-            })
-            .and_then(|index| instance.get_func(&mut store, index));
-        if let Some(formats) = formats {
-            let mut results = [Val::Bool(false)];
-            formats
-                .call(&mut store, &[], &mut results)
-                .map_err(|e| format!("its formats failed: {e}"))?;
-            let [Val::List(items)] = results else {
-                return Err("its formats aren't a list".to_owned());
-            };
-            entry.formats = strings(items)?;
-            entry.formats.sort();
-            entry.formats.dedup();
-            if entry.formats.is_empty() {
-                return Err("it lists no formats".to_owned());
-            }
+        let mut results = [Val::Bool(false)];
+        list.call(&mut store, &[], &mut results)
+            .map_err(|e| format!("its {what} failed: {e}"))?;
+        let [Val::List(items)] = results else {
+            return Err(format!("its {what} aren't a list"));
+        };
+        strings(items).map(Some)
+    };
+    // A source without the chapter content export reads images.
+    if let Some(mut formats) = listed("chek:source/chapter-content@0.6.0", "formats", "formats")? {
+        formats.sort();
+        formats.dedup();
+        if formats.is_empty() {
+            return Err("it lists no formats".to_owned());
         }
-        // Comment orders come from the optional chapter comments export,
-        // in the extension's order, since the first is the site's default.
-        let orders = instance
-            .get_export_index(&mut store, None, "chek:source/chapter-comments@0.6.0")
-            .and_then(|interface| instance.get_export_index(&mut store, Some(&interface), "orders"))
-            .and_then(|index| instance.get_func(&mut store, index));
-        if let Some(orders) = orders {
-            let mut results = [Val::Bool(false)];
-            orders
-                .call(&mut store, &[], &mut results)
-                .map_err(|e| format!("its comment orders failed: {e}"))?;
-            let [Val::List(items)] = results else {
-                return Err("its comment orders aren't a list".to_owned());
-            };
-            let mut kept: Vec<String> = Vec::new();
-            for order in strings(items)? {
-                if !kept.contains(&order) {
-                    kept.push(order);
-                }
-            }
-            entry.comments = Some(kept);
-        }
-        Ok(entry)
+        entry.formats = formats;
     }
+    // Kept in the extension's order, since the first is the site's default.
+    let orders = listed(
+        "chek:source/chapter-comments@0.6.0",
+        "orders",
+        "comment orders",
+    )?;
+    entry.comments = orders.map(|orders| {
+        let mut kept: Vec<String> = Vec::new();
+        for order in orders {
+            if !kept.contains(&order) {
+                kept.push(order);
+            }
+        }
+        kept
+    });
+    Ok(entry)
 }
 
 impl Entry {
