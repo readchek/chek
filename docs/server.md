@@ -331,11 +331,12 @@ number or a method a route doesn't take.
   do: a missing endpoint or built file answers 404.
 - The book reader shows each part of a book in a sandboxed frame from
   `/reader-frame/`, which gets its own policy: no network, only the
-  reader's scripts, and only the app may frame it. Over plain
-  http the policy also names the server's address, since `'self'` doesn't
-  match one in a sandboxed frame before Safari 26.5. The address is an http
-  `CHEK_PUBLIC_URL`, and the request's `Host` when that's a plain host and
-  port.
+  reader's scripts, and only the app may frame it. The
+  policy also names the server's address, because `'self'` matches nothing
+  in a sandboxed frame in some versions of Safari: over http before 26.5,
+  and at all in 26.5 on iPhone. The address is `CHEK_PUBLIC_URL`, and the
+  request's `Host` when that's a plain host and port, as https when a proxy
+  says so with `X-Forwarded-Proto` and as both http and https otherwise.
 - `GET /api/v1/server` answers before sign-in with the version and whether
   setup is still needed, so the panel knows to ask for the setup token.
 - `GET /api/v1/server/folders` lists an admin's choice of folder on the
