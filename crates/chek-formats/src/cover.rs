@@ -5,7 +5,7 @@ use std::sync::OnceLock;
 
 use libvips::{VipsApp, VipsImage, ops};
 
-use crate::{Format, FormatError, PageEntry, epub, fb2, mobi, read_page};
+use crate::{Format, FormatError, PageEntry, epub, fb2, mobi, read_page_once};
 
 /// Covers fit inside this box, keeping their aspect ratio.
 const COVER_WIDTH: i32 = 400;
@@ -30,7 +30,7 @@ pub fn cover_thumbnail(
             let Some(first) = pages.first() else {
                 return Ok(None);
             };
-            Source::Bytes(read_page(path, first)?)
+            Source::Bytes(read_page_once(path, first)?)
         }
         Format::Epub => match epub::cover_image(path)? {
             Some(bytes) => Source::Bytes(bytes),
