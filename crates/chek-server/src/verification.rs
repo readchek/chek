@@ -5,6 +5,7 @@ use axum::extract::{Path, State};
 use axum::http::{StatusCode, header};
 use axum::response::{Html, IntoResponse, Response};
 use base64::Engine;
+use chek_sources::Source;
 use serde::Deserialize;
 
 use crate::api::{ApiError, AppState};
@@ -44,13 +45,7 @@ pub async fn start(
     Path(id): Path<String>,
     Json(body): Json<Start>,
 ) -> Result<StatusCode, ApiError> {
-    // Visitors of a shared account would share one browser.
-    current.refuse_demo()?;
-    let (_, source) = usable_source(&state, &current, &id).await?;
-    tokio::task::spawn_blocking(move || source.start_handoff(&body.url))
-        .await
-        .map_err(ApiError::internal)?
-        .map_err(failed)?;
+    handoff(&state, &current, &id, move |s| s.start_handoff(&body.url)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -59,13 +54,7 @@ pub async fn frame(
     current: CurrentUser,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    // Visitors of a shared account would share one browser.
-    current.refuse_demo()?;
-    let (_, source) = usable_source(&state, &current, &id).await?;
-    let data = tokio::task::spawn_blocking(move || source.handoff_frame())
-        .await
-        .map_err(ApiError::internal)?
-        .map_err(failed)?;
+    let data = handoff(&state, &current, &id, Source::handoff_frame).await?;
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(data)
         .map_err(ApiError::internal)?;
@@ -85,13 +74,10 @@ pub async fn click(
     Path(id): Path<String>,
     Json(body): Json<Click>,
 ) -> Result<StatusCode, ApiError> {
-    // Visitors of a shared account would share one browser.
-    current.refuse_demo()?;
-    let (_, source) = usable_source(&state, &current, &id).await?;
-    tokio::task::spawn_blocking(move || source.handoff_click(body.x, body.y))
-        .await
-        .map_err(ApiError::internal)?
-        .map_err(failed)?;
+    handoff(&state, &current, &id, move |s| {
+        s.handoff_click(body.x, body.y)
+    })
+    .await?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -100,22 +86,8 @@ pub async fn close(
     current: CurrentUser,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    // Visitors of a shared account would share one browser.
-    current.refuse_demo()?;
-    let (_, source) = usable_source(&state, &current, &id).await?;
-    tokio::task::spawn_blocking(move || source.close_handoff())
-        .await
-        .map_err(ApiError::internal)?
-        .map_err(failed)?;
+    handoff(&state, &current, &id, Source::close_handoff).await?;
     Ok(StatusCode::NO_CONTENT)
-}
-
-fn failed(message: String) -> ApiError {
-    ApiError {
-        status: StatusCode::CONFLICT,
-        code: "verification_unavailable",
-        message,
-    }
 }
 
 pub async fn resume(
@@ -123,12 +95,30 @@ pub async fn resume(
     current: CurrentUser,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
+    handoff(&state, &current, &id, Source::resume_handoff).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Runs one step of the handoff in the user's own source.
+async fn handoff<T, F>(
+    state: &AppState,
+    current: &CurrentUser,
+    id: &str,
+    step: F,
+) -> Result<T, ApiError>
+where
+    F: FnOnce(&Source) -> Result<T, String> + Send + 'static,
+    T: Send + 'static,
+{
     // Visitors of a shared account would share one browser.
     current.refuse_demo()?;
-    let (_, source) = usable_source(&state, &current, &id).await?;
-    tokio::task::spawn_blocking(move || source.resume_handoff())
+    let (_, source) = usable_source(state, current, id).await?;
+    tokio::task::spawn_blocking(move || step(&source))
         .await
         .map_err(ApiError::internal)?
-        .map_err(failed)?;
-    Ok(StatusCode::NO_CONTENT)
+        .map_err(|message| ApiError {
+            status: StatusCode::CONFLICT,
+            code: "verification_unavailable",
+            message,
+        })
 }

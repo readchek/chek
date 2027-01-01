@@ -13,6 +13,7 @@ mod content_ratings;
 mod edits;
 mod extensions;
 mod installs;
+mod kept;
 mod limit;
 mod mcp;
 mod oauth;

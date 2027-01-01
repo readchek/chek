@@ -58,7 +58,7 @@ pub async fn open_link(
     State(state): State<AppState>,
     body: Result<Json<OpenLinkRequest>, JsonRejection>,
 ) -> Result<Json<SessionDto>, ApiError> {
-    let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
+    let Json(body) = body?;
     let user_id = state.web_links.0.take(&body.code).ok_or_else(|| {
         ApiError::bad_request(
             "the link has expired or was already used; open it from the app again",

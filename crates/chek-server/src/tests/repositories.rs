@@ -14,15 +14,7 @@ async fn readers_add_repositories_only_when_the_admin_allows() {
     let admin = server.admin().await;
     let reader = server.reader(&admin, "reader", &[]).await;
 
-    let list = body(
-        server
-            .get("/api/v1/extension-repositories")
-            .bearer_auth(&reader)
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
+    let list = server.read(&reader, "/api/v1/extension-repositories").await;
     let official = &list["items"][0];
     assert_eq!(official["url"], "https://extensions.chek.page/index.json");
     assert_eq!(official["allowListed"], true);
@@ -54,15 +46,7 @@ async fn readers_add_repositories_only_when_the_admin_allows() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    let settings = body(
-        server
-            .get("/api/v1/settings")
-            .bearer_auth(&reader)
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
+    let settings = server.read(&reader, "/api/v1/settings").await;
     assert_eq!(settings["allowAnyRepository"], true);
     // Comments stay off until an admin turns them on, and a change that
     // names one setting keeps the others.

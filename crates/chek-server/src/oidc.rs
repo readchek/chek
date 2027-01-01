@@ -233,12 +233,9 @@ pub async fn list_providers(State(state): State<AppState>) -> Json<ProviderList>
     Json(ProviderList {
         items: state
             .oidc
-            .providers
-            .iter()
-            .map(|p| ProviderDto {
-                id: p.config.id.clone(),
-                name: p.config.name.clone(),
-            })
+            .provider_names()
+            .into_iter()
+            .map(|(id, name)| ProviderDto { id, name })
             .collect(),
     })
 }
@@ -246,13 +243,13 @@ pub async fn list_providers(State(state): State<AppState>) -> Json<ProviderList>
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct AuthorizeRequest {
-    redirect_uri: String,
-    code_challenge: String,
+    pub(crate) redirect_uri: String,
+    pub(crate) code_challenge: String,
 }
 
 #[derive(Serialize)]
 pub struct AuthorizeDto {
-    url: String,
+    pub(crate) url: String,
 }
 
 /// Starts signing in: returns the provider's page to open in a browser.
@@ -281,7 +278,7 @@ async fn start(
     body: Result<Json<AuthorizeRequest>, JsonRejection>,
     link_user: Option<i64>,
 ) -> Result<Json<AuthorizeDto>, ApiError> {
-    let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
+    let Json(body) = body?;
     let oidc = &state.oidc;
     let index = oidc.provider(id)?;
     let client_redirect = oidc.client_redirect(&body.redirect_uri)?;
@@ -401,7 +398,7 @@ fn add_error(url: &mut Url, error: &str, description: &str) {
     }
 }
 
-fn see_other(url: &Url) -> Response {
+pub(crate) fn see_other(url: &Url) -> Response {
     (
         StatusCode::SEE_OTHER,
         [
@@ -637,17 +634,17 @@ fn check_id_token(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct ExchangeRequest {
-    code: String,
-    code_verifier: String,
+    pub(crate) code: String,
+    pub(crate) code_verifier: String,
     /// A label for the session, such as "Arya's iPad".
-    device: Option<String>,
+    pub(crate) device: Option<String>,
 }
 
 #[derive(Serialize)]
 pub struct ExchangeDto {
     /// Absent when the code finished linking, which starts no session.
     #[serde(skip_serializing_if = "Option::is_none")]
-    token: Option<String>,
+    pub(crate) token: Option<String>,
     user: UserDto,
 }
 
@@ -656,7 +653,7 @@ pub async fn exchange(
     State(state): State<AppState>,
     body: Result<Json<ExchangeRequest>, JsonRejection>,
 ) -> Result<Json<ExchangeDto>, ApiError> {
-    let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
+    let Json(body) = body?;
     // Taken before checking the verifier, so each code gets one try.
     let grant = state.oidc.grants.take(&body.code).ok_or_else(|| {
         ApiError::bad_request("the code has expired or was already used; sign in again")
@@ -844,11 +841,12 @@ impl<T> Expiring<T> {
     }
 }
 
-fn s256(verifier: &str) -> String {
+/// A verifier's PKCE challenge (RFC 7636).
+pub(crate) fn s256(verifier: &str) -> String {
     URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()))
 }
 
-fn is_s256_challenge(challenge: &str) -> bool {
+pub(crate) fn is_s256_challenge(challenge: &str) -> bool {
     challenge.len() == 43
         && challenge
             .bytes()

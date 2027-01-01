@@ -6,9 +6,8 @@
 //! here, so the app never contacts the source's sites itself and the server
 //! fetches only from the sites the extension declares.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
 use axum::Json;
 use axum::body::Body;
@@ -17,7 +16,7 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::Response;
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use chek_catalog::ExtensionInstall;
+use chek_catalog::{ExtensionInstall, ExtensionRepository};
 use chek_sources::{
     Asset, Chapter, ChapterOrder as SiteChapterOrder, Content, ContentFormat, Fetched, Image,
     ReadingDirection, Rights, Source, SourceError, Status,
@@ -28,6 +27,7 @@ use crate::api::{ApiError, AppState, blocking, content_disposition, matches_etag
 use crate::auth::CurrentUser;
 use crate::content_ratings::{self, content_ratings};
 use crate::installs::{not_installed, not_usable};
+use crate::kept::Kept;
 use crate::releases::{Group, Pager, chapter_count, group_list, list_page, order_releases};
 
 /// Longer queries are almost certainly not typed by a person.
@@ -220,18 +220,12 @@ const MAX_GROUP_BYTES: usize = 200;
 /// once rather than on every page. Sources hand chapters out in reading
 /// order and, when paginated, only forwards through an opaque cursor, so a
 /// page from the end or the middle needs the whole list anyway.
-#[derive(Default)]
-pub struct ChapterLists {
-    entries: Mutex<HashMap<ChapterListKey, KeptChapters>>,
-}
-
-/// When a list was read, and the list.
-type KeptChapters = (Instant, Arc<Vec<Chapter>>);
+pub type ChapterLists = Kept<ChapterListKey, Arc<Vec<Chapter>>, CHAPTER_LISTS_KEPT>;
 
 /// One user's install of an extension and a series in it. Sources are
 /// loaded per user, with that user's cookies, so lists aren't shared.
 #[derive(Hash, PartialEq, Eq, Clone)]
-struct ChapterListKey {
+pub struct ChapterListKey {
     extension: String,
     /// The build that read the list, so an update reads it again.
     digest: String,
@@ -239,35 +233,23 @@ struct ChapterListKey {
     series: String,
 }
 
-impl ChapterLists {
-    fn get(&self, key: &ChapterListKey) -> Option<Arc<Vec<Chapter>>> {
-        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        entries
-            .get(key)
-            .filter(|(read, _)| read.elapsed() < CHAPTER_LIST_TTL)
-            .map(|(_, chapters)| Arc::clone(chapters))
-    }
-
-    fn insert(&self, key: ChapterListKey, chapters: Arc<Vec<Chapter>>) {
-        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        entries.retain(|_, (read, _)| read.elapsed() < CHAPTER_LIST_TTL);
-        if entries.len() >= CHAPTER_LISTS_KEPT
-            && let Some(oldest) = entries
-                .iter()
-                .min_by_key(|(_, (read, _))| *read)
-                .map(|(key, _)| key.clone())
-        {
-            entries.remove(&oldest);
-        }
-        entries.insert(key, (Instant::now(), chapters));
-    }
-}
-
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RemotePageDto {
     index: usize,
     url: String,
+}
+
+/// A chapter's pages as links to the image route of extension `id`.
+fn page_dtos(id: &str, pages: &[Image]) -> Vec<RemotePageDto> {
+    pages
+        .iter()
+        .enumerate()
+        .map(|(index, page)| RemotePageDto {
+            index,
+            url: image_url(id, page),
+        })
+        .collect()
 }
 
 /// How to read a chapter: its pages, or one file such as a book.
@@ -497,7 +479,9 @@ pub async fn chapters(
         None => {
             let series = query.series_id.clone();
             let chapters = Arc::new(run(source, move |s| s.chapters(&series)).await?);
-            state.chapter_lists.insert(key, Arc::clone(&chapters));
+            state
+                .chapter_lists
+                .insert(key, CHAPTER_LIST_TTL, Arc::clone(&chapters));
             chapters
         }
     };
@@ -664,14 +648,7 @@ pub async fn pages(
     Ok(cached(
         PAGES_MAX_AGE,
         List {
-            items: pages
-                .iter()
-                .enumerate()
-                .map(|(index, page)| RemotePageDto {
-                    index,
-                    url: image_url(&id, page),
-                })
-                .collect(),
+            items: page_dtos(&id, &pages),
         },
     ))
 }
@@ -739,16 +716,7 @@ pub async fn content(
     let dto = match reading.content {
         Content::Pages(pages) => ChapterContentDto {
             format: chek_sources::format_name(ContentFormat::Images),
-            pages: Some(
-                pages
-                    .iter()
-                    .enumerate()
-                    .map(|(index, page)| RemotePageDto {
-                        index,
-                        url: image_url(&id, page),
-                    })
-                    .collect(),
-            ),
+            pages: Some(page_dtos(&id, &pages)),
             file: None,
             rights,
         },
@@ -834,23 +802,35 @@ pub(crate) async fn usable_source(
     current: &CurrentUser,
     id: &str,
 ) -> Result<(ExtensionInstall, Arc<Source>), ApiError> {
-    let user_id = current.user.id;
-    let lookup = id.to_owned();
-    let (install, repository, allow_any) = blocking(state, move |c| {
-        let install = c.extension_install(user_id, &lookup)?;
-        let repository = match &install {
-            Some(install) => c.extension_repository(install.repository_id)?,
-            None => None,
+    let (install, repository) = find_install(state, current.user.id, id)
+        .await?
+        .ok_or_else(|| not_installed(id))?;
+    let source = crate::restore::load(state, &install, repository?).await?;
+    Ok((install, source))
+}
+
+/// A user's install of an extension, and the repository it came from or why
+/// that isn't usable. `None` when they haven't installed it.
+pub(crate) async fn find_install(
+    state: &AppState,
+    user_id: i64,
+    id: &str,
+) -> Result<Option<(ExtensionInstall, Result<ExtensionRepository, ApiError>)>, ApiError> {
+    let id = id.to_owned();
+    let found = blocking(state, move |c| {
+        let Some(install) = c.extension_install(user_id, &id)? else {
+            return Ok(None);
         };
-        Ok((install, repository, c.allow_any_repository()?))
+        let repository = c.extension_repository(install.repository_id)?;
+        Ok(Some((install, repository, c.allow_any_repository()?)))
     })
     .await?;
-    let install = install.ok_or_else(|| not_installed(id))?;
-    let repository = repository
-        .filter(|r| r.owner_id.is_none() || allow_any)
-        .ok_or_else(not_usable)?;
-    let source = crate::restore::load(state, &install, repository).await?;
-    Ok((install, source))
+    Ok(found.map(|(install, repository, allow_any)| {
+        let repository = repository
+            .filter(|r| r.owner_id.is_none() || allow_any)
+            .ok_or_else(not_usable);
+        (install, repository)
+    }))
 }
 
 /// Runs an extension call on a blocking thread, since extensions block.
@@ -976,7 +956,7 @@ fn status(status: Status) -> &'static str {
     }
 }
 
-fn direction(direction: ReadingDirection) -> &'static str {
+pub(crate) fn direction(direction: ReadingDirection) -> &'static str {
     match direction {
         ReadingDirection::Ltr => "ltr",
         ReadingDirection::Rtl => "rtl",

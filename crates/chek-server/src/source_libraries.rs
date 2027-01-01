@@ -18,14 +18,15 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::Response;
 use chek_catalog::{ContributorRecord, RemoteChapter, RemoteContent, RemoteSeries};
 use chek_library::{ExtensionSource, SourceConfig};
-use chek_sources::{Content, ContentFormat, Image, ReadingDirection, Source};
+use chek_sources::{Content, ContentFormat, Image, Source};
 use serde::Deserialize;
 use tracing::{error, warn};
 
 use crate::api::{ApiError, AppState, LibraryDto, SeriesDto, blocking, readable_series};
 use crate::auth::CurrentUser;
-use crate::browse::{file_response, image_from_json, image_json, run, usable_source};
-use crate::installs::not_usable;
+use crate::browse::{
+    direction, file_response, find_install, image_from_json, image_json, run, usable_source,
+};
 
 /// The `extension` field of a new library.
 #[derive(Deserialize)]
@@ -87,7 +88,7 @@ pub async fn follow_series(
     body: Result<Json<FollowRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<SeriesDto>), ApiError> {
     current.require_admin()?;
-    let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
+    let Json(body) = body?;
     let source = library_source(&state, library_id).await?;
     let series_id = record_series(&state, library_id, source, body.series_id).await?;
     let series = readable_series(&state, &current, series_id).await?;
@@ -284,14 +285,7 @@ async fn record_series(
     let record = RemoteSeries {
         sort_title: chek_formats::natural_key(&series.title),
         title: series.title,
-        reading_direction: series.reading_direction.map(|d| {
-            match d {
-                ReadingDirection::Ltr => "ltr",
-                ReadingDirection::Rtl => "rtl",
-                ReadingDirection::Ttb => "ttb",
-            }
-            .to_owned()
-        }),
+        reading_direction: series.reading_direction.map(|d| direction(d).to_owned()),
         summary: series.summary,
         contributors: series
             .contributors
@@ -381,30 +375,17 @@ async fn library_source(state: &AppState, library_id: i64) -> Result<Arc<Source>
                 "library {library_id} doesn't run on an extension, so series can't be followed into it"
             ))
         })?;
-    let extension_id = config.extension_id.clone();
-    let (install, repository, allow_any) = blocking(state, move |c| {
-        let install = c.extension_install(config.user_id, &extension_id)?;
-        let repository = match &install {
-            Some(install) => c.extension_repository(install.repository_id)?,
-            None => None,
-        };
-        Ok((install, repository, c.allow_any_repository()?))
-    })
-    .await?;
-    let Some(install) = install else {
-        return Err(ApiError {
+    let (install, repository) = find_install(state, config.user_id, &config.extension_id)
+        .await?
+        .ok_or_else(|| ApiError {
             status: StatusCode::BAD_GATEWAY,
             code: "source_unavailable",
             message: format!(
                 "the extension {:?} this library runs on is no longer installed by the admin who made it",
                 config.extension_id
             ),
-        });
-    };
-    let repository = repository
-        .filter(|r| r.owner_id.is_none() || allow_any)
-        .ok_or_else(not_usable)?;
-    crate::restore::load(state, &install, repository)
+        })?;
+    crate::restore::load(state, &install, repository?)
         .await
         .map_err(|e| match e.code {
             // Why it failed can name the address of the admin's own

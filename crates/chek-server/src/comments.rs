@@ -7,9 +7,8 @@
 //! repository can't add them. Avatars and attached pictures come back as
 //! links to the image route, so readers never contact the site.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -21,6 +20,7 @@ use serde_json::Value;
 use crate::api::{ApiError, AppState, blocking};
 use crate::auth::CurrentUser;
 use crate::browse::{cached, image_url, run, usable_source};
+use crate::kept::Kept;
 
 /// Comments change as people post, but a page a few minutes old is fine to
 /// read, and each fresh one costs a trip to the site.
@@ -36,33 +36,21 @@ const MAX_ID_BYTES: usize = 1024;
 
 /// Comment answers read from sources lately, per user's install, since a
 /// reader opening the panel twice shouldn't send two trips to the site.
-#[derive(Default)]
-pub struct CommentPages {
-    entries: Mutex<HashMap<String, (Instant, Duration, Value)>>,
-}
+pub type CommentPages = Kept<String, Value, KEPT>;
 
-impl CommentPages {
-    fn get(&self, key: &str) -> Option<Value> {
-        let entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        entries
-            .get(key)
-            .filter(|(read, ttl, _)| read.elapsed() < *ttl)
-            .map(|(_, _, value)| value.clone())
+/// The answer kept under `key`, or the one `read` gets, kept for `ttl`.
+async fn kept_or<T: Serialize>(
+    state: &AppState,
+    key: String,
+    ttl: Duration,
+    read: impl Future<Output = Result<T, ApiError>>,
+) -> Result<Value, ApiError> {
+    if let Some(value) = state.comment_pages.get(&key) {
+        return Ok(value);
     }
-
-    fn insert(&self, key: String, ttl: Duration, value: Value) {
-        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
-        entries.retain(|_, (read, ttl, _)| read.elapsed() < *ttl);
-        if entries.len() >= KEPT
-            && let Some(oldest) = entries
-                .iter()
-                .min_by_key(|(_, (read, _, _))| *read)
-                .map(|(key, _)| key.clone())
-        {
-            entries.remove(&oldest);
-        }
-        entries.insert(key, (Instant::now(), ttl, value));
-    }
+    let value = serde_json::to_value(read.await?).map_err(ApiError::internal)?;
+    state.comment_pages.insert(key, ttl, value.clone());
+    Ok(value)
 }
 
 #[derive(Deserialize)]
@@ -203,23 +191,14 @@ pub async fn summary(
     check_id("chapterId", &query.chapter_id)?;
     let source = commenting_source(&state, &current, &id).await?;
     let key = cache_key(&source, &current, &id, &["summary", &query.chapter_id]);
-    let value = match state.comment_pages.get(&key) {
-        Some(value) => value,
-        None => {
-            let chapter_id = query.chapter_id;
-            let summary = run(source, move |s| s.comment_summary(&chapter_id)).await?;
-            let value = match summary {
-                Some(summary) => serde_json::to_value(SummaryDto {
-                    count: summary.count,
-                    url: summary.url,
-                })
-                .map_err(ApiError::internal)?,
-                None => Value::Null,
-            };
-            state.comment_pages.insert(key, SUMMARY_TTL, value.clone());
-            value
-        }
-    };
+    let value = kept_or(&state, key, SUMMARY_TTL, async {
+        let summary = run(source, move |s| s.comment_summary(&query.chapter_id)).await?;
+        Ok(summary.map(|summary| SummaryDto {
+            count: summary.count,
+            url: summary.url,
+        }))
+    })
+    .await?;
     if value.is_null() {
         return Ok(StatusCode::NO_CONTENT.into_response());
     }
@@ -259,23 +238,15 @@ pub async fn list(
             &cursor,
         ],
     );
-    let value = match state.comment_pages.get(&key) {
-        Some(value) => value,
-        None => {
-            let chapter_id = query.chapter_id;
-            let page = run(source, move |s| {
-                s.comments(
-                    &chapter_id,
-                    order,
-                    Some(cursor.as_str()).filter(|c| !c.is_empty()),
-                )
-            })
-            .await?;
-            let value = serde_json::to_value(page_dto(&id, page)).map_err(ApiError::internal)?;
-            state.comment_pages.insert(key, PAGE_TTL, value.clone());
-            value
-        }
-    };
+    let value = kept_or(&state, key, PAGE_TTL, async {
+        let page = run(source, move |s| {
+            let cursor = Some(cursor.as_str()).filter(|c| !c.is_empty());
+            s.comments(&query.chapter_id, order, cursor)
+        })
+        .await?;
+        Ok(page_dto(&id, page))
+    })
+    .await?;
     Ok(cached(PAGE_MAX_AGE, value).into_response())
 }
 
@@ -305,23 +276,15 @@ pub async fn replies(
         &id,
         &["replies", &query.chapter_id, &query.comment_id, &cursor],
     );
-    let value = match state.comment_pages.get(&key) {
-        Some(value) => value,
-        None => {
-            let (chapter_id, comment_id) = (query.chapter_id, query.comment_id);
-            let page = run(source, move |s| {
-                s.comment_replies(
-                    &chapter_id,
-                    &comment_id,
-                    Some(cursor.as_str()).filter(|c| !c.is_empty()),
-                )
-            })
-            .await?;
-            let value = serde_json::to_value(page_dto(&id, page)).map_err(ApiError::internal)?;
-            state.comment_pages.insert(key, PAGE_TTL, value.clone());
-            value
-        }
-    };
+    let value = kept_or(&state, key, PAGE_TTL, async {
+        let page = run(source, move |s| {
+            let cursor = Some(cursor.as_str()).filter(|c| !c.is_empty());
+            s.comment_replies(&query.chapter_id, &query.comment_id, cursor)
+        })
+        .await?;
+        Ok(page_dto(&id, page))
+    })
+    .await?;
     Ok(cached(PAGE_MAX_AGE, value).into_response())
 }
 

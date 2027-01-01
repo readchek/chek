@@ -147,7 +147,7 @@ pub async fn install(
     body: Result<Json<InstallRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<InstalledDto>), ApiError> {
     current.refuse_demo()?;
-    let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
+    let Json(body) = body?;
     let repository = visible_repository(&state, &current, body.repository_id).await?;
     install_for(&state, current.user.id, id, repository).await
 }
@@ -162,7 +162,7 @@ pub async fn install_for_user(
 ) -> Result<(StatusCode, Json<InstalledDto>), ApiError> {
     current.require_admin()?;
     current.refuse_demo()?;
-    let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
+    let Json(body) = body?;
     let repository = blocking(&state, move |c| {
         if c.user(user_id)?.is_none() {
             return Ok(None);

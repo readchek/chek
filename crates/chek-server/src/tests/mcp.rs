@@ -2,8 +2,8 @@
 
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use reqwest::StatusCode;
 use reqwest::header::{LOCATION, WWW_AUTHENTICATE};
+use reqwest::{RequestBuilder, Response, StatusCode};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -24,6 +24,16 @@ fn query(url: &str, key: &str) -> Option<String> {
         .query_pairs()
         .find(|(k, _)| k == key)
         .map(|(_, v)| v.into_owned())
+}
+
+/// Sends `request` with these fields as an HTML form.
+async fn submit(request: RequestBuilder, fields: &[(&str, &str)]) -> Response {
+    request
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(serde_urlencoded::to_string(fields).unwrap())
+        .send()
+        .await
+        .unwrap()
 }
 
 async fn rpc(server: &Server, token: &str, method: &str, params: Value) -> Value {
@@ -121,20 +131,15 @@ async fn a_client_signs_in_with_oauth_and_calls_the_api() {
         .unwrap();
     assert!(page.contains("Let Test Assistant use your Chek library"));
 
-    let response = browser
-        .post(server.url("/oauth/authorize"))
-        .header("content-type", "application/x-www-form-urlencoded")
-        .body(
-            serde_urlencoded::to_string([
-                ("request", field(&page, "request").as_str()),
-                ("name", "admin"),
-                ("password", PASSWORD),
-            ])
-            .unwrap(),
-        )
-        .send()
-        .await
-        .unwrap();
+    let response = submit(
+        browser.post(server.url("/oauth/authorize")),
+        &[
+            ("request", &field(&page, "request")),
+            ("name", "admin"),
+            ("password", PASSWORD),
+        ],
+    )
+    .await;
     assert_eq!(response.status(), StatusCode::SEE_OTHER);
     let back = response.headers()[LOCATION].to_str().unwrap().to_owned();
     assert!(back.starts_with(redirect));
@@ -142,43 +147,23 @@ async fn a_client_signs_in_with_oauth_and_calls_the_api() {
     assert_eq!(query(&back, "iss").as_deref(), Some(base.as_str()));
     let code = query(&back, "code").unwrap();
 
-    let wrong = server
-        .post("/oauth/token")
-        .header("content-type", "application/x-www-form-urlencoded")
-        .body(
-            serde_urlencoded::to_string([
+    let exchange = async |code: &str, verifier: &str| {
+        submit(
+            server.post("/oauth/token"),
+            &[
                 ("grant_type", "authorization_code"),
-                ("code", code.as_str()),
-                ("client_id", client_id.as_str()),
+                ("code", code),
+                ("client_id", &client_id),
                 ("redirect_uri", redirect),
-                (
-                    "code_verifier",
-                    "not-the-verifier-not-the-verifier-not-the-verifier",
-                ),
-            ])
-            .unwrap(),
+                ("code_verifier", verifier),
+            ],
         )
-        .send()
         .await
-        .unwrap();
+    };
+    let wrong = exchange(&code, "not-the-verifier-not-the-verifier-not-the-verifier").await;
     assert_eq!(wrong.status(), StatusCode::BAD_REQUEST);
     // Each code gets one try, so a stolen code guessed at is spent.
-    let spent = server
-        .post("/oauth/token")
-        .header("content-type", "application/x-www-form-urlencoded")
-        .body(
-            serde_urlencoded::to_string([
-                ("grant_type", "authorization_code"),
-                ("code", code.as_str()),
-                ("client_id", client_id.as_str()),
-                ("redirect_uri", redirect),
-                ("code_verifier", VERIFIER),
-            ])
-            .unwrap(),
-        )
-        .send()
-        .await
-        .unwrap();
+    let spent = exchange(&code, VERIFIER).await;
     assert_eq!(body(spent).await["error"], "invalid_grant");
 
     // Signing in again, with the right verifier this time.
@@ -197,40 +182,17 @@ async fn a_client_signs_in_with_oauth_and_calls_the_api() {
         .text()
         .await
         .unwrap();
-    let response = browser
-        .post(server.url("/oauth/authorize"))
-        .header("content-type", "application/x-www-form-urlencoded")
-        .body(
-            serde_urlencoded::to_string([
-                ("request", field(&page, "request").as_str()),
-                ("name", "admin"),
-                ("password", PASSWORD),
-            ])
-            .unwrap(),
-        )
-        .send()
-        .await
-        .unwrap();
-    let code = query(response.headers()[LOCATION].to_str().unwrap(), "code").unwrap();
-    let tokens = body(
-        server
-            .post("/oauth/token")
-            .header("content-type", "application/x-www-form-urlencoded")
-            .body(
-                serde_urlencoded::to_string([
-                    ("grant_type", "authorization_code"),
-                    ("code", code.as_str()),
-                    ("client_id", client_id.as_str()),
-                    ("redirect_uri", redirect),
-                    ("code_verifier", VERIFIER),
-                ])
-                .unwrap(),
-            )
-            .send()
-            .await
-            .unwrap(),
+    let response = submit(
+        browser.post(server.url("/oauth/authorize")),
+        &[
+            ("request", &field(&page, "request")),
+            ("name", "admin"),
+            ("password", PASSWORD),
+        ],
     )
     .await;
+    let code = query(response.headers()[LOCATION].to_str().unwrap(), "code").unwrap();
+    let tokens = body(exchange(&code, VERIFIER).await).await;
     let token = tokens["access_token"].as_str().unwrap().to_owned();
     assert_eq!(tokens["token_type"], "Bearer");
 
@@ -329,36 +291,28 @@ async fn a_client_whose_address_has_no_path_can_sign_in() {
         .text()
         .await
         .unwrap();
-    let form = [
-        ("request", field(&page, "request")),
-        ("name", "admin".to_owned()),
-        ("password", PASSWORD.to_owned()),
-    ];
-    let response = browser
-        .post(server.url("/oauth/authorize"))
-        .header("content-type", "application/x-www-form-urlencoded")
-        .body(serde_urlencoded::to_string(&form).unwrap())
-        .send()
-        .await
-        .unwrap();
-    let code = query(response.headers()[LOCATION].to_str().unwrap(), "code").unwrap();
-    let form = [
-        ("grant_type", "authorization_code"),
-        ("code", &code),
-        ("client_id", client_id),
-        ("redirect_uri", redirect),
-        ("code_verifier", VERIFIER),
-    ];
-    let tokens = body(
-        server
-            .post("/oauth/token")
-            .header("content-type", "application/x-www-form-urlencoded")
-            .body(serde_urlencoded::to_string(form).unwrap())
-            .send()
-            .await
-            .unwrap(),
+    let response = submit(
+        browser.post(server.url("/oauth/authorize")),
+        &[
+            ("request", &field(&page, "request")),
+            ("name", "admin"),
+            ("password", PASSWORD),
+        ],
     )
     .await;
+    let code = query(response.headers()[LOCATION].to_str().unwrap(), "code").unwrap();
+    let response = submit(
+        server.post("/oauth/token"),
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", &code),
+            ("client_id", client_id),
+            ("redirect_uri", redirect),
+            ("code_verifier", VERIFIER),
+        ],
+    )
+    .await;
+    let tokens = body(response).await;
     assert_eq!(tokens["token_type"], "Bearer", "{tokens}");
 }
 

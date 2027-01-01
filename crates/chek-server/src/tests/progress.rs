@@ -21,15 +21,7 @@ async fn progress_saves_name_the_revision_they_replace() {
     let phone = server.sign_in("admin", PASSWORD).await;
     let phone = body(phone).await["token"].as_str().unwrap().to_owned();
 
-    let saved = body(
-        server
-            .get(&progress)
-            .bearer_auth(&admin)
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
+    let saved = server.read(&admin, &progress).await;
     assert_eq!(saved["revision"], 0);
     assert!(saved["locator"].is_null());
 
@@ -64,15 +56,7 @@ async fn progress_saves_name_the_revision_they_replace() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    let saved = body(
-        server
-            .get(&progress)
-            .bearer_auth(&admin)
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
+    let saved = server.read(&admin, &progress).await;
     assert_eq!(saved["revision"], 2);
     assert_eq!(saved["locator"], locator(2));
 }
@@ -189,15 +173,7 @@ async fn an_old_save_that_arrives_late_never_moves_the_place_back() {
     let late = save(&server, &admin, &progress, 0, 1).await;
     let conflict = assert_error(late, StatusCode::CONFLICT, "progress_conflict").await;
     assert_eq!(conflict["current"]["locator"], locator(2));
-    let kept = body(
-        server
-            .get(&progress)
-            .bearer_auth(&admin)
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
+    let kept = server.read(&admin, &progress).await;
     assert_eq!(kept["revision"], 1);
     assert_eq!(kept["locator"], locator(2));
 }
@@ -252,15 +228,7 @@ async fn a_place_read_offline_waits_through_an_ended_session() {
         save(&server, &phone, &progress, 1, 2).await.status(),
         StatusCode::UNAUTHORIZED
     );
-    let kept = body(
-        server
-            .get(&progress)
-            .bearer_auth(&admin)
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
+    let kept = server.read(&admin, &progress).await;
     assert_eq!(kept["revision"], 1);
 
     // Signed in again, the place it read meanwhile saves over the revision
@@ -338,15 +306,7 @@ async fn a_moved_or_renamed_file_keeps_its_place() {
         "the moved file is the same publication"
     );
     assert_eq!(publications[0]["title"], "Volume 1");
-    let kept = body(
-        server
-            .get(&progress)
-            .bearer_auth(&admin)
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
+    let kept = server.read(&admin, &progress).await;
     assert_eq!(kept["revision"], 1);
     assert_eq!(kept["locator"], locator(2));
 }
@@ -371,25 +331,9 @@ async fn a_copy_of_a_file_is_a_book_of_its_own() {
         .find(|p| p["id"] != id)
         .expect("a second publication");
     let copy_progress = format!("/api/v1/publications/{}/progress", copy["id"]);
-    let none = body(
-        server
-            .get(&copy_progress)
-            .bearer_auth(&admin)
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
+    let none = server.read(&admin, &copy_progress).await;
     assert_eq!(none["revision"], 0);
-    let kept = body(
-        server
-            .get(&progress)
-            .bearer_auth(&admin)
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
+    let kept = server.read(&admin, &progress).await;
     assert_eq!(kept["locator"], locator(2));
 }
 
@@ -413,15 +357,7 @@ async fn a_replaced_file_keeps_its_place() {
     let publications = rescan(&server, &admin, library, |all| all[0]["pageCount"] == 3).await;
     assert_eq!(publications.len(), 1, "{publications:?}");
     assert_eq!(publications[0]["id"], id);
-    let kept = body(
-        server
-            .get(&progress)
-            .bearer_auth(&admin)
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
+    let kept = server.read(&admin, &progress).await;
     assert_eq!(kept["revision"], 1);
     assert_eq!(kept["locator"], locator(2));
 }
@@ -451,15 +387,7 @@ async fn a_file_that_goes_away_and_comes_back_keeps_its_place() {
     .await;
     assert_eq!(publications.len(), 1, "{publications:?}");
     assert_eq!(publications[0]["id"], id);
-    let kept = body(
-        server
-            .get(&progress)
-            .bearer_auth(&admin)
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
+    let kept = server.read(&admin, &progress).await;
     assert_eq!(kept["locator"], locator(2));
 }
 
@@ -473,15 +401,7 @@ async fn saving_the_place_already_kept_moves_nothing() {
         body(save(&server, &admin, &progress, 0, 2).await).await["revision"],
         1
     );
-    let first = body(
-        server
-            .get(&progress)
-            .bearer_auth(&admin)
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
+    let first = server.read(&admin, &progress).await;
 
     // The phone opens the book where it is and saves that place, as apps do.
     let opened = save(&server, &phone, &progress, 1, 2).await;
@@ -601,14 +521,14 @@ async fn a_series_lists_each_readers_own_place_in_every_book() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
 
-    let listed = body(server.get(&list).bearer_auth(&admin).send().await.unwrap()).await;
+    let listed = server.read(&admin, &list).await;
     assert_eq!(listed["items"][0]["id"], id);
     assert_eq!(listed["items"][0]["progress"]["revision"], 1);
     assert_eq!(listed["items"][0]["progress"]["locator"], finished);
     assert_eq!(listed["items"][1]["progress"], Value::Null);
 
     let reader = server.reader(&admin, "reader", &[library]).await;
-    let listed = body(server.get(&list).bearer_auth(&reader).send().await.unwrap()).await;
+    let listed = server.read(&reader, &list).await;
     assert_eq!(listed["items"][0]["progress"], Value::Null);
 }
 
