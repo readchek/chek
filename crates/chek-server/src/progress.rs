@@ -13,11 +13,11 @@ use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use chek_catalog::{Progress, ProgressSave};
+use chek_catalog::{MarkScope, Progress, ProgressSave};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::api::{ApiError, AppState, blocking, check_publication};
+use crate::api::{ApiError, AppState, blocking, check_publication, readable_series};
 use crate::auth::CurrentUser;
 
 /// Locators carry a short quote around the position, not whole chapters.
@@ -141,6 +141,95 @@ pub async fn save_progress(
             Ok((StatusCode::CONFLICT, Json(body)).into_response())
         }
     }
+}
+
+/// What a reader says of a book without opening it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mark {
+    Finished,
+    Unread,
+}
+
+pub async fn finish_publication(
+    State(state): State<AppState>,
+    current: CurrentUser,
+    Path(id): Path<i64>,
+) -> Result<Json<ProgressDto>, ApiError> {
+    mark_publication(state, current, id, Mark::Finished).await
+}
+
+pub async fn clear_progress(
+    State(state): State<AppState>,
+    current: CurrentUser,
+    Path(id): Path<i64>,
+) -> Result<Json<ProgressDto>, ApiError> {
+    mark_publication(state, current, id, Mark::Unread).await
+}
+
+pub async fn finish_series(
+    State(state): State<AppState>,
+    current: CurrentUser,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, ApiError> {
+    mark_series(state, current, id, Mark::Finished).await
+}
+
+pub async fn clear_series_progress(
+    State(state): State<AppState>,
+    current: CurrentUser,
+    Path(id): Path<i64>,
+) -> Result<StatusCode, ApiError> {
+    mark_series(state, current, id, Mark::Unread).await
+}
+
+async fn mark_publication(
+    state: AppState,
+    current: CurrentUser,
+    id: i64,
+    mark: Mark,
+) -> Result<Json<ProgressDto>, ApiError> {
+    check_publication(&state, &current, id).await?;
+    let user_id = current.user.id;
+    apply_mark(&state, current, MarkScope::Publication(id), mark).await?;
+    let progress = blocking(&state, move |c| c.progress(user_id, id)).await?;
+    Ok(Json(progress.try_into()?))
+}
+
+async fn mark_series(
+    state: AppState,
+    current: CurrentUser,
+    id: i64,
+    mark: Mark,
+) -> Result<StatusCode, ApiError> {
+    readable_series(&state, &current, id).await?;
+    apply_mark(&state, current, MarkScope::Series(id), mark).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// Marks override whatever any device saved, since the reader just said so.
+/// They raise the revision, so a place a device saves late is still a
+/// conflict for the reader to settle.
+async fn apply_mark(
+    state: &AppState,
+    current: CurrentUser,
+    scope: MarkScope,
+    mark: Mark,
+) -> Result<(), ApiError> {
+    if current.demo {
+        // Demo places aren't kept; see `save_progress`.
+        return Ok(());
+    }
+    let user_id = current.user.id;
+    let changed = blocking(state, move |c| {
+        let device = current.device.as_deref();
+        match mark {
+            Mark::Finished => c.mark_finished(user_id, scope, device),
+            Mark::Unread => c.clear_progress(user_id, scope, device),
+        }
+    })
+    .await?;
+    crate::remote::write_marks(state, user_id, changed, mark);
+    Ok(())
 }
 
 /// Checks the fields of a Readium Locator that readers rely on. Other fields

@@ -496,6 +496,13 @@ number or a method a route doesn't take.
   saved first. Recently added lists publications by id, newest first, since
   ids grow as scans find new files; a file changed in place keeps its place.
   Both leave out unavailable publications and libraries the user can't read.
+- A reader can mark a publication, or a whole series, as finished or unread
+  without opening it. Finished keeps the saved position and sets its
+  `totalProgression` to 1; one never opened gets a position at its end.
+  Unread clears the position but keeps the row, with `null` for a locator,
+  so its revision goes on counting and a device's older save is still a
+  conflict. Either replaces whatever any device saved, since the reader just
+  said so, and is written back to Komga and Kavita like a position.
 - A series' publications are listed with the reader's position in each, so
   an app can mark finished ones and offer the next with one request.
 

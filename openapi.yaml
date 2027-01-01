@@ -1659,6 +1659,40 @@ paths:
           $ref: "#/components/responses/NotFound"
         "500":
           $ref: "#/components/responses/Internal"
+  /api/v1/series/{seriesId}/progress:
+    parameters:
+      - $ref: "#/components/parameters/SeriesId"
+    delete:
+      tags: [Progress]
+      operationId: clearSeriesProgress
+      summary: Mark a whole series as unread
+      description: Does what `clearProgress` does for every publication in the series.
+      responses:
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "204":
+          description: Nothing in the series has a position any more.
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/Internal"
+  /api/v1/series/{seriesId}/finished:
+    parameters:
+      - $ref: "#/components/parameters/SeriesId"
+    put:
+      tags: [Progress]
+      operationId: markSeriesFinished
+      summary: Mark a whole series as finished, or read
+      description: Does what `markFinished` does for every publication in the series.
+      responses:
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "204":
+          description: Everything in the series is finished.
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/Internal"
   /api/v1/series/{seriesId}/publications:
     parameters:
       - $ref: "#/components/parameters/SeriesId"
@@ -2007,7 +2041,7 @@ paths:
       tags: [Progress]
       operationId: getProgress
       summary: Get your reading position
-      description: Revision 0 with a null locator means nothing has been saved yet. A demo account always gets that, since its positions aren't kept.
+      description: A null locator means there's no position; its revision is 0 when nothing was ever saved. A demo account always gets that, since its positions aren't kept.
       responses:
         "401":
           $ref: "#/components/responses/Unauthorized"
@@ -2032,9 +2066,9 @@ paths:
         again with the revision from the conflict. The server never resolves a
         conflict by keeping the position furthest along, or by a clock.
 
-        To mark a publication as read, or finished, save its position with
-        `locations.totalProgression` set to 1. It then leaves Continue
-        Reading.
+        A position with `locations.totalProgression` of 1 is at the end, so
+        the publication is finished and leaves Continue Reading. To mark one
+        as finished without a position, use `markFinished`.
 
         Sending a save again is safe, for example when its answer was lost:
         a save of the position already stored is answered with it, whatever
@@ -2079,6 +2113,54 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ProgressConflict"
+        "500":
+          $ref: "#/components/responses/Internal"
+    delete:
+      tags: [Progress]
+      operationId: clearProgress
+      summary: Mark a publication as unread
+      description: |
+        Clears your position, whichever device saved it, so the publication
+        is as if you never opened it. Bookmarks and highlights stay. The
+        revision goes up, so a device that saves a place from before gets a
+        conflict with a null locator. Your Komga or Kavita account follows
+        when your progress is written back to it.
+      responses:
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "200":
+          description: The revision now, with a null locator.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Progress"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/Internal"
+  /api/v1/publications/{publicationId}/finished:
+    parameters:
+      - $ref: "#/components/parameters/PublicationId"
+    put:
+      tags: [Progress]
+      operationId: markFinished
+      summary: Mark a publication as finished, or read
+      description: |
+        Your position stays where it is, with `locations.totalProgression`
+        set to 1. A publication you never opened gets a position at its end.
+        It then leaves Continue Reading. Your Komga or Kavita account follows
+        when your progress is written back to it.
+      responses:
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "200":
+          description: Your position now.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Progress"
+        "404":
+          $ref: "#/components/responses/NotFound"
         "500":
           $ref: "#/components/responses/Internal"
   /api/v1/publications/{publicationId}/annotations:
@@ -4989,7 +5071,7 @@ components:
           type: integer
           format: int64
           minimum: 0
-          description: Counts saves; 0 when nothing has been saved.
+          description: Counts saves and clearings; 0 when nothing has been saved.
         locator:
           oneOf:
             - $ref: "#/components/schemas/Locator"

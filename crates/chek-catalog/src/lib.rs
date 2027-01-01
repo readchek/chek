@@ -22,7 +22,7 @@ pub use annotations::{Annotation, AnnotationChanges, AnnotationKind, NewAnnotati
 pub use edits::{FileLocation, PublicationEdit};
 pub use extensions::{ExtensionInstall, ExtensionRepository};
 pub use identities::{Identity, LinkOutcome, UnlinkOutcome};
-pub use progress::{Progress, ProgressSave, ReadingCursor};
+pub use progress::{MarkScope, Progress, ProgressSave, ReadingCursor};
 pub use remote::{RemoteContent, RemoteItem};
 pub use sources::{RemoteChapter, RemoteSeries};
 pub use users::{
