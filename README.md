@@ -227,6 +227,35 @@ before opening it beyond your home network.
 | `RUST_LOG` | Log level |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | Sends logs and traces to an OpenTelemetry collector over OTLP/HTTP; the standard `OTEL_*` variables apply |
 
+## Develop
+
+Building needs Rust 1.97, which [rustup](https://rustup.rs) installs, and the
+two libraries under [From source](#from-source). Chek is checked with exactly
+that version, since newer Clippy finds more to complain about:
+
+```sh
+rustup toolchain install 1.97 -c rustfmt -c clippy
+rustup override set 1.97      # only in this folder
+
+cargo run --bin chek-server   # http://127.0.0.1:8080, with its data in ./data
+```
+
+The first build takes a few minutes, and one after a change a few seconds. To
+use the web app and admin panel over it, run `bun install && bun run dev:server`
+in the `web` folder of [readchek/app](https://github.com/readchek/app), then open
+the setup link from the server's log with port 18358 in place of 8080.
+
+Before you push, run what CI runs:
+
+```sh
+cargo fmt --all --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+```
+
+[AGENTS.md](AGENTS.md) has the repository's layout and rules, for people and
+coding agents alike.
+
 ## Releases
 
 A release is a tag on `main` named by its version, such as `0.3.0`, and CI

@@ -1,9 +1,17 @@
 //! {title}, a Chek source.
 //!
-//! Run it on this computer with `chek ext try`. Build a repository with
-//! `chek ext build`, and put it online with `chek ext deploy cloudflare`.
+//! Everything here reads a made-up site at example.com. Change the addresses
+//! and the names of the JSON fields to your site's, one function at a time, and
+//! run `chek ext try "some title"` after each. It prints every request and
+//! answer, and whatever you write with `eprintln!` or `dbg!`.
+//!
+//! Build a repository with `chek ext build`, and put it online with
+//! `chek ext deploy cloudflare`.
 
 use chek_extension::prelude::*;
+
+/// Your site's address.
+const SITE: &str = "https://example.com";
 
 struct Source;
 
@@ -14,7 +22,8 @@ impl Guest for Source {
             id: "com.example.{id}".into(),
             name: "{title}".into(),
             version: env!("CARGO_PKG_VERSION").into(),
-            // Every host the source fetches from, images included. Requests
+            // Every host the source fetches from, images included, or
+            // "*.example.com" for all of a domain's subdomains. Requests
             // anywhere else fail.
             sites: vec!["example.com".into()],
             languages: vec!["en".into()],
@@ -22,6 +31,9 @@ impl Guest for Source {
         }
     }
 
+    // Ids are the site's own. The server passes them back to `series`,
+    // `chapters` and `pages`.
+    //
     // Ask the site for only `content_ratings` where it can filter by rating,
     // and set each item's `content_rating` where it says.
     fn search(
@@ -29,36 +41,103 @@ impl Guest for Source {
         page: u32,
         _content_ratings: Vec<ContentRating>,
     ) -> Result<SeriesPage, Error> {
-        let _found: Value = Get::new(format!(
-            "https://example.com/api/search?q={}&page={page}",
+        // The server answers the same request again from its cache for 600
+        // seconds. An empty query is a reader browsing: answer with the site's
+        // newest or most popular series.
+        let found: Value = Get::new(format!(
+            "{SITE}/api/search?q={}&page={page}",
             encode(&query)
         ))
         .cache(600)
         .json()?;
         Ok(SeriesPage {
-            items: vec![],
-            has_more: false,
+            items: list(&found, "results")?
+                .iter()
+                .map(|series| SeriesItem {
+                    id: text(series, "id"),
+                    title: text(series, "title"),
+                    cover: series["cover"].as_str().map(image),
+                    content_rating: None,
+                })
+                .collect(),
+            has_more: found["hasMore"].as_bool().unwrap_or(false),
         })
     }
 
-    fn series(_id: String) -> Result<Series, Error> {
-        Err(Error::NotFound)
+    fn series(id: String) -> Result<Series, Error> {
+        let series: Value = Get::new(format!("{SITE}/api/series/{}", encode(&id)))
+            .cache(600)
+            .json()?;
+        Ok(Series {
+            id,
+            title: text(&series, "title"),
+            summary: series["summary"].as_str().map(Into::into),
+            cover: series["cover"].as_str().map(image),
+            // Roles are Readium's, such as "author", "artist" or "translator".
+            contributors: vec![Contributor {
+                name: text(&series, "author"),
+                role: "author".into(),
+            }],
+            reading_direction: None,
+            status: None,
+            year: None,
+            tags: vec![],
+            content_rating: None,
+        })
     }
 
-    fn chapters(_series_id: String) -> Result<Vec<Chapter>, Error> {
-        Ok(vec![])
+    // In reading order, the first chapter first.
+    fn chapters(series_id: String) -> Result<Vec<Chapter>, Error> {
+        let found: Value = Get::new(format!("{SITE}/api/series/{}/chapters", encode(&series_id)))
+            .cache(600)
+            .json()?;
+        Ok(list(&found, "chapters")?
+            .iter()
+            .map(|chapter| Chapter {
+                id: text(chapter, "id"),
+                title: text(chapter, "title"),
+                // As the site writes it, such as "12" or "12.5".
+                number: chapter["number"].as_str().map(Into::into),
+                // Only for a chapter whose pages the site replaced.
+                version: None,
+                // An RFC 3339 date, such as "2027-01-31".
+                published: chapter["published"].as_str().map(Into::into),
+                language: Some("en".into()),
+                release_group: None,
+                official: false,
+            })
+            .collect())
     }
 
-    fn pages(_chapter_id: String) -> Result<Vec<Image>, Error> {
-        Ok(vec![])
+    // Every page's image, in reading order. The server fetches them.
+    fn pages(chapter_id: String) -> Result<Vec<Image>, Error> {
+        let found: Value =
+            Get::new(format!("{SITE}/api/chapters/{}", encode(&chapter_id))).json()?;
+        Ok(list(&found, "pages")?
+            .iter()
+            .filter_map(|page| page.as_str().map(image))
+            .collect())
     }
 
+    // Only for a site whose images need changing after they're fetched.
     fn transform_image(
         _: Image,
         _: chek_extension::http::Response,
     ) -> Result<Option<ImageData>, Error> {
         Ok(None)
     }
+}
+
+/// The list in `value`'s field `field`.
+fn list<'a>(value: &'a Value, field: &str) -> Result<&'a Vec<Value>, Error> {
+    value[field]
+        .as_array()
+        .ok_or_else(|| Error::Parse(format!("the answer has no list named {field}")))
+}
+
+/// The text in `value`'s field `field`, or an empty string.
+fn text(value: &Value, field: &str) -> String {
+    value[field].as_str().unwrap_or_default().into()
 }
 
 export_source!(Source);
