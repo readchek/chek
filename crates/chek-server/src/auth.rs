@@ -203,10 +203,12 @@ fn unauthorized(message: &str) -> ApiError {
 /// Logs a one-time setup token when the server has no accounts, so only
 /// someone who can read the server's log can create the first admin. A
 /// token set in `CHEK_SETUP_TOKEN` is used instead and isn't logged, since
-/// whoever set it already knows it.
+/// whoever set it already knows it. `address` is where a browser on this
+/// computer finds the server.
 pub async fn prepare_setup(
     state: &AppState,
     configured: Option<String>,
+    address: &str,
 ) -> Result<(), CatalogError> {
     let catalog = state.catalog.clone();
     let users = tokio::task::spawn_blocking(move || catalog.user_count())
@@ -216,7 +218,7 @@ pub async fn prepare_setup(
         let token = match configured {
             Some(token) => {
                 warn!(
-                    "no accounts yet; open /admin on this server in a browser and enter CHEK_SETUP_TOKEN to create the first admin, or send it to POST /api/v1/setup"
+                    "no accounts yet; open {address}/admin in a browser and enter CHEK_SETUP_TOKEN to create the first admin, or send it to POST /api/v1/setup"
                 );
                 token
             }
@@ -224,7 +226,7 @@ pub async fn prepare_setup(
                 let token = random_token();
                 warn!(
                     setup_token = %token,
-                    "no accounts yet; open /admin on this server in a browser and enter this setup token to create the first admin, or send it to POST /api/v1/setup"
+                    "no accounts yet; open {address}/admin#setup={token} in a browser to create the first admin, with this server's own address if the browser is on another computer, or send the setup token to POST /api/v1/setup"
                 );
                 token
             }

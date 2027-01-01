@@ -196,6 +196,8 @@ number or a method a route doesn't take.
   publications outside a reader's grants answer as not found.
 - The first admin is created with a one-time setup token that the server logs
   when it has no accounts, so only someone with access to the log can claim it.
+  The log has it in a link to the admin panel too, after the `#`, which a
+  browser never sends, so it can't end up in a proxy's log.
   Deployments that can't read the log set their own in `CHEK_SETUP_TOKEN`,
   which must be at least 32 characters and isn't logged.
 - Sign-in returns a random 256-bit session token, sent as a bearer token. The

@@ -110,9 +110,11 @@ cargo run --bin chek-server
 
 ### First steps
 
-Open `http://<server>:8080/admin` in a browser. The admin panel asks for the
-setup token from the log, creates your admin account, and helps you add a
-library and the people who read it. Then read at `http://<server>:8080/`,
+On first start the server logs a link, which `docker logs chek` shows. Open it
+in a browser, with the server's own address in place of `localhost` if you're on
+another computer. The admin panel creates your admin account, and helps you add
+a library and the people who read it. You can also open
+`http://<server>:8080/admin` and enter the setup token from the log. Then read at `http://<server>:8080/`,
 which is the Chek web app. Both are bundled in the Docker image; from a
 source build, set `CHEK_WEB_DIR` to a build of the
 [web app](https://github.com/readchek/app/tree/main/web)'s

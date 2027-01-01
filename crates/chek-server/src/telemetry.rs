@@ -152,14 +152,18 @@ pub async fn trace_request(
         .instrument(span.clone())
         .await;
     let status = response.status().as_u16();
-    let latency_ms = start.elapsed().as_secs_f64() * 1000.0;
+    // A hundredth of a millisecond is as fine as anyone reads.
+    let latency_ms = (start.elapsed().as_secs_f64() * 100_000.0).round() / 100.0;
     span.record("http.response.status_code", status);
     let _entered = span.enter();
     // Log records carry only their own fields, not the span's, so repeat
-    // what identifies the request for anyone reading logs without traces.
+    // what identifies the request for anyone reading logs without traces. The
+    // console would print the span's fields as well, so these events have no
+    // parent there; the exporter still ties them to the trace.
     if status >= 500 {
         span.record("otel.status_code", "ERROR");
         warn!(
+            parent: None,
             http.request.method = %method,
             http.route = %route,
             url.path = %path,
@@ -169,11 +173,13 @@ pub async fn trace_request(
             latency_ms,
             "request failed"
         );
-    } else if route == "/health" {
-        // The image asks every 30 seconds.
+    } else if route == "/health" || (route == "unmatched" && status < 400) {
+        // The image asks for its health every 30 seconds, and opening the
+        // web app asks for dozens of its files.
         debug!(status, latency_ms, "request finished");
     } else {
         info!(
+            parent: None,
             http.request.method = %method,
             http.route = %route,
             url.path = %path,

@@ -455,15 +455,29 @@ async fn read_capped(mut response: Response, limit: usize) -> Result<Vec<u8>, Ko
     Ok(body)
 }
 
-/// reqwest's message repeats the URL, which the admin already knows; the
-/// cause is what helps.
+/// Says why a request failed with the last cause alone: the ones before it
+/// name the layers of the HTTP client, which help nobody fix an address.
 fn unreachable(e: reqwest::Error) -> KomgaError {
+    if e.is_timeout() {
+        return KomgaError::Unreachable("it didn't answer in time".to_owned());
+    }
+    let here = e.is_connect()
+        && e.url()
+            .and_then(Url::host_str)
+            .is_some_and(|host| matches!(host, "localhost" | "127.0.0.1" | "[::1]"));
     let e = e.without_url();
-    let mut message = e.to_string();
-    let mut source = std::error::Error::source(&e);
-    while let Some(cause) = source {
-        message = format!("{message}: {cause}");
-        source = cause.source();
+    let mut cause: &dyn std::error::Error = &e;
+    while let Some(next) = cause.source() {
+        cause = next;
+    }
+    let mut message = cause.to_string();
+    if let Some(end) = message.find(" (os error") {
+        message.truncate(end);
+    }
+    if here {
+        message.push_str(
+            "; if Chek runs in Docker, localhost is its own container, so use Komga's own address",
+        );
     }
     KomgaError::Unreachable(message)
 }

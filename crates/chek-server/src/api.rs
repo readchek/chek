@@ -107,10 +107,23 @@ pub fn scan_every(state: AppState, kind: LibraryKind, interval: std::time::Durat
     });
 }
 
+/// What a browser finds on a server run from source without the web app.
+async fn no_web_app() -> (StatusCode, &'static str) {
+    (
+        StatusCode::NOT_FOUND,
+        "This Chek server is running, but without the web app and admin panel.\n\n\
+         The Docker image has them. From source, run `bun run build:server` in the web\n\
+         folder of https://github.com/readchek/app, then start the server with\n\
+         CHEK_WEB_DIR set to the dist-server folder it makes.\n",
+    )
+}
+
 pub fn router(state: AppState) -> Router {
     let app = match &state.web_dir {
         Some(dir) => crate::app::router(dir, state.public_url.as_ref()),
-        None => Router::new(),
+        None => Router::new()
+            .route("/", get(no_web_app))
+            .route("/admin", get(no_web_app)),
     };
     let api = Router::new()
         .route("/health", get(health))

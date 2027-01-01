@@ -102,7 +102,7 @@ pub async fn upload(
         // extension says, as scans accept it.
         if !matches!(check, Ok(Some(found)) if format.accepts(found)) {
             return Err(ApiError::bad_request(format!(
-                "the body is not a {} file",
+                "this isn't a {} file, or it's damaged",
                 format.as_str().to_uppercase()
             )));
         }
