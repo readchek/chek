@@ -5,7 +5,7 @@
 FROM rust:1.97-slim-trixie AS chef
 RUN apt-get update \
     && apt-get install -y --no-install-recommends libvips-dev libpoppler-glib-dev \
-        libarchive-dev pkg-config \
+        libarchive-dev liblzma-dev pkg-config \
     && rm -rf /var/lib/apt/lists/*
 RUN cargo install cargo-chef --locked --version 0.1.79
 # The release profile keeps line tables for local debugging, but the image
@@ -68,11 +68,11 @@ RUN bun -e 'import { Glob } from "bun"; \
 # Chek without downloading Chromium again.
 FROM debian:trixie-slim AS runtime
 # libvips makes cover thumbnails, and poppler and cairo draw PDF covers.
-# libarchive reads RAR and 7-Zip comics. CA certificates let Chek reach
+# libarchive and liblzma read RAR and 7-Zip comics. CA certificates let Chek reach
 # Komga servers and extension repositories over HTTPS.
 RUN apt-get update \
     && apt-get install -y --no-install-recommends libvips42t64 libpoppler-glib8t64 libcairo2 \
-        libarchive13t64 ca-certificates \
+        libarchive13t64 liblzma5 ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 RUN useradd --system --uid 10001 --home-dir /data chek \
     && mkdir -p /data && chown chek /data
