@@ -82,6 +82,11 @@ async fn readers_see_only_their_libraries() {
     for path in [
         format!("/api/v1/libraries/{theirs}"),
         format!("/api/v1/libraries/{theirs}/publications"),
+        // Even when the cursor is wrong too.
+        format!("/api/v1/libraries/{theirs}/publications?cursor=x"),
+        format!("/api/v1/libraries/{theirs}/series?cursor=x"),
+        format!("/opds/v2/libraries/{theirs}?cursor=x"),
+        format!("/opds/v2/libraries/{theirs}/publications?cursor=x"),
         format!("/api/v1/publications/{publication}"),
         format!("/api/v1/publications/{publication}/pages/0"),
         format!("/api/v1/publications/{publication}/progress"),
