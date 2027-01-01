@@ -2,7 +2,6 @@
 //! answers the few requests Chek makes, so the whole path from adding the
 //! library to writing progress back runs without a Kavita install.
 
-use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use axum::extract::{Query, State};
@@ -18,17 +17,12 @@ use super::{BLUE_PNG, RED_PNG, Server, assert_error, body, locator};
 const API_KEY: &str = "kavita-key";
 const TOKEN: &str = "kavita-session";
 
-/// What the stand-in Kavita was told.
-#[derive(Default)]
-struct Received {
-    progress: Vec<Value>,
-}
-
-type Stub = Arc<Mutex<Received>>;
+/// The progress the stand-in Kavita was sent.
+type Received = Arc<Mutex<Vec<Value>>>;
 
 /// Starts the stand-in Kavita and returns its address and what it receives.
-async fn kavita() -> (String, Stub) {
-    let received = Stub::default();
+async fn kavita() -> (String, Received) {
+    let received = Received::default();
     let app = Router::new()
         .route("/api/Plugin/authenticate", post(authenticate))
         .route("/api/Library/libraries", get(libraries))
@@ -46,12 +40,7 @@ async fn kavita() -> (String, Stub) {
         .expect("a free port");
     let address = listener.local_addr().expect("the bound address");
     tokio::spawn(async move {
-        axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
-        .expect("the stand-in runs");
+        axum::serve(listener, app).await.expect("the stand-in runs");
     });
     (format!("http://{address}"), received)
 }
@@ -149,8 +138,8 @@ async fn chapter_info(Query(query): Query<Value>) -> Json<Value> {
     Json(json!({ "volumeId": 100, "seriesId": 10, "libraryId": 1, "pages": 2 }))
 }
 
-async fn progress(State(received): State<Stub>, Json(body): Json<Value>) -> StatusCode {
-    received.lock().unwrap().progress.push(body);
+async fn progress(State(received): State<Received>, Json(body): Json<Value>) -> StatusCode {
+    received.lock().unwrap().push(body);
     StatusCode::OK
 }
 
@@ -217,15 +206,9 @@ async fn kavita_libraries_sync_serve_and_write_back() {
     assert_eq!(volume["hasCover"], true);
     let volume = volume["id"].as_i64().unwrap();
 
-    let detail = body(
-        server
-            .get(&format!("/api/v1/publications/{volume}"))
-            .bearer_auth(&admin)
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
+    let detail = server
+        .read(&admin, &format!("/api/v1/publications/{volume}"))
+        .await;
     assert_eq!(detail["publisher"], "Shueisha");
     assert_eq!(detail["description"], "Taichi and Futaba.");
     assert_eq!(detail["language"], "en");
@@ -257,9 +240,9 @@ async fn kavita_libraries_sync_serve_and_write_back() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     server
-        .wait_until(|| async { !received.lock().unwrap().progress.is_empty() })
+        .wait_until(|| async { !received.lock().unwrap().is_empty() })
         .await;
-    let written = received.lock().unwrap().progress.clone();
+    let written = received.lock().unwrap().clone();
     assert_eq!(
         written,
         [json!({
@@ -276,9 +259,9 @@ async fn kavita_libraries_sync_serve_and_write_back() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     server
-        .wait_until(|| async { received.lock().unwrap().progress.len() == 2 })
+        .wait_until(|| async { received.lock().unwrap().len() == 2 })
         .await;
-    assert_eq!(received.lock().unwrap().progress[1]["pageNum"], 0);
+    assert_eq!(received.lock().unwrap()[1]["pageNum"], 0);
 
     // A new key replaces the old one once Kavita accepts it, and what wasn't
     // sent stays as it was.

@@ -505,6 +505,20 @@ struct Page<T> {
     next_cursor: Option<String>,
 }
 
+/// The number of items a client asked for in one page, within bounds.
+fn page_limit(limit: Option<u32>) -> u32 {
+    limit.unwrap_or(DEFAULT_PAGE_SIZE).clamp(1, MAX_PAGE_SIZE)
+}
+
+/// The cursor for the page after `items`, made from the last one. A page
+/// that isn't full is the last, and has none.
+fn cursor_after<T>(items: &[T], limit: u32, cursor: impl Fn(&T) -> String) -> Option<String> {
+    items
+        .last()
+        .filter(|_| items.len() == limit as usize)
+        .map(cursor)
+}
+
 async fn health() -> Json<serde_json::Value> {
     Json(serde_json::json!({ "status": "ok" }))
 }
@@ -567,7 +581,7 @@ async fn add_library(
     body: Result<Json<NewLibrary>, JsonRejection>,
 ) -> Result<(StatusCode, Json<LibraryDto>), ApiError> {
     current.require_admin()?;
-    let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
+    let Json(body) = body?;
     let name = body.name.trim().to_owned();
     if name.is_empty() {
         return Err(ApiError::bad_request("name must not be empty"));
@@ -764,10 +778,7 @@ async fn scan_failures(
     Query(query): Query<PageQuery>,
 ) -> Result<Json<Page<ScanFailureDto>>, ApiError> {
     current.require_admin()?;
-    let limit = query
-        .limit
-        .unwrap_or(DEFAULT_PAGE_SIZE)
-        .clamp(1, MAX_PAGE_SIZE);
+    let limit = page_limit(query.limit);
     let found = blocking(&state, move |c| {
         if c.library(id)?.is_none() {
             return Ok(None);
@@ -777,9 +788,7 @@ async fn scan_failures(
     .await?
     .ok_or_else(|| ApiError::library_not_found(id))?;
     // The cursor is the last path, which the list is ordered by.
-    let next_cursor = (found.len() == limit as usize)
-        .then(|| found.last().map(|f| f.path.clone()))
-        .flatten();
+    let next_cursor = cursor_after(&found, limit, |f| f.path.clone());
     Ok(Json(Page {
         items: found
             .into_iter()
@@ -830,14 +839,9 @@ async fn recently_added(
     Query(query): Query<RecentQuery>,
 ) -> Result<Json<Page<PublicationDto>>, ApiError> {
     let after = parse_cursor(query.cursor.as_deref())?;
-    let limit = query
-        .limit
-        .unwrap_or(DEFAULT_PAGE_SIZE)
-        .clamp(1, MAX_PAGE_SIZE);
+    let limit = page_limit(query.limit);
     let items = recent_publications(&state, &current, query.library_id, after, limit).await?;
-    let next_cursor = (items.len() == limit as usize)
-        .then(|| items.last().map(|p| p.id.to_string()))
-        .flatten();
+    let next_cursor = cursor_after(&items, limit, |p| p.id.to_string());
     Ok(Json(Page {
         items: items.into_iter().map(Into::into).collect(),
         next_cursor,
@@ -852,22 +856,34 @@ pub(crate) async fn recent_publications(
     after: Option<i64>,
     limit: u32,
 ) -> Result<Vec<PublicationSummary>, ApiError> {
-    if let Some(id) = library_id
-        && !current.user.can_read(id)
-    {
+    let user = current.user.clone();
+    let read = move |c: &Catalog| c.recently_added(&user, library_id, after, limit);
+    match library_id {
+        Some(id) => in_library(state, current, id, move |c, _| read(c)).await,
+        None => blocking(state, read).await,
+    }
+}
+
+/// Reads from the catalog with the library `id`, or answers as not found
+/// unless it exists and the user may read it.
+pub(crate) async fn in_library<T, F>(
+    state: &AppState,
+    current: &CurrentUser,
+    id: i64,
+    read: F,
+) -> Result<T, ApiError>
+where
+    F: FnOnce(&Catalog, Library) -> Result<T, CatalogError> + Send + 'static,
+    T: Send + 'static,
+{
+    if !current.user.can_read(id) {
         return Err(ApiError::library_not_found(id));
     }
-    let user = current.user.clone();
-    let found = blocking(state, move |c| {
-        if let Some(id) = library_id
-            && c.library(id)?.is_none()
-        {
-            return Ok(None);
-        }
-        Ok(Some(c.recently_added(&user, library_id, after, limit)?))
+    blocking(state, move |c| {
+        c.library(id)?.map(|library| read(c, library)).transpose()
     })
-    .await?;
-    found.ok_or_else(|| ApiError::library_not_found(library_id.unwrap_or_default()))
+    .await?
+    .ok_or_else(|| ApiError::library_not_found(id))
 }
 
 #[derive(Serialize)]
@@ -885,10 +901,7 @@ async fn continue_reading(
     Query(query): Query<PageQuery>,
 ) -> Result<Json<Page<ReadingDto>>, ApiError> {
     let after = parse_reading_cursor(query.cursor.as_deref())?;
-    let limit = query
-        .limit
-        .unwrap_or(DEFAULT_PAGE_SIZE)
-        .clamp(1, MAX_PAGE_SIZE);
+    let limit = page_limit(query.limit);
     if current.demo {
         // Demo places aren't kept; see `progress::save_progress`.
         return Ok(Json(Page {
@@ -901,13 +914,7 @@ async fn continue_reading(
         c.continue_reading(&user, after.as_ref(), limit)
     })
     .await?;
-    let next_cursor = (items.len() == limit as usize)
-        .then(|| {
-            items
-                .last()
-                .map(|item| ReadingCursor::after(item).to_string())
-        })
-        .flatten();
+    let next_cursor = cursor_after(&items, limit, |item| ReadingCursor::after(item).to_string());
     let items = items
         .into_iter()
         .map(|(publication, progress)| {
@@ -926,36 +933,13 @@ async fn list_publications(
     Path(id): Path<i64>,
     Query(query): Query<PageQuery>,
 ) -> Result<Json<Page<PublicationDto>>, ApiError> {
-    if !current.user.can_read(id) {
-        return Err(ApiError::library_not_found(id));
-    }
-    let after = match query.cursor.as_deref() {
-        None => None,
-        Some(c) => Some(
-            c.parse::<i64>()
-                .map_err(|_| ApiError::bad_request("cursor is not valid"))?,
-        ),
-    };
-    let limit = query
-        .limit
-        .unwrap_or(DEFAULT_PAGE_SIZE)
-        .clamp(1, MAX_PAGE_SIZE);
-    let (library, items) = blocking(&state, move |c| {
-        let library = c.library(id)?;
-        let items = match library {
-            Some(_) => c.publications(id, after, limit)?,
-            None => Vec::new(),
-        };
-        Ok((library, items))
+    let after = parse_cursor(query.cursor.as_deref())?;
+    let limit = page_limit(query.limit);
+    let items = in_library(&state, &current, id, move |c, _| {
+        c.publications(id, after, limit)
     })
     .await?;
-    if library.is_none() {
-        return Err(ApiError::library_not_found(id));
-    }
-
-    let next_cursor = (items.len() == limit as usize)
-        .then(|| items.last().map(|p| p.id.to_string()))
-        .flatten();
+    let next_cursor = cursor_after(&items, limit, |p| p.id.to_string());
     Ok(Json(Page {
         items: items.into_iter().map(Into::into).collect(),
         next_cursor,
@@ -1032,10 +1016,7 @@ async fn search(
     Query(query): Query<SearchQuery>,
 ) -> Result<Json<Page<PublicationDto>>, ApiError> {
     let offset = parse_cursor(query.cursor.as_deref())?;
-    let limit = query
-        .limit
-        .unwrap_or(DEFAULT_PAGE_SIZE)
-        .clamp(1, MAX_PAGE_SIZE);
+    let limit = page_limit(query.limit);
     let items = search_publications(
         &state,
         &current,
@@ -1045,8 +1026,9 @@ async fn search(
         limit,
     )
     .await?;
-    let next_cursor = (items.len() == limit as usize)
-        .then(|| (offset.unwrap_or(0) + i64::from(limit)).to_string());
+    let next_cursor = cursor_after(&items, limit, |_| {
+        (offset.unwrap_or(0) + i64::from(limit)).to_string()
+    });
     Ok(Json(Page {
         items: items.into_iter().map(Into::into).collect(),
         next_cursor,
@@ -1074,24 +1056,11 @@ pub(crate) async fn search_publications(
     }
     let offset = u32::try_from(offset.unwrap_or(0))
         .map_err(|_| ApiError::bad_request("cursor is not valid"))?;
-    if let Some(id) = library_id
-        && !current.user.can_read(id)
-    {
-        return Err(ApiError::library_not_found(id));
-    }
     let user = current.user.clone();
-    let (library_found, items) = blocking(state, move |c| {
-        if let Some(id) = library_id
-            && c.library(id)?.is_none()
-        {
-            return Ok((false, Vec::new()));
-        }
-        Ok((true, c.search(&user, library_id, &query, offset, limit)?))
-    })
-    .await?;
-    match (library_found, library_id) {
-        (false, Some(id)) => Err(ApiError::library_not_found(id)),
-        _ => Ok(items),
+    let read = move |c: &Catalog| c.search(&user, library_id, &query, offset, limit);
+    match library_id {
+        Some(id) => in_library(state, current, id, move |c, _| read(c)).await,
+        None => blocking(state, read).await,
     }
 }
 
@@ -1101,29 +1070,13 @@ async fn list_series(
     Path(id): Path<i64>,
     Query(query): Query<PageQuery>,
 ) -> Result<Json<Page<SeriesDto>>, ApiError> {
-    if !current.user.can_read(id) {
-        return Err(ApiError::library_not_found(id));
-    }
     let after = parse_cursor(query.cursor.as_deref())?;
-    let limit = query
-        .limit
-        .unwrap_or(DEFAULT_PAGE_SIZE)
-        .clamp(1, MAX_PAGE_SIZE);
-    let (library, items) = blocking(&state, move |c| {
-        let library = c.library(id)?;
-        let items = match library {
-            Some(_) => c.series_list(id, after, limit)?,
-            None => Vec::new(),
-        };
-        Ok((library, items))
+    let limit = page_limit(query.limit);
+    let items = in_library(&state, &current, id, move |c, _| {
+        c.series_list(id, after, limit)
     })
     .await?;
-    if library.is_none() {
-        return Err(ApiError::library_not_found(id));
-    }
-    let next_cursor = (items.len() == limit as usize)
-        .then(|| items.last().map(|s| s.id.to_string()))
-        .flatten();
+    let next_cursor = cursor_after(&items, limit, |s| s.id.to_string());
     Ok(Json(Page {
         items: items.into_iter().map(Into::into).collect(),
         next_cursor,
@@ -1168,10 +1121,7 @@ async fn list_series_publications(
     readable_series(&state, &current, id).await?;
     let reversed = query.order == ListOrder::Desc;
     let after = parse_cursor(query.cursor.as_deref())?;
-    let limit = query
-        .limit
-        .unwrap_or(DEFAULT_PAGE_SIZE)
-        .clamp(1, MAX_PAGE_SIZE);
+    let limit = page_limit(query.limit);
     // Demo places aren't kept; see `progress::save_progress`.
     let reader = (!current.demo).then_some(current.user.id);
     let (items, mut places) = blocking(&state, move |c| {
@@ -1184,9 +1134,7 @@ async fn list_series_publications(
         Ok((items, places))
     })
     .await?;
-    let next_cursor = (items.len() == limit as usize)
-        .then(|| items.last().map(|p| p.id.to_string()))
-        .flatten();
+    let next_cursor = cursor_after(&items, limit, |p| p.id.to_string());
     let items = items
         .into_iter()
         .map(|publication| {
@@ -1330,11 +1278,8 @@ pub(crate) async fn get_cover(
     let cover = blocking(&state, move |c| c.publication_cover(id))
         .await?
         .ok_or_else(|| ApiError::publication_not_found(id))?;
-    let Some(cover) = cover else {
-        return Err(ApiError::not_found(format!(
-            "publication {id} has no cover"
-        )));
-    };
+    let no_cover = || ApiError::not_found(format!("publication {id} has no cover"));
+    let cover = cover.ok_or_else(no_cover)?;
     let etag = format!("\"{cover}\"");
     if matches_etag(&headers, &etag) {
         return Ok(not_modified(&etag));
@@ -1345,9 +1290,7 @@ pub(crate) async fn get_cover(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             // The covers folder was cleared; the next scan of a changed file
             // remakes it, so report it as missing for now.
-            return Err(ApiError::not_found(format!(
-                "publication {id} has no cover"
-            )));
+            return Err(no_cover());
         }
         Err(e) => return Err(ApiError::internal(e)),
     };
@@ -1655,6 +1598,15 @@ impl ApiError {
             code: "internal",
             message: "the server could not complete the request; see its log".to_owned(),
         }
+    }
+}
+
+/// A body that isn't the JSON a route takes. Handlers take the rejection
+/// rather than let Axum answer with it, so permission is checked first and
+/// the answer has the API's shape.
+impl From<JsonRejection> for ApiError {
+    fn from(rejection: JsonRejection) -> Self {
+        Self::bad_request(rejection.body_text())
     }
 }
 

@@ -80,15 +80,9 @@ async fn a_scan_lists_each_file_it_could_not_read_and_reads_the_rest() {
     let library = server.folder_library(&admin, "Mixed", &folder).await;
 
     // The scan succeeds, reads the good file and counts the rest.
-    let state = body(
-        server
-            .get(&format!("/api/v1/libraries/{library}"))
-            .bearer_auth(&admin)
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
+    let state = server
+        .read(&admin, &format!("/api/v1/libraries/{library}"))
+        .await;
     assert_eq!(state["scan"]["status"], "idle", "{state}");
     assert_eq!(state["scan"]["error"], Value::Null);
     assert_eq!(state["scan"]["failures"], 5, "{state}");

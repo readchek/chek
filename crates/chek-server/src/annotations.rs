@@ -115,7 +115,7 @@ pub async fn add_annotation(
     body: Result<Json<NewAnnotationRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<AnnotationDto>), ApiError> {
     current.refuse_demo()?;
-    let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
+    let Json(body) = body?;
     let kind = match body.kind {
         KindDto::Bookmark => AnnotationKind::Bookmark,
         KindDto::Highlight => AnnotationKind::Highlight,
@@ -165,7 +165,7 @@ pub async fn update_annotation(
     body: Result<Json<AnnotationUpdateRequest>, JsonRejection>,
 ) -> Result<Json<AnnotationDto>, ApiError> {
     current.refuse_demo()?;
-    let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
+    let Json(body) = body?;
     let changes = AnnotationChanges {
         color: body.color.map(checked_color).transpose()?,
         note: body.note.map(checked_note).transpose()?,

@@ -233,18 +233,11 @@ async fn library(
     Path(id): Path<i64>,
     Query(query): Query<FeedQuery>,
 ) -> Result<Response, ApiError> {
-    if !current.user.can_read(id) {
-        return Err(ApiError::library_not_found(id));
-    }
     let after = api::parse_cursor(query.cursor.as_deref())?;
-    let found = blocking(&state, move |c| {
-        let Some(library) = c.library(id)? else {
-            return Ok(None);
-        };
-        Ok(Some((library, c.series_list(id, after, PAGE_SIZE)?)))
+    let (library, series) = api::in_library(&state, &current, id, move |c, library| {
+        Ok((library, c.series_list(id, after, PAGE_SIZE)?))
     })
     .await?;
-    let (library, series) = found.ok_or_else(|| ApiError::library_not_found(id))?;
 
     let base = format!("/opds/v2/libraries/{id}");
     let next = (series.len() == PAGE_SIZE as usize)
@@ -289,19 +282,12 @@ async fn library_publications(
     Path(id): Path<i64>,
     Query(query): Query<FeedQuery>,
 ) -> Result<Response, ApiError> {
-    if !current.user.can_read(id) {
-        return Err(ApiError::library_not_found(id));
-    }
     let after = api::parse_cursor(query.cursor.as_deref())?;
-    let found = blocking(&state, move |c| {
-        let Some(library) = c.library(id)? else {
-            return Ok(None);
-        };
+    let (library, entries) = api::in_library(&state, &current, id, move |c, library| {
         let entries = with_details(c, c.publications(id, after, PAGE_SIZE)?)?;
-        Ok(Some((library, entries)))
+        Ok((library, entries))
     })
     .await?;
-    let (library, entries) = found.ok_or_else(|| ApiError::library_not_found(id))?;
     Ok(publications_feed(
         &library.name,
         &format!("/opds/v2/libraries/{id}/publications"),

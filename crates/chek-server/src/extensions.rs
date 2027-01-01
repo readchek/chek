@@ -148,7 +148,7 @@ pub async fn add_repository(
     body: Result<Json<NewRepository>, JsonRejection>,
 ) -> Result<(StatusCode, Json<RepositoryDto>), ApiError> {
     current.refuse_demo()?;
-    let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
+    let Json(body) = body?;
     let url = repository::repository_url(&body.url).map_err(repository_error)?;
     let owner_id = (current.user.role != Role::Admin).then_some(current.user.id);
     let allow_any = blocking(&state, |c| c.allow_any_repository()).await?;
@@ -227,7 +227,7 @@ pub async fn update_repository(
     body: Result<Json<RepositoryChanges>, JsonRejection>,
 ) -> Result<Json<RepositoryDto>, ApiError> {
     current.refuse_demo()?;
-    let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
+    let Json(body) = body?;
     let repository = visible_repository(&state, &current, id).await?;
     if repository.owner_id.is_none() {
         current.require_admin()?;
@@ -440,7 +440,7 @@ pub async fn update_settings(
     body: Result<Json<SettingsChanges>, JsonRejection>,
 ) -> Result<Json<SettingsDto>, ApiError> {
     current.require_admin()?;
-    let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
+    let Json(body) = body?;
     blocking(&state, move |c| {
         if let Some(allow) = body.allow_any_repository {
             c.set_allow_any_repository(allow)?;

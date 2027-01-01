@@ -51,15 +51,9 @@ async fn pages_come_from_the_scanned_file_until_it_changes() {
     assert_error(response, StatusCode::CONFLICT, "content_changed").await;
     server
         .wait_until(|| async {
-            let pages = body(
-                server
-                    .get(&format!("/api/v1/publications/{id}/pages"))
-                    .bearer_auth(&admin)
-                    .send()
-                    .await
-                    .unwrap(),
-            )
-            .await;
+            let pages = server
+                .read(&admin, &format!("/api/v1/publications/{id}/pages"))
+                .await;
             pages["items"].as_array().is_some_and(|p| p.len() == 3)
         })
         .await;
