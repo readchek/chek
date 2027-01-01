@@ -9,12 +9,12 @@ import {
 	ListToolsRequestSchema,
 	McpError,
 } from "@modelcontextprotocol/sdk/types.js";
-import { ChekClient } from "./client.ts";
+import { ChekClient, readConfig } from "./client.ts";
 import { install } from "./install.ts";
 import { ToolFailure } from "./errors.ts";
 import { login, logout } from "./login.ts";
 import { getPrompt, listPrompts } from "./prompts.ts";
-import { loadSession, sessionPath } from "./session.ts";
+import { sessionPath } from "./session.ts";
 import { apiVersion } from "./spec.ts";
 import { callTool, listTools } from "./tools.ts";
 
@@ -29,7 +29,7 @@ Commands:
   (none)                      Run the MCP server on stdio
   login [url]                 Sign in. --password skips sign-in providers, --provider <id> picks one
   logout                      Sign out and forget the saved session
-  whoami                      Show the saved session's server and user
+  whoami                      Show which server and account it uses, and whether the session still works
   install [client...]         Add the server to claude, claude-desktop and codex (all found by default)
   tools                       List the MCP tools
   call <tool> [json|-]        Call a tool with JSON arguments, or read them from stdin
@@ -87,6 +87,26 @@ function flag(args: string[], name: string): string | undefined {
 	return value;
 }
 
+/** Asks the server, since a saved session may have ended and the environment may name another account. */
+async function whoami(): Promise<number> {
+	const fromEnvironment = Boolean(process.env.CHEK_TOKEN || (process.env.CHEK_NAME && process.env.CHEK_PASSWORD));
+	try {
+		const { baseUrl } = await readConfig();
+		const answer = await new ChekClient().fetch("/api/v1/me");
+		const user = JSON.parse(new TextDecoder().decode(answer.bytes)) as { name: string; role: string };
+		console.log(`${user.name} (${user.role}) on ${baseUrl} (${fromEnvironment ? "CHEK_ variables" : sessionPath()})`);
+		return 0;
+	} catch (error) {
+		if (!(error instanceof ToolFailure)) throw error;
+		console.log(
+			error.detail.code === "not_signed_in"
+				? "Not signed in. Run `npx -y @readchek/mcp login`."
+				: [error.detail.message, error.detail.hint].filter(Boolean).join(" "),
+		);
+		return 1;
+	}
+}
+
 async function main(argv: string[]): Promise<number> {
 	const [command, ...rest] = argv;
 	switch (command) {
@@ -104,11 +124,8 @@ async function main(argv: string[]): Promise<number> {
 		case "logout":
 			await logout();
 			return 0;
-		case "whoami": {
-			const saved = await loadSession();
-			console.log(saved ? `${saved.userName} on ${saved.url} (${sessionPath()})` : "Not signed in.");
-			return saved ? 0 : 1;
-		}
+		case "whoami":
+			return whoami();
 		case "install":
 			return install(rest);
 		case "tools":

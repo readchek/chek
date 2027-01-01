@@ -71,7 +71,7 @@ pub async fn edit_publication(
     body: Result<Json<EditRequest>, JsonRejection>,
 ) -> Result<Response, ApiError> {
     current.require_admin()?;
-    let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
+    let Json(body) = body?;
     let edit = checked(body)?;
     if !blocking(&state, move |c| c.edit_publication(id, &edit)).await? {
         return Err(ApiError::publication_not_found(id));
@@ -99,11 +99,7 @@ pub async fn clear_edits(
             .await?
             .ok_or_else(|| ApiError::publication_not_found(id))?;
         start_scan(&state, library_id);
-        return Ok((
-            StatusCode::ACCEPTED,
-            Json(serde_json::json!({ "status": "queued" })),
-        )
-            .into_response());
+        return Ok(queued());
     };
     let reread = tokio::spawn(chek_library::add_file(
         state.catalog.clone(),
@@ -112,15 +108,20 @@ pub async fn clear_edits(
         state.scan.clone(),
     ));
     match tokio::time::timeout(REREAD_WAIT, reread).await {
-        Err(_) => Ok((
-            StatusCode::ACCEPTED,
-            Json(serde_json::json!({ "status": "queued" })),
-        )
-            .into_response()),
+        Err(_) => Ok(queued()),
         // A file that can't be read now keeps the metadata it had, without
         // edits; the next scan reports it like any other unreadable file.
         Ok(_) => Ok(Json(publication_detail(&state, id).await?).into_response()),
     }
+}
+
+/// The answer when the file's own metadata comes back later.
+fn queued() -> Response {
+    (
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({ "status": "queued" })),
+    )
+        .into_response()
 }
 
 /// The one thing a series has to edit.
@@ -138,7 +139,7 @@ pub async fn edit_series(
     body: Result<Json<SeriesEditRequest>, JsonRejection>,
 ) -> Result<Json<SeriesDto>, ApiError> {
     current.require_admin()?;
-    let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
+    let Json(body) = body?;
     let title = text("title", body.title, MAX_FIELD_CHARS)?
         .ok_or_else(|| ApiError::bad_request("title can't be empty"))?;
     let sort_title = chek_formats::natural_key(&title);

@@ -982,8 +982,22 @@ paths:
     patch:
       tags: [Libraries]
       operationId: updateLibrary
-      summary: Rename a library
-      description: Admin only.
+      summary: Rename or move a library
+      description: |
+        Changes what is sent and leaves the rest. Admin only.
+
+        Use `path` when a folder library's files moved, and `komga` or
+        `kavita` when its address, account or key changed. The library then
+        scans again. A file at the same place inside the new folder, or an
+        item with the same id in the source, stays the same publication with
+        everyone's progress, bookmarks and edits. Anything not found there is
+        marked unavailable, and comes back if the library is pointed back.
+
+        A source's credentials must be sent every time. Its `libraryIds` and
+        `writeProgress` stay as they are when left out. The settings are
+        checked before they're saved.
+
+        Servers up to 0.7.0 take only `name`.
       requestBody:
         required: true
         content:
@@ -991,11 +1005,18 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [name]
+              minProperties: 1
               properties:
                 name:
                   type: string
                   minLength: 1
+                path:
+                  type: string
+                  description: Absolute path of a folder on the server. Only for a folder library.
+                komga:
+                  $ref: "#/components/schemas/NewKomgaSource"
+                kavita:
+                  $ref: "#/components/schemas/NewKavitaSource"
       responses:
         "401":
           $ref: "#/components/responses/Unauthorized"
@@ -1008,9 +1029,23 @@ paths:
               schema:
                 $ref: "#/components/schemas/Library"
         "400":
-          $ref: "#/components/responses/BadRequest"
+          description: |
+            The request was malformed, or Komga or Kavita couldn't be reached
+            with the settings given (`source_check_failed`, with the reason).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "404":
           $ref: "#/components/responses/NotFound"
+        "409":
+          description: |
+            The library is being scanned (`scan_in_progress`), so its folder or
+            source can't change yet.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "500":
           $ref: "#/components/responses/Internal"
     delete:
@@ -1624,6 +1659,40 @@ paths:
           $ref: "#/components/responses/NotFound"
         "500":
           $ref: "#/components/responses/Internal"
+  /api/v1/series/{seriesId}/progress:
+    parameters:
+      - $ref: "#/components/parameters/SeriesId"
+    delete:
+      tags: [Progress]
+      operationId: clearSeriesProgress
+      summary: Mark a whole series as unread
+      description: Does what `clearProgress` does for every publication in the series.
+      responses:
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "204":
+          description: Nothing in the series has a position any more.
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/Internal"
+  /api/v1/series/{seriesId}/finished:
+    parameters:
+      - $ref: "#/components/parameters/SeriesId"
+    put:
+      tags: [Progress]
+      operationId: markSeriesFinished
+      summary: Mark a whole series as finished, or read
+      description: Does what `markFinished` does for every publication in the series.
+      responses:
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "204":
+          description: Everything in the series is finished.
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/Internal"
   /api/v1/series/{seriesId}/publications:
     parameters:
       - $ref: "#/components/parameters/SeriesId"
@@ -1972,7 +2041,7 @@ paths:
       tags: [Progress]
       operationId: getProgress
       summary: Get your reading position
-      description: Revision 0 with a null locator means nothing has been saved yet. A demo account always gets that, since its positions aren't kept.
+      description: A null locator means there's no position; its revision is 0 when nothing was ever saved. A demo account always gets that, since its positions aren't kept.
       responses:
         "401":
           $ref: "#/components/responses/Unauthorized"
@@ -1996,6 +2065,10 @@ paths:
         position; the client asks the reader which one to keep and saves
         again with the revision from the conflict. The server never resolves a
         conflict by keeping the position furthest along, or by a clock.
+
+        A position with `locations.totalProgression` of 1 is at the end, so
+        the publication is finished and leaves Continue Reading. To mark one
+        as finished without a position, use `markFinished`.
 
         Sending a save again is safe, for example when its answer was lost:
         a save of the position already stored is answered with it, whatever
@@ -2040,6 +2113,54 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ProgressConflict"
+        "500":
+          $ref: "#/components/responses/Internal"
+    delete:
+      tags: [Progress]
+      operationId: clearProgress
+      summary: Mark a publication as unread
+      description: |
+        Clears your position, whichever device saved it, so the publication
+        is as if you never opened it. Bookmarks and highlights stay. The
+        revision goes up, so a device that saves a place from before gets a
+        conflict with a null locator. Your Komga or Kavita account follows
+        when your progress is written back to it.
+      responses:
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "200":
+          description: The revision now, with a null locator.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Progress"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/Internal"
+  /api/v1/publications/{publicationId}/finished:
+    parameters:
+      - $ref: "#/components/parameters/PublicationId"
+    put:
+      tags: [Progress]
+      operationId: markFinished
+      summary: Mark a publication as finished, or read
+      description: |
+        Your position stays where it is, with `locations.totalProgression`
+        set to 1. A publication you never opened gets a position at its end.
+        It then leaves Continue Reading. Your Komga or Kavita account follows
+        when your progress is written back to it.
+      responses:
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "200":
+          description: Your position now.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Progress"
+        "404":
+          $ref: "#/components/responses/NotFound"
         "500":
           $ref: "#/components/responses/Internal"
   /api/v1/publications/{publicationId}/annotations:
@@ -4950,7 +5071,7 @@ components:
           type: integer
           format: int64
           minimum: 0
-          description: Counts saves; 0 when nothing has been saved.
+          description: Counts saves and clearings; 0 when nothing has been saved.
         locator:
           oneOf:
             - $ref: "#/components/schemas/Locator"

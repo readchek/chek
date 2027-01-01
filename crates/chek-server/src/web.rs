@@ -58,7 +58,7 @@ pub async fn open_link(
     State(state): State<AppState>,
     body: Result<Json<OpenLinkRequest>, JsonRejection>,
 ) -> Result<Json<SessionDto>, ApiError> {
-    let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
+    let Json(body) = body?;
     let user_id = state.web_links.0.take(&body.code).ok_or_else(|| {
         ApiError::bad_request(
             "the link has expired or was already used; open it from the app again",
@@ -97,6 +97,7 @@ pub fn cors(origins: &[String]) -> CorsLayer {
             Method::PATCH,
             Method::DELETE,
         ])
-        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE])
+        // Range lets the web app open a book while the rest of it downloads.
+        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::RANGE])
         .max_age(Duration::from_secs(600))
 }

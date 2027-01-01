@@ -21,15 +21,7 @@ async fn setup_claims_the_server_once() {
     assert_error(response, StatusCode::FORBIDDEN, "forbidden").await;
 
     let admin = server.admin().await;
-    let me = body(
-        server
-            .get("/api/v1/me")
-            .bearer_auth(&admin)
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
+    let me = server.read(&admin, "/api/v1/me").await;
     assert_eq!(me["name"], "admin");
     assert_eq!(me["role"], "admin");
 
@@ -81,15 +73,7 @@ async fn readers_see_only_their_libraries() {
         .unwrap();
     let reader = server.reader(&admin, "reader", &[mine]).await;
 
-    let libraries = body(
-        server
-            .get("/api/v1/libraries")
-            .bearer_auth(&reader)
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
+    let libraries = server.read(&reader, "/api/v1/libraries").await;
     assert_eq!(libraries["items"].as_array().unwrap().len(), 1);
     assert_eq!(libraries["items"][0]["id"], mine);
 
@@ -124,15 +108,7 @@ async fn readers_see_only_their_libraries() {
     assert_error(response, StatusCode::FORBIDDEN, "forbidden").await;
 
     // A grant takes effect on the reader's existing session.
-    let users = body(
-        server
-            .get("/api/v1/users")
-            .bearer_auth(&admin)
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
+    let users = server.read(&admin, "/api/v1/users").await;
     let reader_id = users["items"]
         .as_array()
         .unwrap()
@@ -196,15 +172,7 @@ async fn demo_accounts_change_nothing() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(body(response).await["revision"], 1);
-    let saved = body(
-        server
-            .get(&progress)
-            .bearer_auth(&demo)
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
+    let saved = server.read(&demo, &progress).await;
     assert_eq!(saved["revision"], 0);
     assert!(saved["locator"].is_null(), "{saved}");
 }
@@ -279,15 +247,7 @@ async fn web_links_sign_the_web_app_in_once() {
     let session = body(response).await;
     assert_eq!(session["user"]["name"], "reader");
     let web = session["token"].as_str().unwrap();
-    let me = body(
-        server
-            .get("/api/v1/me")
-            .bearer_auth(web)
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
+    let me = server.read(web, "/api/v1/me").await;
     assert_eq!(me["name"], "reader");
     assert!(me.get("demo").is_none(), "{me}");
 
@@ -312,15 +272,7 @@ async fn web_links_sign_the_web_app_in_once() {
     let code = link(&demo).await["code"].as_str().unwrap().to_owned();
     let session = body(open(&code).await.unwrap()).await;
     let token = session["token"].as_str().unwrap();
-    let me = body(
-        server
-            .get("/api/v1/me")
-            .bearer_auth(token)
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
+    let me = server.read(token, "/api/v1/me").await;
     assert_eq!(me["demo"], true);
 
     // Browsers may call the API from the web app's origin, and no other.
@@ -346,6 +298,11 @@ async fn web_links_sign_the_web_app_in_once() {
         .to_str()
         .unwrap();
     assert!(methods.contains("PATCH"), "{methods}");
+    // It opens a book by asking for parts of its file.
+    let headers = allowed.headers()["access-control-allow-headers"]
+        .to_str()
+        .unwrap();
+    assert!(headers.contains("range"), "{headers}");
     let refused = preflight("https://elsewhere.test").await.unwrap();
     assert!(
         !refused

@@ -317,6 +317,16 @@ impl Komga {
         Ok(())
     }
 
+    /// Marks a book as unread.
+    pub async fn clear_read_progress(&self, book_id: &str) -> Result<(), KomgaError> {
+        let request = self.request(
+            Method::DELETE,
+            &["api", "v1", "books", book_id, "read-progress"],
+        )?;
+        self.send(request, "save read progress").await?;
+        Ok(())
+    }
+
     /// Records an EPUB position as a Readium locator, which Komga checks
     /// against the book's resources. `modified` is an RFC 3339 time; Komga
     /// keeps the newest position.

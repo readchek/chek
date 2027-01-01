@@ -52,7 +52,7 @@ pub async fn set_content_ratings(
     body: Result<Json<ContentRatingsDto>, JsonRejection>,
 ) -> Result<Json<ContentRatingsDto>, ApiError> {
     current.refuse_demo()?;
-    let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
+    let Json(body) = body?;
     let mut chosen = Vec::new();
     for text in &body.content_ratings {
         let rating = parse(text).ok_or_else(|| {

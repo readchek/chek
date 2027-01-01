@@ -21,15 +21,7 @@ async fn progress_saves_name_the_revision_they_replace() {
     let phone = server.sign_in("admin", PASSWORD).await;
     let phone = body(phone).await["token"].as_str().unwrap().to_owned();
 
-    let saved = body(
-        server
-            .get(&progress)
-            .bearer_auth(&admin)
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
+    let saved = server.read(&admin, &progress).await;
     assert_eq!(saved["revision"], 0);
     assert!(saved["locator"].is_null());
 
@@ -64,15 +56,7 @@ async fn progress_saves_name_the_revision_they_replace() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    let saved = body(
-        server
-            .get(&progress)
-            .bearer_auth(&admin)
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
+    let saved = server.read(&admin, &progress).await;
     assert_eq!(saved["revision"], 2);
     assert_eq!(saved["locator"], locator(2));
 }
@@ -189,15 +173,7 @@ async fn an_old_save_that_arrives_late_never_moves_the_place_back() {
     let late = save(&server, &admin, &progress, 0, 1).await;
     let conflict = assert_error(late, StatusCode::CONFLICT, "progress_conflict").await;
     assert_eq!(conflict["current"]["locator"], locator(2));
-    let kept = body(
-        server
-            .get(&progress)
-            .bearer_auth(&admin)
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
+    let kept = server.read(&admin, &progress).await;
     assert_eq!(kept["revision"], 1);
     assert_eq!(kept["locator"], locator(2));
 }
@@ -252,15 +228,7 @@ async fn a_place_read_offline_waits_through_an_ended_session() {
         save(&server, &phone, &progress, 1, 2).await.status(),
         StatusCode::UNAUTHORIZED
     );
-    let kept = body(
-        server
-            .get(&progress)
-            .bearer_auth(&admin)
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
+    let kept = server.read(&admin, &progress).await;
     assert_eq!(kept["revision"], 1);
 
     // Signed in again, the place it read meanwhile saves over the revision
@@ -338,15 +306,7 @@ async fn a_moved_or_renamed_file_keeps_its_place() {
         "the moved file is the same publication"
     );
     assert_eq!(publications[0]["title"], "Volume 1");
-    let kept = body(
-        server
-            .get(&progress)
-            .bearer_auth(&admin)
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
+    let kept = server.read(&admin, &progress).await;
     assert_eq!(kept["revision"], 1);
     assert_eq!(kept["locator"], locator(2));
 }
@@ -371,25 +331,9 @@ async fn a_copy_of_a_file_is_a_book_of_its_own() {
         .find(|p| p["id"] != id)
         .expect("a second publication");
     let copy_progress = format!("/api/v1/publications/{}/progress", copy["id"]);
-    let none = body(
-        server
-            .get(&copy_progress)
-            .bearer_auth(&admin)
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
+    let none = server.read(&admin, &copy_progress).await;
     assert_eq!(none["revision"], 0);
-    let kept = body(
-        server
-            .get(&progress)
-            .bearer_auth(&admin)
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
+    let kept = server.read(&admin, &progress).await;
     assert_eq!(kept["locator"], locator(2));
 }
 
@@ -413,15 +357,7 @@ async fn a_replaced_file_keeps_its_place() {
     let publications = rescan(&server, &admin, library, |all| all[0]["pageCount"] == 3).await;
     assert_eq!(publications.len(), 1, "{publications:?}");
     assert_eq!(publications[0]["id"], id);
-    let kept = body(
-        server
-            .get(&progress)
-            .bearer_auth(&admin)
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
+    let kept = server.read(&admin, &progress).await;
     assert_eq!(kept["revision"], 1);
     assert_eq!(kept["locator"], locator(2));
 }
@@ -451,15 +387,7 @@ async fn a_file_that_goes_away_and_comes_back_keeps_its_place() {
     .await;
     assert_eq!(publications.len(), 1, "{publications:?}");
     assert_eq!(publications[0]["id"], id);
-    let kept = body(
-        server
-            .get(&progress)
-            .bearer_auth(&admin)
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
+    let kept = server.read(&admin, &progress).await;
     assert_eq!(kept["locator"], locator(2));
 }
 
@@ -473,15 +401,7 @@ async fn saving_the_place_already_kept_moves_nothing() {
         body(save(&server, &admin, &progress, 0, 2).await).await["revision"],
         1
     );
-    let first = body(
-        server
-            .get(&progress)
-            .bearer_auth(&admin)
-            .send()
-            .await
-            .unwrap(),
-    )
-    .await;
+    let first = server.read(&admin, &progress).await;
 
     // The phone opens the book where it is and saves that place, as apps do.
     let opened = save(&server, &phone, &progress, 1, 2).await;
@@ -601,13 +521,100 @@ async fn a_series_lists_each_readers_own_place_in_every_book() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
 
-    let listed = body(server.get(&list).bearer_auth(&admin).send().await.unwrap()).await;
+    let listed = server.read(&admin, &list).await;
     assert_eq!(listed["items"][0]["id"], id);
     assert_eq!(listed["items"][0]["progress"]["revision"], 1);
     assert_eq!(listed["items"][0]["progress"]["locator"], finished);
     assert_eq!(listed["items"][1]["progress"], Value::Null);
 
     let reader = server.reader(&admin, "reader", &[library]).await;
-    let listed = body(server.get(&list).bearer_auth(&reader).send().await.unwrap()).await;
+    let listed = server.read(&reader, &list).await;
     assert_eq!(listed["items"][0]["progress"], Value::Null);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn books_and_series_are_marked_finished_and_unread() {
+    let server = Server::start().await;
+    let admin = server.admin().await;
+    let book = cbz(&[("01.png", &RED_PNG), ("02.png", &RED_PNG)]);
+    let folder = server.folder(
+        "library",
+        &[("Saga/Saga 01.cbz", &book), ("Saga/Saga 02.cbz", &book)],
+    );
+    let library = server.folder_library(&admin, "Library", &folder).await;
+    let books = server.publications(&admin, library).await;
+    let series = books[0]["series"]["id"].as_i64().unwrap();
+    let id = books[0]["id"].as_i64().unwrap();
+    let place = format!("/api/v1/publications/{id}/progress");
+    let finish = |of: &str| {
+        let request = server.put(&format!("/api/v1/{of}/finished"));
+        request.bearer_auth(&admin).send()
+    };
+    let clear = |of: &str| {
+        let request = server.delete(&format!("/api/v1/{of}/progress"));
+        request.bearer_auth(&admin).send()
+    };
+    let (book, series_path) = (format!("publications/{id}"), format!("series/{series}"));
+    let save = |revision: i64| {
+        let request = server
+            .put(&place)
+            .bearer_auth(&admin)
+            .json(&json!({ "expectedRevision": revision, "locator": locator(1) }));
+        async move { request.send().await.unwrap() }
+    };
+    let listed = || async {
+        let path = format!("/api/v1/series/{series}/publications");
+        let page = body(server.get(&path).bearer_auth(&admin).send().await.unwrap()).await;
+        [0, 1].map(|n| page["items"][n]["progress"]["locator"].clone())
+    };
+    let reading = || async {
+        let path = "/api/v1/me/continue-reading";
+        let page = body(server.get(path).bearer_auth(&admin).send().await.unwrap()).await;
+        page["items"].as_array().unwrap().len()
+    };
+
+    // A started book stays on its page, and is finished.
+    assert_eq!(save(0).await.status(), StatusCode::OK);
+    assert_eq!(reading().await, 1);
+    let marked = body(finish(&book).await.unwrap()).await;
+    assert_eq!(marked["revision"], 2);
+    assert_eq!(marked["locator"]["href"], locator(1)["href"]);
+    assert_eq!(marked["locator"]["locations"]["totalProgression"], 1);
+    assert_eq!(reading().await, 0);
+    let again = body(finish(&book).await.unwrap()).await;
+    assert_eq!(again["revision"], 2, "marking again changes nothing");
+
+    // The rest of the series has never been opened.
+    let response = finish(&series_path).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    let [_, second] = listed().await;
+    assert_eq!(second["locations"]["totalProgression"], 1);
+    assert_eq!(second["locations"]["position"], 2);
+
+    // Unread: nothing is listed, and a save from before is a conflict.
+    let response = clear(&series_path).await.unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_eq!(listed().await, [Value::Null, Value::Null]);
+    assert_eq!(reading().await, 0);
+    let stale = save(2).await;
+    assert_eq!(stale.status(), StatusCode::CONFLICT);
+    let current = body(stale).await["current"].clone();
+    assert_eq!(current["locator"], Value::Null);
+    assert_eq!(
+        save(current["revision"].as_i64().unwrap()).await.status(),
+        StatusCode::OK
+    );
+    let cleared = body(clear(&book).await.unwrap()).await;
+    assert_eq!(cleared["locator"], Value::Null);
+    assert_eq!(cleared["revision"], 5);
+
+    // Another reader without the library is told nothing is there.
+    let reader = server.reader(&admin, "reader", &[]).await;
+    let hidden = server
+        .delete(&place)
+        .bearer_auth(&reader)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(hidden.status(), StatusCode::NOT_FOUND);
 }

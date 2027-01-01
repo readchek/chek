@@ -20,7 +20,7 @@ mod tools;
 use std::sync::Arc;
 
 use axum::Router;
-use axum::extract::{Path, Request, State};
+use axum::extract::{FromRequestParts, Path, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -28,6 +28,11 @@ use serde_json::{Value, json};
 
 use crate::api::AppState;
 use crate::auth::CurrentUser;
+
+/// Every version in the two lists below, as clients are told them.
+fn supported_versions() -> Vec<&'static str> {
+    [MODERN_VERSIONS, LEGACY_VERSIONS].concat()
+}
 
 /// Protocol versions served statelessly with per-request `_meta`.
 const MODERN_VERSIONS: &[&str] = &["2026-07-28"];
@@ -121,6 +126,14 @@ fn json_response(status: StatusCode, body: &Value) -> Response {
         .into_response()
 }
 
+/// The answer to a request that holds no message to reply to.
+fn bad_request(code: i64, message: &str) -> Response {
+    json_response(
+        StatusCode::BAD_REQUEST,
+        &rpc_error(&Value::Null, code, message, None),
+    )
+}
+
 /// The answer to a request without a valid token: it names where to learn
 /// how to sign in (RFC 9728), which starts the client's OAuth flow.
 fn unauthorized(app: &AppState, headers: &HeaderMap, message: &str) -> Response {
@@ -162,36 +175,17 @@ async fn handle(State(mcp): State<Arc<Mcp>>, request: Request) -> Response {
             &json!({ "code": "forbidden", "message": "this origin may not use the MCP endpoint" }),
         );
     }
-    let user = match <CurrentUser as axum::extract::FromRequestParts<AppState>>::from_request_parts(
-        &mut parts, &mcp.app,
-    )
-    .await
-    {
-        Ok(user) => user,
-        Err(e) => return unauthorized(&mcp.app, &parts.headers, &e.message),
-    };
+    // Only checked here; tool calls pass the token on to the API.
+    if let Err(e) = CurrentUser::from_request_parts(&mut parts, &mcp.app).await {
+        return unauthorized(&mcp.app, &parts.headers, &e.message);
+    }
     let Ok(body) = axum::body::to_bytes(body, 4 << 20).await else {
-        return json_response(
-            StatusCode::BAD_REQUEST,
-            &rpc_error(
-                &Value::Null,
-                INVALID_REQUEST,
-                "the request is too large",
-                None,
-            ),
-        );
+        return bad_request(INVALID_REQUEST, "the request is too large");
     };
     let message: Value = match serde_json::from_slice(&body) {
         Ok(message) => message,
-        Err(e) => {
-            return json_response(
-                StatusCode::BAD_REQUEST,
-                &rpc_error(&Value::Null, PARSE_ERROR, &format!("not JSON: {e}"), None),
-            );
-        }
+        Err(e) => return bad_request(PARSE_ERROR, &format!("not JSON: {e}")),
     };
-    // The token was checked above; tool calls pass it on to the API.
-    drop(user);
     let call = Call {
         mcp: &mcp,
         headers: &parts.headers,
@@ -200,14 +194,9 @@ async fn handle(State(mcp): State<Arc<Mcp>>, request: Request) -> Response {
         // Version 2025-03-26 lets a client send several messages at once.
         Value::Array(messages) => {
             if messages.is_empty() || messages.len() > MAX_BATCH {
-                return json_response(
-                    StatusCode::BAD_REQUEST,
-                    &rpc_error(
-                        &Value::Null,
-                        INVALID_REQUEST,
-                        &format!("a batch holds 1 to {MAX_BATCH} messages"),
-                        None,
-                    ),
+                return bad_request(
+                    INVALID_REQUEST,
+                    &format!("a batch holds 1 to {MAX_BATCH} messages"),
                 );
             }
             let mut replies = Vec::new();
@@ -254,20 +243,15 @@ async fn answer(call: &Call<'_>, id: &Value, method: &str, params: &Value) -> Va
     if let Some(version) = modern
         && !MODERN_VERSIONS.contains(&version)
     {
-        let supported: Vec<&str> = MODERN_VERSIONS
-            .iter()
-            .chain(LEGACY_VERSIONS)
-            .copied()
-            .collect();
         return rpc_error(
             id,
             UNSUPPORTED_VERSION,
             "Unsupported protocol version",
-            Some(json!({ "supported": supported, "requested": version })),
+            Some(json!({ "supported": supported_versions(), "requested": version })),
         );
     }
 
-    let result = match method {
+    let mut result = match method {
         "initialize" => {
             let requested = params.get("protocolVersion").and_then(Value::as_str);
             let version = requested
@@ -280,33 +264,22 @@ async fn answer(call: &Call<'_>, id: &Value, method: &str, params: &Value) -> Va
                 "instructions": INSTRUCTIONS,
             })
         }
-        "server/discover" => {
-            let supported: Vec<&str> = MODERN_VERSIONS
-                .iter()
-                .chain(LEGACY_VERSIONS)
-                .copied()
-                .collect();
-            json!({
-                "supportedVersions": supported,
-                "capabilities": capabilities(),
-                "instructions": INSTRUCTIONS,
-                "ttlMs": 3_600_000,
-                "cacheScope": "public",
-            })
-        }
+        "server/discover" => json!({
+            "supportedVersions": supported_versions(),
+            "capabilities": capabilities(),
+            "instructions": INSTRUCTIONS,
+            "ttlMs": 3_600_000,
+            "cacheScope": "public",
+        }),
         "ping" => json!({}),
-        "tools/list" => {
-            let mut result = json!({ "tools": tools::list() });
+        "tools/list" | "prompts/list" => {
+            let mut result = if method == "tools/list" {
+                json!({ "tools": tools::list() })
+            } else {
+                json!({ "prompts": prompts::list() })
+            };
             if modern.is_some() {
                 // The list is the same for everyone, and changes only with the server.
-                result["ttlMs"] = json!(3_600_000);
-                result["cacheScope"] = json!("public");
-            }
-            result
-        }
-        "prompts/list" => {
-            let mut result = json!({ "prompts": prompts::list() });
-            if modern.is_some() {
                 result["ttlMs"] = json!(3_600_000);
                 result["cacheScope"] = json!("public");
             }
@@ -351,7 +324,6 @@ async fn answer(call: &Call<'_>, id: &Value, method: &str, params: &Value) -> Va
             );
         }
     };
-    let mut result = result;
     if modern.is_some() {
         result["resultType"] = json!("complete");
         result["_meta"] = json!({ "io.modelcontextprotocol/serverInfo": server_info() });

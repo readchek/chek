@@ -23,6 +23,9 @@ use tower::ServiceExt;
 
 use crate::auth::{self, CurrentUser};
 use crate::{annotations, browse, extensions, installs, oidc, progress};
+use tower_http::CompressionLevel;
+use tower_http::compression::CompressionLayer;
+use tower_http::compression::predicate::{Predicate, SizeAbove};
 use tower_http::services::ServeFile;
 use tracing::error;
 
@@ -216,7 +219,21 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/publications/{id}/pages/{index}", get(get_page))
         .route(
             "/api/v1/publications/{id}/progress",
-            get(progress::get_progress).put(progress::save_progress),
+            get(progress::get_progress)
+                .put(progress::save_progress)
+                .delete(progress::clear_progress),
+        )
+        .route(
+            "/api/v1/publications/{id}/finished",
+            axum::routing::put(progress::finish_publication),
+        )
+        .route(
+            "/api/v1/series/{id}/progress",
+            axum::routing::delete(progress::clear_series_progress),
+        )
+        .route(
+            "/api/v1/series/{id}/finished",
+            axum::routing::put(progress::finish_series),
         )
         .route(
             "/api/v1/publications/{id}/annotations",
@@ -289,6 +306,11 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             crate::telemetry::trace_request,
         ))
+        .layer(
+            CompressionLayer::new()
+                .quality(CompressionLevel::Fastest)
+                .compress_when(SizeAbove::new(1024).and(is_json)),
+        )
         .layer(crate::web::cors(&state.web_origins))
         .with_state(state.clone());
     // MCP tool calls go through the API's own routes, so every rule they
@@ -298,6 +320,20 @@ pub fn router(state: AppState) -> Router {
     );
     // Merged ahead of the app, whose fallback would otherwise answer /mcp.
     mcp.merge(api)
+}
+
+/// Whether an answer is one of the API's or OPDS's own. Pages, covers and
+/// books are compressed already, and a book's file is read by byte ranges.
+fn is_json(
+    _: StatusCode,
+    _: axum::http::Version,
+    headers: &HeaderMap,
+    _: &axum::http::Extensions,
+) -> bool {
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|t| t.starts_with("application/json") || t.starts_with("application/opds"))
 }
 
 const DEFAULT_PAGE_SIZE: u32 = 50;
@@ -456,6 +492,20 @@ struct Page<T> {
     next_cursor: Option<String>,
 }
 
+/// The number of items a client asked for in one page, within bounds.
+fn page_limit(limit: Option<u32>) -> u32 {
+    limit.unwrap_or(DEFAULT_PAGE_SIZE).clamp(1, MAX_PAGE_SIZE)
+}
+
+/// The cursor for the page after `items`, made from the last one. A page
+/// that isn't full is the last, and has none.
+fn cursor_after<T>(items: &[T], limit: u32, cursor: impl Fn(&T) -> String) -> Option<String> {
+    items
+        .last()
+        .filter(|_| items.len() == limit as usize)
+        .map(cursor)
+}
+
 async fn health() -> Json<serde_json::Value> {
     Json(serde_json::json!({ "status": "ok" }))
 }
@@ -490,13 +540,12 @@ struct NewLibrary {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct NewKomga {
+pub(crate) struct NewKomga {
     url: String,
     api_key: Option<String>,
     username: Option<String>,
     password: Option<String>,
-    #[serde(default)]
-    library_ids: Vec<String>,
+    library_ids: Option<Vec<String>>,
     /// Whether the admin adding the library has their reading progress
     /// written back to this Komga account. Default true.
     write_progress: Option<bool>,
@@ -504,11 +553,10 @@ struct NewKomga {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct NewKavita {
+pub(crate) struct NewKavita {
     url: String,
     api_key: String,
-    #[serde(default)]
-    library_ids: Vec<i64>,
+    library_ids: Option<Vec<i64>>,
     /// Whether the admin adding the library has their reading progress
     /// written back to this Kavita account. Default true.
     write_progress: Option<bool>,
@@ -520,7 +568,7 @@ async fn add_library(
     body: Result<Json<NewLibrary>, JsonRejection>,
 ) -> Result<(StatusCode, Json<LibraryDto>), ApiError> {
     current.require_admin()?;
-    let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
+    let Json(body) = body?;
     let name = body.name.trim().to_owned();
     if name.is_empty() {
         return Err(ApiError::bad_request("name must not be empty"));
@@ -528,19 +576,11 @@ async fn add_library(
     let path = match (body.path, body.komga, body.kavita, body.extension) {
         (Some(path), None, None, None) => path,
         (None, Some(komga), None, None) => {
-            let config = komga_config(current.user.id, komga)?;
+            let config = SourceConfig::Komga(komga_config(current.user.id, komga, None)?);
             return add_source_library(state, name, config).await;
         }
         (None, None, Some(kavita), None) => {
-            let config = SourceConfig::Kavita(KavitaConfig {
-                url: kavita.url,
-                api_key: kavita.api_key,
-                library_ids: kavita.library_ids,
-                progress_user_id: kavita
-                    .write_progress
-                    .unwrap_or(true)
-                    .then_some(current.user.id),
-            });
+            let config = SourceConfig::Kavita(kavita_config(current.user.id, kavita, None));
             return add_source_library(state, name, config).await;
         }
         (None, None, None, Some(extension)) => {
@@ -554,7 +594,16 @@ async fn add_library(
             ));
         }
     };
-    let path = PathBuf::from(&path);
+    let path = library_folder(&path).await?;
+
+    let library = blocking(&state, move |c| c.add_folder_library(&name, &path)).await?;
+    start_scan(&state, library.id);
+    Ok((StatusCode::CREATED, Json(library.into())))
+}
+
+/// The full path of a folder a library can read, or why it can't.
+pub(crate) async fn library_folder(path: &str) -> Result<String, ApiError> {
+    let path = PathBuf::from(path);
     if !path.is_absolute() {
         return Err(ApiError::bad_request(
             "path must be an absolute path on the server",
@@ -569,16 +618,21 @@ async fn add_library(
             path.display()
         )));
     }
-    let Some(path) = path.to_str().map(str::to_owned) else {
-        return Err(ApiError::bad_request("path must be valid UTF-8"));
-    };
-
-    let library = blocking(&state, move |c| c.add_folder_library(&name, &path)).await?;
-    start_scan(&state, library.id);
-    Ok((StatusCode::CREATED, Json(library.into())))
+    path.to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| ApiError::bad_request("path must be valid UTF-8"))
 }
 
-fn komga_config(admin_id: i64, komga: NewKomga) -> Result<SourceConfig, ApiError> {
+/// A source's settings as an admin sent them, for a new library or, with
+/// `current`, in place of a library's settings. Which of the source's
+/// libraries to read and whose progress to write back stay as they are
+/// unless they're sent. The credentials never do, so a key can't be sent to
+/// another address without knowing it.
+pub(crate) fn komga_config(
+    admin_id: i64,
+    komga: NewKomga,
+    current: Option<&KomgaConfig>,
+) -> Result<KomgaConfig, ApiError> {
     let auth = match (komga.api_key, komga.username, komga.password) {
         (Some(api_key), None, None) => KomgaAuth::ApiKey { api_key },
         (None, Some(username), Some(password)) => KomgaAuth::Basic { username, password },
@@ -588,12 +642,66 @@ fn komga_config(admin_id: i64, komga: NewKomga) -> Result<SourceConfig, ApiError
             ));
         }
     };
-    Ok(SourceConfig::Komga(KomgaConfig {
+    Ok(KomgaConfig {
         url: komga.url,
         auth,
-        library_ids: komga.library_ids,
-        progress_user_id: komga.write_progress.unwrap_or(true).then_some(admin_id),
-    }))
+        library_ids: komga
+            .library_ids
+            .or_else(|| current.map(|c| c.library_ids.clone()))
+            .unwrap_or_default(),
+        progress_user_id: progress_user(
+            admin_id,
+            komga.write_progress,
+            current.map(|c| c.progress_user_id),
+        ),
+    })
+}
+
+/// [`komga_config`], for Kavita.
+pub(crate) fn kavita_config(
+    admin_id: i64,
+    kavita: NewKavita,
+    current: Option<&KavitaConfig>,
+) -> KavitaConfig {
+    KavitaConfig {
+        url: kavita.url,
+        api_key: kavita.api_key,
+        library_ids: kavita
+            .library_ids
+            .or_else(|| current.map(|c| c.library_ids.clone()))
+            .unwrap_or_default(),
+        progress_user_id: progress_user(
+            admin_id,
+            kavita.write_progress,
+            current.map(|c| c.progress_user_id),
+        ),
+    }
+}
+
+fn progress_user(
+    admin_id: i64,
+    write_progress: Option<bool>,
+    current: Option<Option<i64>>,
+) -> Option<i64> {
+    match (write_progress, current) {
+        // Whoever's progress it already is stays.
+        (None | Some(true), Some(Some(user_id))) => Some(user_id),
+        (None, Some(None)) | (Some(false), _) => None,
+        (None | Some(true), _) => Some(admin_id),
+    }
+}
+
+/// Checks that a source answers, and returns its settings as they're stored.
+pub(crate) async fn checked_source(
+    state: &AppState,
+    config: &SourceConfig,
+) -> Result<String, ApiError> {
+    config.check(&state.scan.http).await.map_err(|e| ApiError {
+        status: StatusCode::BAD_REQUEST,
+        code: "source_check_failed",
+        message: e.to_string(),
+    })?;
+    serde_json::to_string(config).map_err(ApiError::internal)
 }
 
 /// Adds a Komga or Kavita library and starts its first sync.
@@ -603,12 +711,7 @@ async fn add_source_library(
     config: SourceConfig,
 ) -> Result<(StatusCode, Json<LibraryDto>), ApiError> {
     // Checked first, so a typo fails here rather than in the first sync.
-    config.check(&state.scan.http).await.map_err(|e| ApiError {
-        status: StatusCode::BAD_REQUEST,
-        code: "source_check_failed",
-        message: e.to_string(),
-    })?;
-    let config = serde_json::to_string(&config).map_err(ApiError::internal)?;
+    let config = checked_source(&state, &config).await?;
     let library = blocking(&state, move |c| c.add_source_library(&name, &config)).await?;
     start_scan(&state, library.id);
     Ok((StatusCode::CREATED, Json(library.into())))
@@ -662,10 +765,7 @@ async fn scan_failures(
     Query(query): Query<PageQuery>,
 ) -> Result<Json<Page<ScanFailureDto>>, ApiError> {
     current.require_admin()?;
-    let limit = query
-        .limit
-        .unwrap_or(DEFAULT_PAGE_SIZE)
-        .clamp(1, MAX_PAGE_SIZE);
+    let limit = page_limit(query.limit);
     let found = blocking(&state, move |c| {
         if c.library(id)?.is_none() {
             return Ok(None);
@@ -675,9 +775,7 @@ async fn scan_failures(
     .await?
     .ok_or_else(|| ApiError::library_not_found(id))?;
     // The cursor is the last path, which the list is ordered by.
-    let next_cursor = (found.len() == limit as usize)
-        .then(|| found.last().map(|f| f.path.clone()))
-        .flatten();
+    let next_cursor = cursor_after(&found, limit, |f| f.path.clone());
     Ok(Json(Page {
         items: found
             .into_iter()
@@ -728,14 +826,9 @@ async fn recently_added(
     Query(query): Query<RecentQuery>,
 ) -> Result<Json<Page<PublicationDto>>, ApiError> {
     let after = parse_cursor(query.cursor.as_deref())?;
-    let limit = query
-        .limit
-        .unwrap_or(DEFAULT_PAGE_SIZE)
-        .clamp(1, MAX_PAGE_SIZE);
+    let limit = page_limit(query.limit);
     let items = recent_publications(&state, &current, query.library_id, after, limit).await?;
-    let next_cursor = (items.len() == limit as usize)
-        .then(|| items.last().map(|p| p.id.to_string()))
-        .flatten();
+    let next_cursor = cursor_after(&items, limit, |p| p.id.to_string());
     Ok(Json(Page {
         items: items.into_iter().map(Into::into).collect(),
         next_cursor,
@@ -750,22 +843,34 @@ pub(crate) async fn recent_publications(
     after: Option<i64>,
     limit: u32,
 ) -> Result<Vec<PublicationSummary>, ApiError> {
-    if let Some(id) = library_id
-        && !current.user.can_read(id)
-    {
+    let user = current.user.clone();
+    let read = move |c: &Catalog| c.recently_added(&user, library_id, after, limit);
+    match library_id {
+        Some(id) => in_library(state, current, id, move |c, _| read(c)).await,
+        None => blocking(state, read).await,
+    }
+}
+
+/// Reads from the catalog with the library `id`, or answers as not found
+/// unless it exists and the user may read it.
+pub(crate) async fn in_library<T, F>(
+    state: &AppState,
+    current: &CurrentUser,
+    id: i64,
+    read: F,
+) -> Result<T, ApiError>
+where
+    F: FnOnce(&Catalog, Library) -> Result<T, CatalogError> + Send + 'static,
+    T: Send + 'static,
+{
+    if !current.user.can_read(id) {
         return Err(ApiError::library_not_found(id));
     }
-    let user = current.user.clone();
-    let found = blocking(state, move |c| {
-        if let Some(id) = library_id
-            && c.library(id)?.is_none()
-        {
-            return Ok(None);
-        }
-        Ok(Some(c.recently_added(&user, library_id, after, limit)?))
+    blocking(state, move |c| {
+        c.library(id)?.map(|library| read(c, library)).transpose()
     })
-    .await?;
-    found.ok_or_else(|| ApiError::library_not_found(library_id.unwrap_or_default()))
+    .await?
+    .ok_or_else(|| ApiError::library_not_found(id))
 }
 
 #[derive(Serialize)]
@@ -783,10 +888,7 @@ async fn continue_reading(
     Query(query): Query<PageQuery>,
 ) -> Result<Json<Page<ReadingDto>>, ApiError> {
     let after = parse_reading_cursor(query.cursor.as_deref())?;
-    let limit = query
-        .limit
-        .unwrap_or(DEFAULT_PAGE_SIZE)
-        .clamp(1, MAX_PAGE_SIZE);
+    let limit = page_limit(query.limit);
     if current.demo {
         // Demo places aren't kept; see `progress::save_progress`.
         return Ok(Json(Page {
@@ -799,13 +901,7 @@ async fn continue_reading(
         c.continue_reading(&user, after.as_ref(), limit)
     })
     .await?;
-    let next_cursor = (items.len() == limit as usize)
-        .then(|| {
-            items
-                .last()
-                .map(|item| ReadingCursor::after(item).to_string())
-        })
-        .flatten();
+    let next_cursor = cursor_after(&items, limit, |item| ReadingCursor::after(item).to_string());
     let items = items
         .into_iter()
         .map(|(publication, progress)| {
@@ -824,36 +920,13 @@ async fn list_publications(
     Path(id): Path<i64>,
     Query(query): Query<PageQuery>,
 ) -> Result<Json<Page<PublicationDto>>, ApiError> {
-    if !current.user.can_read(id) {
-        return Err(ApiError::library_not_found(id));
-    }
-    let after = match query.cursor.as_deref() {
-        None => None,
-        Some(c) => Some(
-            c.parse::<i64>()
-                .map_err(|_| ApiError::bad_request("cursor is not valid"))?,
-        ),
-    };
-    let limit = query
-        .limit
-        .unwrap_or(DEFAULT_PAGE_SIZE)
-        .clamp(1, MAX_PAGE_SIZE);
-    let (library, items) = blocking(&state, move |c| {
-        let library = c.library(id)?;
-        let items = match library {
-            Some(_) => c.publications(id, after, limit)?,
-            None => Vec::new(),
-        };
-        Ok((library, items))
+    let after = parse_cursor(query.cursor.as_deref())?;
+    let limit = page_limit(query.limit);
+    let items = in_library(&state, &current, id, move |c, _| {
+        c.publications(id, after, limit)
     })
     .await?;
-    if library.is_none() {
-        return Err(ApiError::library_not_found(id));
-    }
-
-    let next_cursor = (items.len() == limit as usize)
-        .then(|| items.last().map(|p| p.id.to_string()))
-        .flatten();
+    let next_cursor = cursor_after(&items, limit, |p| p.id.to_string());
     Ok(Json(Page {
         items: items.into_iter().map(Into::into).collect(),
         next_cursor,
@@ -930,10 +1003,7 @@ async fn search(
     Query(query): Query<SearchQuery>,
 ) -> Result<Json<Page<PublicationDto>>, ApiError> {
     let offset = parse_cursor(query.cursor.as_deref())?;
-    let limit = query
-        .limit
-        .unwrap_or(DEFAULT_PAGE_SIZE)
-        .clamp(1, MAX_PAGE_SIZE);
+    let limit = page_limit(query.limit);
     let items = search_publications(
         &state,
         &current,
@@ -943,8 +1013,9 @@ async fn search(
         limit,
     )
     .await?;
-    let next_cursor = (items.len() == limit as usize)
-        .then(|| (offset.unwrap_or(0) + i64::from(limit)).to_string());
+    let next_cursor = cursor_after(&items, limit, |_| {
+        (offset.unwrap_or(0) + i64::from(limit)).to_string()
+    });
     Ok(Json(Page {
         items: items.into_iter().map(Into::into).collect(),
         next_cursor,
@@ -972,24 +1043,11 @@ pub(crate) async fn search_publications(
     }
     let offset = u32::try_from(offset.unwrap_or(0))
         .map_err(|_| ApiError::bad_request("cursor is not valid"))?;
-    if let Some(id) = library_id
-        && !current.user.can_read(id)
-    {
-        return Err(ApiError::library_not_found(id));
-    }
     let user = current.user.clone();
-    let (library_found, items) = blocking(state, move |c| {
-        if let Some(id) = library_id
-            && c.library(id)?.is_none()
-        {
-            return Ok((false, Vec::new()));
-        }
-        Ok((true, c.search(&user, library_id, &query, offset, limit)?))
-    })
-    .await?;
-    match (library_found, library_id) {
-        (false, Some(id)) => Err(ApiError::library_not_found(id)),
-        _ => Ok(items),
+    let read = move |c: &Catalog| c.search(&user, library_id, &query, offset, limit);
+    match library_id {
+        Some(id) => in_library(state, current, id, move |c, _| read(c)).await,
+        None => blocking(state, read).await,
     }
 }
 
@@ -999,29 +1057,13 @@ async fn list_series(
     Path(id): Path<i64>,
     Query(query): Query<PageQuery>,
 ) -> Result<Json<Page<SeriesDto>>, ApiError> {
-    if !current.user.can_read(id) {
-        return Err(ApiError::library_not_found(id));
-    }
     let after = parse_cursor(query.cursor.as_deref())?;
-    let limit = query
-        .limit
-        .unwrap_or(DEFAULT_PAGE_SIZE)
-        .clamp(1, MAX_PAGE_SIZE);
-    let (library, items) = blocking(&state, move |c| {
-        let library = c.library(id)?;
-        let items = match library {
-            Some(_) => c.series_list(id, after, limit)?,
-            None => Vec::new(),
-        };
-        Ok((library, items))
+    let limit = page_limit(query.limit);
+    let items = in_library(&state, &current, id, move |c, _| {
+        c.series_list(id, after, limit)
     })
     .await?;
-    if library.is_none() {
-        return Err(ApiError::library_not_found(id));
-    }
-    let next_cursor = (items.len() == limit as usize)
-        .then(|| items.last().map(|s| s.id.to_string()))
-        .flatten();
+    let next_cursor = cursor_after(&items, limit, |s| s.id.to_string());
     Ok(Json(Page {
         items: items.into_iter().map(Into::into).collect(),
         next_cursor,
@@ -1066,10 +1108,7 @@ async fn list_series_publications(
     readable_series(&state, &current, id).await?;
     let reversed = query.order == ListOrder::Desc;
     let after = parse_cursor(query.cursor.as_deref())?;
-    let limit = query
-        .limit
-        .unwrap_or(DEFAULT_PAGE_SIZE)
-        .clamp(1, MAX_PAGE_SIZE);
+    let limit = page_limit(query.limit);
     // Demo places aren't kept; see `progress::save_progress`.
     let reader = (!current.demo).then_some(current.user.id);
     let (items, mut places) = blocking(&state, move |c| {
@@ -1082,9 +1121,7 @@ async fn list_series_publications(
         Ok((items, places))
     })
     .await?;
-    let next_cursor = (items.len() == limit as usize)
-        .then(|| items.last().map(|p| p.id.to_string()))
-        .flatten();
+    let next_cursor = cursor_after(&items, limit, |p| p.id.to_string());
     let items = items
         .into_iter()
         .map(|publication| {
@@ -1228,11 +1265,8 @@ pub(crate) async fn get_cover(
     let cover = blocking(&state, move |c| c.publication_cover(id))
         .await?
         .ok_or_else(|| ApiError::publication_not_found(id))?;
-    let Some(cover) = cover else {
-        return Err(ApiError::not_found(format!(
-            "publication {id} has no cover"
-        )));
-    };
+    let no_cover = || ApiError::not_found(format!("publication {id} has no cover"));
+    let cover = cover.ok_or_else(no_cover)?;
     let etag = format!("\"{cover}\"");
     if matches_etag(&headers, &etag) {
         return Ok(not_modified(&etag));
@@ -1243,9 +1277,7 @@ pub(crate) async fn get_cover(
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             // The covers folder was cleared; the next scan of a changed file
             // remakes it, so report it as missing for now.
-            return Err(ApiError::not_found(format!(
-                "publication {id} has no cover"
-            )));
+            return Err(no_cover());
         }
         Err(e) => return Err(ApiError::internal(e)),
     };
@@ -1553,6 +1585,15 @@ impl ApiError {
             code: "internal",
             message: "the server could not complete the request; see its log".to_owned(),
         }
+    }
+}
+
+/// A body that isn't the JSON a route takes. Handlers take the rejection
+/// rather than let Axum answer with it, so permission is checked first and
+/// the answer has the API's shape.
+impl From<JsonRejection> for ApiError {
+    fn from(rejection: JsonRejection) -> Self {
+        Self::bad_request(rejection.body_text())
     }
 }
 

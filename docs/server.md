@@ -77,6 +77,14 @@ their own repositories, and `chek ext build` builds them into a repository folde
   modification time with what the scan recorded. If they differ, it starts a
   rescan and answers `409 content_changed`, because stored offsets would no
   longer match the file.
+- An admin can point a library at the folder its files moved to, or change a
+  Komga or Kavita library's address, account or key, with
+  `PATCH /api/v1/libraries/{id}`. Files are known by their path inside the
+  folder and source items by their id, so books found again keep their ids and
+  everyone's progress; deleting the library and adding it again would lose
+  both. Credentials are sent in full each time and never returned, so nobody
+  can send a stored key to another address. The folder or source can't change
+  while a scan is reading it.
 - Covers are JPEG thumbnails that fit within 400 by 600 pixels, made by
   libvips at scan time and stored in the data folder under `covers/`, named
   by the file's content hash. Comic covers come from the first page, EPUB covers
@@ -90,6 +98,9 @@ their own repositories, and `chek ext build` builds them into a repository folde
   Unchanged files are skipped by size and modification time. A timer
   rather than watching the folders, because file events don't arrive from
   network shares and many container mounts.
+- The API's and OPDS's own answers over 1 KB are sent with gzip to clients
+  that accept it, which makes a list about a tenth of its size. Pages,
+  covers and books are sent as they are.
 
 Every refusal under `/api` and `/opds` is JSON with a `code` and a `message`,
 including those the web framework makes itself, such as an id that isn't a
@@ -281,7 +292,8 @@ number or a method a route doesn't take.
   person's server from the browser. `CHEK_WEB_ORIGINS` lists the origins
   allowed to (`https://app.chek.page` by default), and only those get CORS
   headers. Requests carry a bearer token and never cookies, so another site
-  can't act for someone by sending them a link.
+  can't act for someone by sending them a link. They may carry `Range`, which
+  the app uses to open a book while the rest of its file downloads.
 - An app opens the web app signed in: it asks `POST /api/v1/me/web-link` for
   a code, puts it in the link, and the web app trades it at
   `POST /api/v1/auth/web-link` for a session of its own. Codes work once for
@@ -484,6 +496,13 @@ number or a method a route doesn't take.
   saved first. Recently added lists publications by id, newest first, since
   ids grow as scans find new files; a file changed in place keeps its place.
   Both leave out unavailable publications and libraries the user can't read.
+- A reader can mark a publication, or a whole series, as finished or unread
+  without opening it. Finished keeps the saved position and sets its
+  `totalProgression` to 1; one never opened gets a position at its end.
+  Unread clears the position but keeps the row, with `null` for a locator,
+  so its revision goes on counting and a device's older save is still a
+  conflict. Either replaces whatever any device saved, since the reader just
+  said so, and is written back to Komga and Kavita like a position.
 - A series' publications are listed with the reader's position in each, so
   an app can mark finished ones and offer the next with one request.
 

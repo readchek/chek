@@ -51,15 +51,9 @@ async fn pages_come_from_the_scanned_file_until_it_changes() {
     assert_error(response, StatusCode::CONFLICT, "content_changed").await;
     server
         .wait_until(|| async {
-            let pages = body(
-                server
-                    .get(&format!("/api/v1/publications/{id}/pages"))
-                    .bearer_auth(&admin)
-                    .send()
-                    .await
-                    .unwrap(),
-            )
-            .await;
+            let pages = server
+                .read(&admin, &format!("/api/v1/publications/{id}/pages"))
+                .await;
             pages["items"].as_array().is_some_and(|p| p.len() == 3)
         })
         .await;
@@ -363,4 +357,37 @@ async fn zipped_fictionbooks_are_books() {
             assert_eq!(content_type, "application/x-fictionbook+xml");
         }
     }
+}
+
+/// Lists shrink for clients that ask; images are compressed already.
+#[tokio::test(flavor = "multi_thread")]
+async fn lists_are_compressed_for_clients_that_accept_it_and_pages_are_not() {
+    let server = Server::start().await;
+    let admin = server.admin().await;
+    // Over 1 KB, so its size alone would have it compressed.
+    let mut image = BLUE_PNG.to_vec();
+    image.resize(4096, 0);
+    let book = cbz(&[("01.png", &image)]);
+    let names: Vec<String> = (0..20).map(|i| format!("book {i}.cbz")).collect();
+    let files: Vec<(&str, &[u8])> = names.iter().map(|n| (n.as_str(), &book[..])).collect();
+    let folder = server.folder("comics", &files);
+    let library = server.folder_library(&admin, "Comics", &folder).await;
+    let id = server.publications(&admin, library).await[0]["id"].clone();
+
+    // With the header set by hand, reqwest leaves the answer as it was sent.
+    let get = async |path: String, encoding: &str| {
+        let request = server.get(&path).bearer_auth(&admin);
+        let request = request.header("accept-encoding", encoding);
+        request.send().await.unwrap()
+    };
+    let list = format!("/api/v1/libraries/{library}/publications");
+    let small = get(list.clone(), "gzip").await;
+    assert_eq!(small.headers()["content-encoding"], "gzip");
+    let plain = get(list, "identity").await;
+    assert!(!plain.headers().contains_key("content-encoding"));
+    assert!(small.bytes().await.unwrap().len() * 2 < plain.bytes().await.unwrap().len());
+
+    let page = get(format!("/api/v1/publications/{id}/pages/0"), "gzip").await;
+    assert!(!page.headers().contains_key("content-encoding"));
+    assert_eq!(page.bytes().await.unwrap().as_ref(), image);
 }

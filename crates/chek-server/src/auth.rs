@@ -279,7 +279,7 @@ pub async fn setup(
     State(state): State<AppState>,
     body: Result<Json<SetupRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<SessionDto>), ApiError> {
-    let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
+    let Json(body) = body?;
     let expected = state
         .setup_token
         .lock()
@@ -347,7 +347,7 @@ pub async fn sign_in(
     ClientIp(ip): ClientIp,
     body: Result<Json<SignInRequest>, JsonRejection>,
 ) -> Result<Json<SessionDto>, ApiError> {
-    let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
+    let Json(body) = body?;
     let user = check_password(&state, ip, &body.name, body.password).await?;
     let device = body
         .device
@@ -474,7 +474,7 @@ pub async fn change_password(
     body: Result<Json<ChangePasswordRequest>, JsonRejection>,
 ) -> Result<StatusCode, ApiError> {
     current.refuse_demo()?;
-    let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
+    let Json(body) = body?;
     let user_id = current.user.id;
     let hash = blocking(&state, move |c| c.password_hash(user_id))
         .await?
@@ -555,7 +555,7 @@ pub async fn create_user(
     body: Result<Json<CreateUserRequest>, JsonRejection>,
 ) -> Result<(StatusCode, Json<UserDto>), ApiError> {
     current.require_admin()?;
-    let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
+    let Json(body) = body?;
     let name = valid_name(&body.name)?;
     check_libraries(&state, &body.library_ids).await?;
     let password_hash = hash_password(valid_password(body.password)?).await?;
@@ -594,7 +594,7 @@ pub async fn update_user(
     body: Result<Json<UpdateUserRequest>, JsonRejection>,
 ) -> Result<Json<UserDto>, ApiError> {
     current.require_admin()?;
-    let Json(body) = body.map_err(|e| ApiError::bad_request(e.body_text()))?;
+    let Json(body) = body?;
     if let Some(ids) = &body.library_ids {
         check_libraries(&state, ids).await?;
     }

@@ -6,7 +6,7 @@ import { mkdtemp, readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { unzipSync } from "fflate";
-import { ChekClient, safeName } from "../src/client.ts";
+import { ChekClient, findServer, safeName } from "../src/client.ts";
 import { getPrompt, listPrompts } from "../src/prompts.ts";
 import { callTool, listTools, type ToolResult } from "../src/tools.ts";
 
@@ -25,12 +25,12 @@ const server = Bun.serve({
 	async fetch(request) {
 		const url = new URL(request.url);
 		seen.push({ method: request.method, path: url.pathname + url.search, body: await request.text() });
+		if (url.pathname === "/api/v1/server") return json({ version: "0.6.0", setupRequired: false });
 		if (request.headers.get("authorization") !== "Bearer good") {
 			return json({ code: "unauthorized", message: "sign in first" }, 401);
 		}
 		const path = url.pathname;
 		if (path === "/api/v1/search") return json({ items: [{ id: 3, title: "Test Comic 1" }] });
-		if (path === "/api/v1/server") return json({ version: "0.6.0" });
 		if (path === "/api/v1/me") return json({ id: 1, name: "ada", role: "reader" });
 		if (path === "/api/v1/libraries") return json({ items: [{ id: 1, name: "Comics", kind: "folder" }] });
 		if (path === "/api/v1/me/continue-reading") {
@@ -175,6 +175,27 @@ test("read only offers nothing that writes, however it's asked for", async () =>
 test("findOperations says what each operation can't run without", async () => {
 	const found = textOf(await callTool(client, "findOperations", { query: "save progress" }));
 	expect(found).toContain("saveProgress: PUT /api/v1/publications/{publicationId}/progress (Progress). Save your reading position. Needs publicationId, body.");
+});
+
+// The server's own tools are tested with the same questions.
+test.each([
+	["search books", "searchPublications"],
+	["upload a book", "uploadFile"],
+	["mark a book as read", "markFinished"],
+	["what am I reading", "listContinueReading"],
+	["scan errors", "listScanFailures"],
+	["source chapters", "listRemoteChapters"],
+	["devices", "listSessions"],
+])("findOperations answers %p with %s", async (query, expected) => {
+	const found = textOf(await callTool(client, "findOperations", { query }));
+	expect(found.split("\n").slice(0, 3).join("\n")).toContain(`${expected}: `);
+});
+
+test("login finds the server from a pasted page or a bare home address", async () => {
+	for (const typed of [`${base}/admin`, base.replace("http://", "")]) {
+		expect((await findServer(typed)).baseUrl).toBe(base);
+	}
+	expect(findServer("http://127.0.0.1:1")).rejects.toThrow("No Chek server answered");
 });
 
 test("getOverview keeps the parts that worked when one fails", async () => {
