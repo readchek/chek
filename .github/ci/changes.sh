@@ -2,7 +2,7 @@
 # Prints which of ci.yml's jobs a change needs, as `job=true` lines for
 # $GITHUB_OUTPUT. Only pull requests are narrowed: in the merge queue and on
 # main every job runs, except that main leaves the images to publish.yml, which
-# builds and starts all four on every push. A file nobody has listed here runs
+# builds and starts all four for the newest push. A file nobody has listed here runs
 # every job too, so forgetting to add one costs time, not a missed failure.
 #
 # It compares the pull request's merge commit with its base, so check out with
