@@ -67,7 +67,10 @@ pub enum CatalogError {
     NameTaken(String),
     #[error("the repository {0} has already been added")]
     RepositoryExists(String),
-    #[error("database was created by a newer server (schema {found}, this server knows {known})")]
+    #[error(
+        "the database was last opened by a newer Chek server, and this older one can't read it \
+         (schema {found}, this server knows {known}); run that version or a newer one"
+    )]
     NewerSchema { found: usize, known: usize },
 }
 

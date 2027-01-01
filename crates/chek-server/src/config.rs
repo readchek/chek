@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use axum::http::HeaderName;
 use reqwest::Url;
+use tracing::warn;
 
 use crate::limit::IpRange;
 use crate::oidc::ProviderConfig;
@@ -97,23 +98,14 @@ pub struct ConfigError {
 impl Config {
     pub fn from_env() -> Result<Self, ConfigError> {
         Ok(Self {
-            bind: parse("CHEK_BIND", "127.0.0.1:8080")?,
-            data_dir: data_dir(
-                env::var_os("CHEK_DATA_DIR").map(PathBuf::from),
-                &env::current_dir().map_err(|e| ConfigError {
-                    name: "CHEK_DATA_DIR",
-                    reason: format!("the folder the server runs in can't be read: {e}"),
-                })?,
-            ),
-            scan_workers: match env::var("CHEK_SCAN_WORKERS") {
-                Ok(_) => parse::<usize>("CHEK_SCAN_WORKERS", "")?.max(1),
-                Err(_) => chek_library::default_scan_workers(),
+            bind: bind()?,
+            data_dir: data_dir()?,
+            scan_workers: match setting("CHEK_SCAN_WORKERS") {
+                Some(_) => parse::<usize>("CHEK_SCAN_WORKERS", "")?.max(1),
+                None => chek_library::default_scan_workers(),
             },
-            trusted_proxies: env::var("CHEK_TRUSTED_PROXIES")
-                .unwrap_or_default()
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+            trusted_proxies: list("CHEK_TRUSTED_PROXIES", "")
+                .iter()
                 .map(|s| {
                     s.parse::<IpRange>().map_err(|e| ConfigError {
                         name: "CHEK_TRUSTED_PROXIES",
@@ -121,29 +113,26 @@ impl Config {
                     })
                 })
                 .collect::<Result<_, _>>()?,
-            client_ip_header: match env::var("CHEK_CLIENT_IP_HEADER") {
-                Ok(name) if !name.trim().is_empty() => {
-                    Some(parse::<HeaderName>("CHEK_CLIENT_IP_HEADER", "")?)
-                }
-                _ => None,
+            client_ip_header: match setting("CHEK_CLIENT_IP_HEADER") {
+                Some(_) => Some(parse::<HeaderName>("CHEK_CLIENT_IP_HEADER", "")?),
+                None => None,
             },
-            setup_token: match env::var("CHEK_SETUP_TOKEN") {
-                Ok(token) if token.len() < MIN_SETUP_TOKEN_LEN => {
+            setup_token: match setting("CHEK_SETUP_TOKEN") {
+                Some(token) if token.len() < MIN_SETUP_TOKEN_LEN => {
                     return Err(ConfigError {
                         name: "CHEK_SETUP_TOKEN",
                         reason: format!("use at least {MIN_SETUP_TOKEN_LEN} characters"),
                     });
                 }
-                Ok(token) => Some(token),
-                Err(_) => None,
+                token => token,
             },
             max_upload_bytes: parse("CHEK_MAX_UPLOAD_BYTES", "2147483648")?,
             source_sync_minutes: parse("CHEK_SOURCE_SYNC_MINUTES", "60")?,
             folder_scan_minutes: parse("CHEK_FOLDER_SCAN_MINUTES", "60")?,
             extension_image_cache_mb: parse("CHEK_EXTENSION_IMAGE_CACHE_MB", "2048")?,
             outbound_proxy: outbound_proxy()?,
-            browser_solver: match env::var("CHEK_BROWSER_SOLVER_URL") {
-                Ok(url) if !url.trim().is_empty() => {
+            browser_solver: match setting("CHEK_BROWSER_SOLVER_URL") {
+                Some(url) => {
                     let parsed = parse::<Url>("CHEK_BROWSER_SOLVER_URL", "")?;
                     if !matches!(parsed.scheme(), "http" | "https") {
                         return Err(ConfigError {
@@ -151,12 +140,12 @@ impl Config {
                             reason: "use an http or https address".to_owned(),
                         });
                     }
-                    Some(url.trim().to_owned())
+                    Some(url)
                 }
-                _ => None,
+                None => None,
             },
-            public_url: match env::var("CHEK_PUBLIC_URL") {
-                Ok(url) if !url.trim().is_empty() => {
+            public_url: match setting("CHEK_PUBLIC_URL") {
+                Some(_) => {
                     let url = parse::<Url>("CHEK_PUBLIC_URL", "")?;
                     if !matches!(url.scheme(), "http" | "https") {
                         return Err(ConfigError {
@@ -166,14 +155,14 @@ impl Config {
                     }
                     Some(url)
                 }
-                _ => None,
+                None => None,
             },
             browser_executable: env::var_os("CHEK_BROWSER_EXECUTABLE")
                 .filter(|v| !v.is_empty())
                 .map(PathBuf::from),
             browser_native: parse("CHEK_BROWSER_NATIVE", "false")?,
             browser_args: serde_json::from_str(
-                &env::var("CHEK_BROWSER_ARGS").unwrap_or_else(|_| r#"["--headless=new"]"#.into()),
+                &setting("CHEK_BROWSER_ARGS").unwrap_or_else(|| r#"["--headless=new"]"#.into()),
             )
             .map_err(|error| ConfigError {
                 name: "CHEK_BROWSER_ARGS",
@@ -204,11 +193,90 @@ impl Config {
     }
 }
 
-/// The data folder as an absolute path. `./data`, the default, and any
+/// Every setting [`Config::from_env`] reads, apart from `CHEK_OIDC_<ID>_*`,
+/// and those the image's entrypoint and Compose files read.
+const SETTINGS: &[&str] = &[
+    "CHEK_ADMIN_DIR",
+    "CHEK_BIND",
+    "CHEK_BROWSER_ARGS",
+    "CHEK_BROWSER_DIR",
+    "CHEK_BROWSER_EXECUTABLE",
+    "CHEK_BROWSER_NATIVE",
+    "CHEK_BROWSER_SOLVER_URL",
+    "CHEK_CLIENT_IP_HEADER",
+    "CHEK_DATA_DIR",
+    "CHEK_DEMO_USERS",
+    "CHEK_EXTENSION_IMAGE_CACHE_MB",
+    "CHEK_FOLDER_SCAN_MINUTES",
+    "CHEK_IMAGE",
+    "CHEK_MAX_UPLOAD_BYTES",
+    "CHEK_OIDC_PROVIDERS",
+    "CHEK_OIDC_REDIRECTS",
+    "CHEK_OUTBOUND_PROXY_PASSWORD",
+    "CHEK_OUTBOUND_PROXY_URL",
+    "CHEK_OUTBOUND_PROXY_USERNAME",
+    "CHEK_PUBLIC_URL",
+    "CHEK_SCAN_WORKERS",
+    "CHEK_SETUP_TOKEN",
+    "CHEK_SOURCE_SYNC_MINUTES",
+    "CHEK_TRUSTED_PROXIES",
+    "CHEK_WEB_DIR",
+    "CHEK_WEB_ORIGINS",
+];
+
+/// Warns about `CHEK_*` variables nothing reads, which are usually a typo
+/// that would otherwise leave the default in place without a word.
+pub fn warn_about_unknown_settings(providers: &[ProviderConfig]) {
+    for (name, _) in env::vars_os() {
+        let Some(name) = name.to_str() else { continue };
+        // Kubernetes adds the last two for a service named chek.
+        if !name.starts_with("CHEK_")
+            || SETTINGS.contains(&name)
+            || name.starts_with("CHEK_SERVICE_")
+            || name.starts_with("CHEK_PORT")
+        {
+            continue;
+        }
+        if name.starts_with("CHEK_OIDC_") {
+            if !providers
+                .iter()
+                .any(|p| name.starts_with(&oidc_prefix(&p.id)))
+            {
+                warn!("{name} is ignored: CHEK_OIDC_PROVIDERS doesn't list its provider");
+            }
+            continue;
+        }
+        warn!("{name} is ignored: the server has no setting by that name");
+    }
+}
+
+/// `CHEK_BIND`, where the server listens.
+pub fn bind() -> Result<SocketAddr, ConfigError> {
+    parse("CHEK_BIND", "127.0.0.1:8080").map_err(|e: ConfigError| ConfigError {
+        reason: format!(
+            "{}; give an IP address and a port, such as 0.0.0.0:8080",
+            e.reason
+        ),
+        ..e
+    })
+}
+
+/// `CHEK_DATA_DIR` as an absolute path. `./data`, the default, and any
 /// other relative folder are taken from the folder the server runs in:
 /// the extension host's compile cache refuses a relative path, which
 /// stopped a server run from source before it listened.
-fn data_dir(configured: Option<PathBuf>, running_in: &Path) -> PathBuf {
+pub fn data_dir() -> Result<PathBuf, ConfigError> {
+    let configured = env::var_os("CHEK_DATA_DIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let running_in = env::current_dir().map_err(|e| ConfigError {
+        name: "CHEK_DATA_DIR",
+        reason: format!("the folder the server runs in can't be read: {e}"),
+    })?;
+    Ok(absolute_data_dir(configured, &running_in))
+}
+
+fn absolute_data_dir(configured: Option<PathBuf>, running_in: &Path) -> PathBuf {
     running_in.join(configured.unwrap_or_else(|| PathBuf::from("data")))
 }
 
@@ -247,7 +315,7 @@ fn provider(id: &str) -> Result<ProviderConfig, ConfigError> {
             ),
         });
     }
-    let prefix = format!("CHEK_OIDC_{}_", id.to_ascii_uppercase().replace('-', "_"));
+    let prefix = oidc_prefix(id);
     let var = |suffix: &str| {
         env::var(format!("{prefix}{suffix}"))
             .ok()
@@ -302,6 +370,20 @@ fn provider(id: &str) -> Result<ProviderConfig, ConfigError> {
     })
 }
 
+/// What the variables of the provider `id` start with.
+fn oidc_prefix(id: &str) -> String {
+    format!("CHEK_OIDC_{}_", id.to_ascii_uppercase().replace('-', "_"))
+}
+
+/// A variable's value. A blank one counts as unset, since Compose files pass
+/// `${CHEK_BIND:-}` on as an empty string.
+fn setting(name: &str) -> Option<String> {
+    env::var(name)
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+}
+
 /// A comma-separated variable, without blanks.
 fn list(name: &str, default: &str) -> Vec<String> {
     env::var(name)
@@ -318,7 +400,7 @@ where
     T: std::str::FromStr,
     T::Err: std::fmt::Display,
 {
-    let value = env::var(name).unwrap_or_else(|_| default.to_owned());
+    let value = setting(name).unwrap_or_else(|| default.to_owned());
     value.parse().map_err(|e: T::Err| ConfigError {
         name,
         reason: format!("{value:?}: {e}"),
@@ -332,18 +414,21 @@ mod data_dir_tests {
     #[test]
     fn the_default_and_relative_folders_are_made_absolute() {
         let running_in = Path::new("/srv/chek");
-        assert_eq!(data_dir(None, running_in), Path::new("/srv/chek/data"));
         assert_eq!(
-            data_dir(Some(PathBuf::from("./state")), running_in),
+            absolute_data_dir(None, running_in),
+            Path::new("/srv/chek/data")
+        );
+        assert_eq!(
+            absolute_data_dir(Some(PathBuf::from("./state")), running_in),
             Path::new("/srv/chek/./state")
         );
-        assert!(data_dir(None, running_in).is_absolute());
+        assert!(absolute_data_dir(None, running_in).is_absolute());
     }
 
     #[test]
     fn an_absolute_folder_is_kept() {
         assert_eq!(
-            data_dir(Some(PathBuf::from("/data")), Path::new("/srv/chek")),
+            absolute_data_dir(Some(PathBuf::from("/data")), Path::new("/srv/chek")),
             Path::new("/data")
         );
     }

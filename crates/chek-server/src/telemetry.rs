@@ -5,6 +5,7 @@
 //! plain HTTP, which suits a collector on the same private network.
 
 use std::env;
+use std::io::IsTerminal;
 use std::time::Instant;
 
 use axum::extract::{MatchedPath, Request, State};
@@ -18,7 +19,7 @@ use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::logs::SdkLoggerProvider;
 use opentelemetry_sdk::trace::SdkTracerProvider;
 use tracing::field::Empty;
-use tracing::{Instrument, info, info_span, warn};
+use tracing::{Instrument, debug, info, info_span, warn};
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::{EnvFilter, Layer};
@@ -53,7 +54,10 @@ fn filter() -> EnvFilter {
 }
 
 pub fn init() -> Result<Telemetry, Box<dyn std::error::Error>> {
-    let console = tracing_subscriber::fmt::layer().with_filter(filter());
+    // Color codes are noise in `docker logs` and log files.
+    let console = tracing_subscriber::fmt::layer()
+        .with_ansi(std::io::stdout().is_terminal() && env::var_os("NO_COLOR").is_none())
+        .with_filter(filter());
     let exporting = env::var("OTEL_EXPORTER_OTLP_ENDPOINT").is_ok_and(|v| !v.trim().is_empty());
     if !exporting {
         tracing_subscriber::registry().with(console).init();
@@ -165,6 +169,9 @@ pub async fn trace_request(
             latency_ms,
             "request failed"
         );
+    } else if route == "/health" {
+        // The image asks every 30 seconds.
+        debug!(status, latency_ms, "request finished");
     } else {
         info!(
             http.request.method = %method,

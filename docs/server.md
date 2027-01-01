@@ -187,6 +187,11 @@ their own repositories, and `chek ext build` builds them into a repository folde
   names so timing doesn't reveal which names exist. Changing a password signs
   out the user's other sessions.
 - The server keeps at least one admin; demoting or deleting the last one fails.
+- `chek reset-password <name>`, run where the server runs, prints a new random
+  password for an account and signs it out everywhere, for an admin who lost
+  theirs. It writes to the database directly, so it needs no sign-in, and the
+  running server needs no restart. Whoever can run it could already read and
+  change the database.
 - People can list their signed-in devices and sign any one out. Sessions have
   a plain id for this, so the token hash never leaves the server.
 - `CHEK_DEMO_USERS` names shared demo accounts, whose password is public,

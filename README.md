@@ -148,9 +148,23 @@ To set up without a browser, use the API:
 Then connect from the app, or point an OPDS 2 reader at
 `http://<server>:8080/opds/v2/catalog` and sign in with a Chek name and password.
 
+### If you lose your password
+
+An admin can set anyone's password in the admin panel. If no admin can sign in,
+run this where the server runs, with the account's name:
+
+```sh
+docker exec chek chek reset-password admin
+```
+
+It prints a new password and signs the account out everywhere. From source, run
+`cargo run --bin chek-server reset-password admin`.
+
 ## Configuration
 
-Everything is set with environment variables. All of them are optional.
+Everything is set with environment variables. All of them are optional, and a
+blank one counts as unset. At start, the server warns about `CHEK_` variables
+it doesn't know.
 
 **Basics**
 
