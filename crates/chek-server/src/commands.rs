@@ -1,7 +1,9 @@
 //! What the server's binary does besides serving, for the person running it:
 //! `docker exec chek chek reset-password <name>` and the image's health check.
 
+use std::io::{IsTerminal, Write};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -15,12 +17,14 @@ The Chek library server.
 Usage:
   chek-server                        Run the server
   chek-server reset-password <name>  Give an account a new password and sign it out everywhere
+  chek-server backup > <file>        Copy the database, while the server runs too
   chek-server healthcheck            Ask the running server whether it's healthy
   chek-server --version
   chek-server --help
 
 In the Docker image the command is chek, such as:
   docker exec chek chek reset-password admin
+  docker exec chek chek backup > chek-backup.db
 
 Settings are CHEK_* environment variables:
 https://docs.chek.page/self-hosting/configuration/
@@ -41,6 +45,7 @@ pub fn run(args: &[String]) -> Option<ExitCode> {
             return Some(ExitCode::SUCCESS);
         }
         ["healthcheck"] => healthcheck(),
+        ["backup"] => backup(),
         ["reset-password", name @ ..] => reset_password(&name.join(" ")),
         _ => {
             eprint!("unknown command {:?}\n\n{USAGE}", args.join(" "));
@@ -56,12 +61,10 @@ pub fn run(args: &[String]) -> Option<ExitCode> {
     })
 }
 
-/// Gives an account a new random password, for an admin who lost theirs.
-/// Whoever can run this can already read the database, so it asks for
-/// nothing else. A running server needs no restart.
-fn reset_password(name: &str) -> Result<(), Box<dyn std::error::Error>> {
+/// The server's database, which has to be there already: opening it would
+/// make an empty one, and hide a wrong `CHEK_DATA_DIR`.
+fn database() -> Result<PathBuf, Box<dyn std::error::Error>> {
     let database = config::data_dir()?.join("chek.db");
-    // Opening would make an empty database, and hide a wrong CHEK_DATA_DIR.
     if !database.is_file() {
         return Err(format!(
             "there's no database at {}; set CHEK_DATA_DIR to the server's data folder",
@@ -69,7 +72,32 @@ fn reset_password(name: &str) -> Result<(), Box<dyn std::error::Error>> {
         )
         .into());
     }
-    let catalog = Catalog::open(&database)?;
+    Ok(database)
+}
+
+/// Writes a copy of the database to standard output, so it can leave a
+/// container without a folder both sides share. Copying the file itself
+/// while the server runs would miss what SQLite still has in its log.
+fn backup() -> Result<(), Box<dyn std::error::Error>> {
+    let mut out = std::io::stdout().lock();
+    if out.is_terminal() {
+        return Err("say where the copy goes: chek-server backup > chek-backup.db".into());
+    }
+    // Made beside the database, which has room for it and isn't shared.
+    let database = database()?;
+    let folder = tempfile::tempdir_in(database.parent().unwrap_or(Path::new(".")))?;
+    let copy = folder.path().join("chek.db");
+    Catalog::back_up(&database, &copy)?;
+    std::io::copy(&mut std::fs::File::open(&copy)?, &mut out)?;
+    out.flush()?;
+    Ok(())
+}
+
+/// Gives an account a new random password, for an admin who lost theirs.
+/// Whoever can run this can already read the database, so it asks for
+/// nothing else. A running server needs no restart.
+fn reset_password(name: &str) -> Result<(), Box<dyn std::error::Error>> {
+    let catalog = Catalog::open(&database()?)?;
     let Some(found) = catalog.user_by_name(name.trim())? else {
         let accounts: Vec<String> = catalog
             .users()?

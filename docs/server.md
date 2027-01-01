@@ -213,6 +213,9 @@ number or a method a route doesn't take.
   theirs. It writes to the database directly, so it needs no sign-in, and the
   running server needs no restart. Whoever can run it could already read and
   change the database.
+- `chek backup` writes a copy of the database to standard output while the
+  server runs, through SQLite's backup API, since copying the file alone
+  misses what is still in its log.
 - People can list their signed-in devices and sign any one out. Sessions have
   a plain id for this, so the token hash never leaves the server.
 - `CHEK_DEMO_USERS` names shared demo accounts, whose password is public,
