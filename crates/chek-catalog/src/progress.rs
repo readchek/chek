@@ -8,12 +8,26 @@ use rusqlite::{OptionalExtension, params};
 
 use crate::{Catalog, PublicationSummary, Result, Role, SUMMARY_COLUMNS, User, summary_from_row};
 
+/// What a cleared position's locator is stored as, so that its revision keeps
+/// counting: a device that missed the clearing then can't save over what
+/// came after it.
+const CLEARED: &str = "null";
+
+/// Which publications a mark covers.
+#[derive(Debug, Clone, Copy)]
+pub enum MarkScope {
+    Publication(i64),
+    Series(i64),
+}
+
 /// A user's saved position in one publication.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Progress {
-    /// A Readium Locator as JSON. `None` when nothing has been saved.
+    /// A Readium Locator as JSON. `None` when nothing has been saved, or
+    /// what was saved has been cleared.
     pub locator: Option<String>,
-    /// How many times this position was saved; 0 when nothing has been saved.
+    /// How many times this position was saved or cleared; 0 when nothing has
+    /// been saved.
     pub revision: i64,
     /// The device name of the session that saved it.
     pub device: Option<String>,
@@ -170,6 +184,66 @@ impl Catalog {
         Ok(ProgressSave::Saved(saved))
     }
 
+    /// Marks publications as finished for a user, and returns the ones that
+    /// weren't already. A saved position stays where it is, so only a
+    /// publication never opened gets one made for it, at its end.
+    pub fn mark_finished(
+        &self,
+        user_id: i64,
+        scope: MarkScope,
+        device: Option<&str>,
+    ) -> Result<Vec<i64>> {
+        let (column, id) = match scope {
+            MarkScope::Publication(id) => ("id", id),
+            MarkScope::Series(id) => ("series_id", id),
+        };
+        self.rows(&format!(
+            r#"INSERT INTO progress (user_id, publication_id, locator, revision, device, updated_at)
+             SELECT ?1, p.id,
+                    json_object('href', 'end', 'type', 'text/plain', 'locations',
+                        CASE WHEN p.page_count >= 1
+                             THEN json_object('position', p.page_count, 'totalProgression', 1)
+                             ELSE json_object('totalProgression', 1) END),
+                    1, ?3, strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             FROM publication p WHERE p.{column} = ?2
+             ON CONFLICT (user_id, publication_id) DO UPDATE SET
+                 locator = CASE progress.locator WHEN '{CLEARED}' THEN excluded.locator
+                     ELSE json_patch(progress.locator, '{{"locations":{{"totalProgression":1}}}}') END,
+                 revision = progress.revision + 1,
+                 device = excluded.device,
+                 updated_at = excluded.updated_at
+             WHERE coalesce(json_extract(progress.locator, '$.locations.totalProgression'), 0) < 1
+             RETURNING publication_id"#
+        ), params![user_id, id, device], |row| row.get(0))
+    }
+
+    /// Clears a user's position in publications, as if they were never
+    /// opened, and returns the ones that had one.
+    pub fn clear_progress(
+        &self,
+        user_id: i64,
+        scope: MarkScope,
+        device: Option<&str>,
+    ) -> Result<Vec<i64>> {
+        let (covered, id) = match scope {
+            MarkScope::Publication(id) => ("?2", id),
+            MarkScope::Series(id) => ("SELECT id FROM publication WHERE series_id = ?2", id),
+        };
+        self.rows(
+            &format!(
+                "UPDATE progress SET
+                 locator = '{CLEARED}',
+                 revision = revision + 1,
+                 device = ?3,
+                 updated_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
+             WHERE user_id = ?1 AND publication_id IN ({covered}) AND locator <> '{CLEARED}'
+             RETURNING publication_id"
+            ),
+            params![user_id, id, device],
+            |row| row.get(0),
+        )
+    }
+
     /// The user's place in each of `publication_ids`, by publication id.
     /// Publications without a saved place are left out.
     pub fn progress_in(
@@ -180,8 +254,11 @@ impl Catalog {
         // A slice of numbers prints as the JSON array `json_each` reads.
         let ids = format!("{publication_ids:?}");
         self.rows(
-            "SELECT publication_id, locator, revision, device, updated_at FROM progress
-             WHERE user_id = ?1 AND publication_id IN (SELECT value FROM json_each(?2))",
+            &format!(
+                "SELECT publication_id, locator, revision, device, updated_at FROM progress
+                 WHERE user_id = ?1 AND publication_id IN (SELECT value FROM json_each(?2))
+                   AND locator <> '{CLEARED}'"
+            ),
             params![user_id, ids],
             |row| Ok((row.get(0)?, progress_from_row(row, 1)?)),
         )
@@ -206,6 +283,7 @@ impl Catalog {
                  JOIN series s ON s.id = p.series_id
                  WHERE g.user_id = ?1
                    AND p.available
+                   AND g.locator <> '{CLEARED}'
                    AND coalesce(json_extract(g.locator, '$.locations.totalProgression'), 0) < 1
                    AND (?2 OR s.library_id IN (SELECT library_id FROM library_grant WHERE user_id = ?1))
                    AND (?3 IS NULL OR (g.updated_at, g.publication_id) < (
@@ -240,7 +318,9 @@ fn progress(conn: &rusqlite::Connection, user_id: i64, publication_id: i64) -> R
 /// The progress in a row's four columns from `column`.
 fn progress_from_row(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Progress> {
     Ok(Progress {
-        locator: row.get(column)?,
+        locator: row
+            .get::<_, Option<String>>(column)?
+            .filter(|locator| locator != CLEARED),
         revision: row.get(column + 1)?,
         device: row.get(column + 2)?,
         updated_at: row.get(column + 3)?,

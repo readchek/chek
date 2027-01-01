@@ -267,6 +267,18 @@ async fn kavita_libraries_sync_serve_and_write_back() {
             "seriesId": 10, "libraryId": 1, "bookScrollId": null,
         })]
     );
+    // Marking it unread sends Kavita back to its first page.
+    let response = server
+        .delete(&format!("/api/v1/publications/{volume}/progress"))
+        .bearer_auth(&admin)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    server
+        .wait_until(|| async { received.lock().unwrap().progress.len() == 2 })
+        .await;
+    assert_eq!(received.lock().unwrap().progress[1]["pageNum"], 0);
 
     // A new key replaces the old one once Kavita accepts it, and what wasn't
     // sent stays as it was.

@@ -219,7 +219,21 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1/publications/{id}/pages/{index}", get(get_page))
         .route(
             "/api/v1/publications/{id}/progress",
-            get(progress::get_progress).put(progress::save_progress),
+            get(progress::get_progress)
+                .put(progress::save_progress)
+                .delete(progress::clear_progress),
+        )
+        .route(
+            "/api/v1/publications/{id}/finished",
+            axum::routing::put(progress::finish_publication),
+        )
+        .route(
+            "/api/v1/series/{id}/progress",
+            axum::routing::delete(progress::clear_series_progress),
+        )
+        .route(
+            "/api/v1/series/{id}/finished",
+            axum::routing::put(progress::finish_series),
         )
         .route(
             "/api/v1/publications/{id}/annotations",

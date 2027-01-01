@@ -431,7 +431,7 @@ mod tests {
         for (query, expected) in [
             ("search books", "searchPublications"),
             ("upload a book", "uploadFile"),
-            ("mark a book as read", "saveProgress"),
+            ("mark a book as read", "markFinished"),
             ("what am I reading", "listContinueReading"),
             ("scan errors", "listScanFailures"),
             ("source chapters", "listRemoteChapters"),

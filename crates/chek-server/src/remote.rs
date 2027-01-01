@@ -17,6 +17,7 @@ use crate::api::{
     ApiError, AppState, blocking, content_disposition, file_media_type, image_response,
     matches_etag, not_modified, start_scan,
 };
+use crate::progress::Mark;
 
 /// The server a publication's bytes come from.
 enum Source {
@@ -234,6 +235,7 @@ enum WriteTarget {
 }
 
 enum KomgaPosition {
+    Unread,
     Page(PagePosition),
     Locator { locator: Value, modified: String },
 }
@@ -276,6 +278,7 @@ async fn send_write(
         WriteTarget::Komga { config, position } => {
             let komga = Komga::new(http.clone(), config)?;
             match position {
+                KomgaPosition::Unread => komga.clear_read_progress(&write.remote_id).await?,
                 KomgaPosition::Page(PagePosition { page, completed }) => {
                     komga
                         .set_read_progress(&write.remote_id, *page, *completed)
@@ -354,6 +357,53 @@ pub(crate) async fn write_progress(
     if state.progress_writes.try_send(write).is_err() {
         warn!("too many progress writes waiting for sources; dropping one");
     }
+}
+
+/// Queues marks for the source of each publication, as [`write_progress`]
+/// does for a saved position. A long series can hold more than the queue, so
+/// this waits for room without keeping the request open.
+pub(crate) fn write_marks(state: &AppState, user_id: i64, publication_ids: Vec<i64>, mark: Mark) {
+    let state = state.clone();
+    tokio::spawn(async move {
+        for id in publication_ids {
+            let remote = match blocking(&state, move |c| c.publication_remote(id)).await {
+                Ok(Some(remote)) => remote,
+                // A series is in one library, so none of it has a source.
+                Ok(None) => return,
+                Err(e) => {
+                    warn!(error = %e.message, "couldn't look up a publication's source");
+                    return;
+                }
+            };
+            // Both sources take a finished book as read whatever the page, and
+            // Kavita takes its first page as unread.
+            let position = PagePosition {
+                page: 1,
+                completed: mark == Mark::Finished,
+            };
+            let target = match serde_json::from_str(&remote.source_config) {
+                Ok(SourceConfig::Komga(config)) if config.progress_user_id == Some(user_id) => {
+                    let position = match mark {
+                        Mark::Finished => KomgaPosition::Page(position),
+                        Mark::Unread => KomgaPosition::Unread,
+                    };
+                    WriteTarget::Komga { config, position }
+                }
+                Ok(SourceConfig::Kavita(config)) if config.progress_user_id == Some(user_id) => {
+                    WriteTarget::Kavita { config, position }
+                }
+                _ => return,
+            };
+            let write = ProgressWrite {
+                library_id: remote.library_id,
+                remote_id: remote.remote_id,
+                target,
+            };
+            if state.progress_writes.send(write).await.is_err() {
+                return;
+            }
+        }
+    });
 }
 
 /// Komga keeps EPUB positions as Readium locators and other books as a page.
